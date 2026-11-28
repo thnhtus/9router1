@@ -17,6 +17,7 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
+import { runWithModelAgentTrace } from "@/lib/modelAgent/requestTrace.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
@@ -81,7 +82,9 @@ async function buildMemoryPrompt(body, apiKey) {
  * Format detection and translation handled by translator
  */
 export function handleChat(request, clientRawRequest = null) {
-  return runWithAgentTag(request.headers, () => handleChatInner(request, clientRawRequest));
+  return runWithAgentTag(request.headers, () =>
+    runWithModelAgentTrace(request.headers, () => handleChatInner(request, clientRawRequest)),
+  );
 }
 
 async function handleChatInner(request, clientRawRequest = null) {

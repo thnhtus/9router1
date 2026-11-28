@@ -9,6 +9,18 @@ export {
   getSettings, updateSettings, isCloudEnabled, getCloudUrl, exportSettings,
 } from "./repos/settingsRepo.js";
 
+// Local agent spawn runs
+export {
+  createAgentRun, getAgentRun, listAgentRuns, updateAgentRun,
+  appendAgentLog, markInterruptedRuns, deleteAgentRun,
+} from "./repos/agentRunsRepo.js";
+
+// Agent automations (webhook / combo-fail / task-done triggers)
+export {
+  listAutomations, getAutomation, getAutomationByName, createAutomation,
+  updateAutomation, setLastFiredAt, deleteAutomation,
+} from "./repos/agentAutomationsRepo.js";
+
 // Provider connections
 export {
   getProviderConnections, getProviderConnectionById,

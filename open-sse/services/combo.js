@@ -24,6 +24,7 @@ import { makeKv } from "../../src/lib/db/helpers/kvStore.js";
 import { getComboByName, updateCombo } from "../../src/lib/db/repos/combosRepo.js";
 import { acquire, releaseOnBodyEnd } from "./modelSemaphore.js";
 import { recordBreakerEvent } from "../../src/lib/jevLogs.js";
+import { fireAgentAutomation } from "../../src/lib/agentRunner/automations.js";
 
 const fairnessKv = makeKv("comboFairness");
 
@@ -380,6 +381,7 @@ async function doDrop(comboName, model, m) {
     persistFairness(comboName, fairnessState(comboName));
     console.warn(`[COMBO] removed ${model} from "${comboName}" after ${streak} failed routings in a row${kindTag}`);
     recordBreakerEvent({ kind: "drop", failStreak: streak, reason: `${comboName}: ${model}${kindTag}` }).catch(() => {});
+    fireAgentAutomation("combo-fail", { combo: comboName, model, streak, kind: m.lastDeadKind || "", err: m.lastError || "" }).catch(() => {});
     return true;
   } catch { return false; }
 }

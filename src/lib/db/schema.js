@@ -316,6 +316,66 @@ export const TABLES = {
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_me_ts ON memoryEvents(ts DESC)"],
   },
+  modelAgentRuns: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      model: "TEXT NOT NULL",
+      prompt: "TEXT NOT NULL",
+      status: "TEXT NOT NULL", // queued | running | succeeded | failed | interrupted
+      output: "TEXT",
+      tokensTotal: "INTEGER DEFAULT 0",
+      requests: "TEXT NOT NULL DEFAULT '[]'",
+      error: "TEXT",
+      startedAt: "TEXT",
+      endedAt: "TEXT",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_mar_model_status ON modelAgentRuns(model, status)",
+      "CREATE INDEX IF NOT EXISTS idx_mar_created ON modelAgentRuns(createdAt DESC)",
+    ],
+  },
+  agentRuns: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      provider: "TEXT NOT NULL",
+      status: "TEXT NOT NULL", // queued | running | succeeded | failed | timeout | stopped | interrupted
+      prompt: "TEXT NOT NULL",
+      cwd: "TEXT",
+      pid: "INTEGER",
+      exitCode: "INTEGER",
+      error: "TEXT",
+      logTail: "TEXT", // capped ring buffer (last ~32KB)
+      startedAt: "TEXT",
+      endedAt: "TEXT",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_ar_status ON agentRuns(status)",
+      "CREATE INDEX IF NOT EXISTS idx_ar_created ON agentRuns(createdAt DESC)",
+    ],
+  },
+  agentAutomations: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      name: "TEXT NOT NULL",
+      triggerType: "TEXT NOT NULL", // webhook | combo-fail | task-done
+      agent: "TEXT NOT NULL", // from AGENT_RUNNERS allowlist
+      prompt: "TEXT NOT NULL", // may use {combo}, {model}, {err}, {taskId} placeholders
+      cwd: "TEXT",
+      enabled: "INTEGER NOT NULL DEFAULT 1",
+      cooldownSeconds: "INTEGER NOT NULL DEFAULT 300",
+      lastFiredAt: "TEXT",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_aa_trigger ON agentAutomations(triggerType, enabled DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_aa_name ON agentAutomations(name)",
+    ],
+  },
 };
 
 export function buildCreateTableSql(name, def) {

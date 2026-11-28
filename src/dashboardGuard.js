@@ -59,6 +59,7 @@ const PROTECTED_API_PATHS = [
   "/api/proxy-pools",
   "/api/combos",
   "/api/models",
+  "/api/model-agents",
   "/api/usage",
   "/api/oauth",
   "/api/cloud",
@@ -73,6 +74,7 @@ const PROTECTED_API_PATHS = [
 
 // Routes that spawn child processes or read host secrets — restrict to localhost.
 const LOCAL_ONLY_PATHS = [
+  "/api/cli-agents",
   "/api/cli-tools/cowork-settings",
   "/api/cli-tools/antigravity-mitm",
   "/api/knowledge-graph",

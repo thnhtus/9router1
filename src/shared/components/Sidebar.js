@@ -53,8 +53,8 @@ const navItems = [
   { href: "/dashboard/model-stats", label: "Model Stats", icon: "leaderboard" },
   { href: "/dashboard/knowledge-graph", label: "Knowledge Graph", icon: "hub" },
   // { href: "/dashboard/pxpipe", label: "PXPIPE", icon: "image" },
+  { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
   { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
-  // { href: "/dashboard/cli-agents", label: "CLI Agents", icon: "smart_toy" }, // Hidden
   // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
   // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
   // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden
