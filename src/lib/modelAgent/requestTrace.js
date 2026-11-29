@@ -2,7 +2,9 @@
 // The trace travels through AsyncLocalStorage set on the chat handler entry, so callers
 // deeper in the pipeline (chatCore, usage stats) record without threading ids around.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { appendModelAgentRequest } from "../db/repos/modelAgentRunsRepo.js";
+import {
+  appendModelAgentRequest, createChatModelAgentRun, incrementModelAgentTokens, updateModelAgentRun,
+} from "../db/repos/modelAgentRunsRepo.js";
 
 const als = (globalThis.__modelAgentTraceAls ??= new AsyncLocalStorage());
 const RUN_HEADER = "x-9r-model-agent-run";
@@ -12,6 +14,20 @@ export function runWithModelAgentTrace(headers, fn) {
   const raw = typeof headers?.get === "function" ? headers.get(RUN_HEADER) : headers?.[RUN_HEADER];
   if (typeof raw !== "string" || !RUN_RE.test(raw)) return fn();
   return als.run({ runId: raw, startedAt: Date.now(), requestId: null, seq: 0 }, fn);
+}
+
+/** True when this client request is the self-call of a model-agent run. */
+export function isModelAgentRunRequest(headers) {
+  const raw = typeof headers?.get === "function" ? headers.get(RUN_HEADER) : headers?.[RUN_HEADER];
+  return typeof raw === "string" && RUN_RE.test(raw);
+}
+
+/**
+ * Runs a real chat request inside a trace whose run row is a lightweight observability
+ * record (source "chat"), so the same begin/finish hooks fill in per-attempt detail.
+ */
+export function runInChatTrace(trace, fn) {
+  return als.run({ runId: trace.runId, startedAt: Date.now(), requestId: null, seq: 0, autoTrack: true }, fn);
 }
 
 /** Opens a fresh request record for the current run and returns its id. */
@@ -51,8 +67,9 @@ export function settleModelAgentRequest(patch = {}) {
 export function finishModelAgentRequest(patch = {}) {
   const trace = als.getStore();
   if (!trace || !trace.requestId) return null;
+  const status = patch.status || "succeeded";
   const settled = settleModelAgentRequest({
-    status: patch.status || "succeeded",
+    status,
     tokens: patch.tokens || 0,
     latencyMs: Math.max(0, Date.now() - (trace.requestStartedAt || Date.now())),
     error: patch.error || "",
@@ -60,7 +77,20 @@ export function finishModelAgentRequest(patch = {}) {
   });
   trace.requestId = null;
   trace.requestStartedAt = null;
+  // Auto-tracked chat runs have no runner loop: settle the run from its last attempt,
+  // accumulating tokens so a combo's members add up to the request total.
+  if (trace.autoTrack) finalizeChatRunFromAttempt(trace.runId, { status, tokens: patch.tokens || 0, error: patch.error || "" });
   return settled;
+}
+
+function finalizeChatRunFromAttempt(runId, { status, tokens, error }) {
+  const failed = status === "failed" || status === "interrupted";
+  incrementModelAgentTokens(runId, tokens).catch(() => {});
+  updateModelAgentRun(runId, {
+    status: failed ? "failed" : "succeeded",
+    endedAt: new Date().toISOString(),
+    ...(failed && error ? { error: String(error).slice(0, 2000) } : {}),
+  }).catch(() => {});
 }
 
 export function markModelAgentRequestProvider({ provider, model }) {
@@ -75,3 +105,25 @@ export function markModelAgentRequestProvider({ provider, model }) {
 }
 
 export const getModelAgentTrace = () => als.getStore();
+
+const CHAT_RUN_IDLE_MS = 15 * 60 * 1000;
+
+/**
+ * Creates the run row for an auto-tracked chat request. Resolves to null when the row
+ * could not be created so callers always fall back to an untracked request.
+ */
+export async function beginChatAutoTrack({ model, prompt, endpoint = "", routeModel = "" }) {
+  const runId = `mrun-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await createChatModelAgentRun({ id: runId, model, prompt, endpoint, routeModel });
+  } catch {
+    return null;
+  }
+  // A request that dies before chatCore reports back (no credentials, client abort)
+  // would otherwise sit at "running" forever; idle runs are swept after the timeout.
+  const timer = setTimeout(() => {
+    updateModelAgentRun(runId, { status: "interrupted", endedAt: new Date().toISOString() }).catch(() => {});
+  }, CHAT_RUN_IDLE_MS);
+  timer.unref?.();
+  return { runId };
+}

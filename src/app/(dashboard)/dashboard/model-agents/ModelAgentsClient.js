@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Badge, Button, Card, Modal } from "@/shared/components";
+import { Badge, Button, Card, Modal, Toggle } from "@/shared/components";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import AgentGraph from "./AgentGraph";
 
@@ -28,6 +28,8 @@ export default function ModelAgentsClient() {
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState(null);
   const [filter, setFilter] = useState("");
+  const [autoTrack, setAutoTrack] = useState(false);
+  const [savingAutoTrack, setSavingAutoTrack] = useState(false);
   const outputRef = useRef(null);
 
   const loadRuns = useCallback(async () => {
@@ -41,17 +43,20 @@ export default function ModelAgentsClient() {
     let cancelled = false;
     (async () => {
       try {
-        const [mRes, rRes] = await Promise.all([
+        const [mRes, rRes, sRes] = await Promise.all([
           fetch("/api/v1/models", { cache: "no-store" }),
           fetch("/api/model-agents/runs", { cache: "no-store" }),
+          fetch("/api/settings", { cache: "no-store" }),
         ]);
         const mData = await mRes.json().catch(() => ({}));
         const rData = await rRes.json().catch(() => ({}));
+        const sData = await sRes.json().catch(() => ({}));
         if (cancelled) return;
         const list = (mData.data || []).map((m) => m.id).filter(Boolean);
         setModels(list);
         setModel(list[0] || "");
         if (rRes.ok) { setRuns(rData.runs || []); setStats(rData.stats); }
+        if (sRes.ok) setAutoTrack(!!sData.modelAgentAutoTrack);
       } catch (e) {
         if (!cancelled) setError(e.message);
       } finally {
@@ -82,8 +87,29 @@ export default function ModelAgentsClient() {
 
   const visibleRuns = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    return q ? runs.filter((r) => `${r.model} ${r.prompt} ${r.status}`.toLowerCase().includes(q)) : runs;
+    return q ? runs.filter((r) => `${r.model} ${r.prompt} ${r.status} ${r.source || "agent"}`.toLowerCase().includes(q)) : runs;
   }, [runs, filter]);
+
+  const toggleAutoTrack = async (next) => {
+    setAutoTrack(next);
+    setSavingAutoTrack(true);
+    setError("");
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ modelAgentAutoTrack: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not update auto-track setting");
+      setAutoTrack(!!data.modelAgentAutoTrack);
+    } catch (e) {
+      setAutoTrack(!next);
+      setError(e.message);
+    } finally {
+      setSavingAutoTrack(false);
+    }
+  };
 
   const spawn = async (event) => {
     event.preventDefault();
@@ -121,7 +147,17 @@ export default function ModelAgentsClient() {
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">Model agents</h1>
           <p className="mt-1 text-sm text-muted-foreground">Run independent tasks through the models already connected to 9router.</p>
         </div>
-        <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <div className="rounded-md border px-3 py-1.5">
+            <Toggle
+              size="sm"
+              checked={autoTrack}
+              disabled={savingAutoTrack}
+              onChange={toggleAutoTrack}
+              label="Auto-track chat"
+              title="Automatically track real chat requests here (skips warmup, bypass and internal calls)"
+            />
+          </div>
           <span className="rounded-md border px-3 py-2"><b className="text-foreground">{stats?.running ?? 0}</b> running</span>
           <span className="rounded-md border px-3 py-2"><b className="text-foreground">{stats?.queued ?? 0}</b> queued</span>
           <span className="rounded-md border px-3 py-2">limit <b className="text-foreground">{stats?.maxConcurrency ?? "—"}</b></span>
@@ -171,7 +207,7 @@ export default function ModelAgentsClient() {
               {loading && <tr><td colSpan={5} className="px-4 py-10 text-center text-sm text-muted-foreground">Loading runs…</td></tr>}
               {!loading && !visibleRuns.length && <tr><td colSpan={5} className="px-4 py-12 text-center"><p className="text-sm font-medium">No runs yet</p><p className="mt-1 text-xs text-muted-foreground">Choose a model and start your first agent above.</p></td></tr>}
               {visibleRuns.map((run) => <tr key={run.id} tabIndex={0} role="button" aria-label={`Open ${run.model} run`} onClick={() => setSelectedId(run.id)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelectedId(run.id); } }} className="cursor-pointer border-b outline-none last:border-0 hover:bg-muted/40 focus-visible:bg-muted/50">
-                <td className="px-4 py-3"><Badge variant={tone[run.status] || "default"} dot>{run.status}</Badge></td>
+                <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={tone[run.status] || "default"} dot>{run.status}</Badge>{run.source === "chat" && <Badge variant="default">chat</Badge>}</div></td>
                 <td className="truncate px-4 py-3 font-mono text-xs" title={run.model}>{run.model}</td>
                 <td className="px-4 py-3"><p className="line-clamp-2 break-words text-[13px]">{run.prompt}</p></td>
                 <td className="px-4 py-3 text-xs tabular-nums text-muted-foreground">{Number(run.tokensTotal || 0).toLocaleString()}</td>
@@ -186,14 +222,14 @@ export default function ModelAgentsClient() {
       <Modal isOpen={!!selected} onClose={() => setSelectedId(null)} title="Agent run" size="full">
         {selected && <div className="flex max-h-[80vh] flex-col gap-4 overflow-hidden">
           <div className="grid gap-3 sm:grid-cols-3">
-            <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Status</p><div className="mt-1"><Badge variant={tone[selected.status] || "default"} dot>{selected.status}</Badge></div></div>
+            <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Status</p><div className="mt-1 flex flex-wrap items-center gap-1.5"><Badge variant={tone[selected.status] || "default"} dot>{selected.status}</Badge>{selected.source === "chat" && <Badge variant="default">chat</Badge>}</div></div>
             <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Model</p><p className="mt-1 break-all font-mono text-xs">{selected.model}</p></div>
             <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Tokens · elapsed</p><p className="mt-1 text-sm tabular-nums">{Number(selected.tokensTotal || 0).toLocaleString()} <span className="text-muted-foreground">· {elapsed(selected)}</span></p></div>
           </div>
           {selected.error && <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{selected.error}</div>}
           <section><h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Task prompt</h3><pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-muted/20 p-3 text-xs">{selected.prompt}</pre></section>
-          <section className="flex min-h-0 flex-1 flex-col"><div className="mb-1.5 flex items-center justify-between"><h3 className="text-xs font-medium text-muted-foreground">Output</h3><span className="text-[11px] tabular-nums text-muted-foreground">{(selected.output || "").length.toLocaleString()} chars</span></div><pre ref={outputRef} className="min-h-40 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-muted/20 p-4 font-mono text-xs leading-relaxed">{selected.output || (ACTIVE.has(selected.status) ? "Waiting for model output…" : "No output")}</pre></section>
-          <div className="flex items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground"><span>Started {when(selected.startedAt || selected.createdAt)}{selected.endedAt ? ` · finished ${when(selected.endedAt)}` : ""}</span><div className="flex gap-2">{ACTIVE.has(selected.status) && <Button size="sm" variant="outline" onClick={() => stop(selected.id)}>Stop</Button>}<Button size="sm" variant="outline" onClick={() => remove(selected.id)}>Delete</Button><Button size="sm" onClick={() => setSelectedId(null)}>Done</Button></div></div>
+          <section className="flex min-h-0 flex-1 flex-col"><div className="mb-1.5 flex items-center justify-between"><h3 className="text-xs font-medium text-muted-foreground">Output</h3><span className="text-[11px] tabular-nums text-muted-foreground">{(selected.output || "").length.toLocaleString()} chars</span></div><pre ref={outputRef} className="min-h-40 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-muted/20 p-4 font-mono text-xs leading-relaxed">{selected.output || (selected.source === "chat" ? "Auto-tracked chat request — the response body is streamed to the client, not captured here." : ACTIVE.has(selected.status) ? "Waiting for model output…" : "No output")}</pre></section>
+          <div className="flex items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground"><span>Started {when(selected.startedAt || selected.createdAt)}{selected.endedAt ? ` · finished ${when(selected.endedAt)}` : ""}</span><div className="flex gap-2">{ACTIVE.has(selected.status) && selected.source !== "chat" && <Button size="sm" variant="outline" onClick={() => stop(selected.id)}>Stop</Button>}<Button size="sm" variant="outline" onClick={() => remove(selected.id)}>Delete</Button><Button size="sm" onClick={() => setSelectedId(null)}>Done</Button></div></div>
         </div>}
       </Modal>
     </div>

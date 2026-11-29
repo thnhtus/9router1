@@ -66,9 +66,15 @@ const DEFAULT_SETTINGS = {
   contextBudgetTokens: 60000,
   contextBudgetKeepToolResults: 8,
   contextBudgetFoldCap: 1500,
+  contextBudgetFoldHistory: true,
+  contextBudgetHistoryCap: 1200,
+  contextBudgetKeepHistory: 6,
   // Auto-continue a single-model answer cut off by the output limit (length/max_tokens/max_output_tokens).
   // Mirrors combo length continuation, but for direct model requests.
   autoContinueOnLength: true,
+  // Mirror real chat requests into the Model agents view (source "chat").
+  // Off by default: tracking writes one row per chat request, no extra model tokens.
+  modelAgentAutoTrack: false,
   // User-authored system prompt, injected independently of the built-in savers.
   customPromptEnabled: false,
   customPrompt: "",

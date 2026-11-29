@@ -6,9 +6,10 @@ import { ERROR_RULES, ERROR_KIND, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "
  * @param {number} backoffLevel - Current backoff level
  * @returns {number} Cooldown in milliseconds
  */
-export function getQuotaCooldown(backoffLevel = 0) {
+export function getQuotaCooldown(backoffLevel = 0, cooldownBaseOverride = null) {
   const level = Math.max(0, backoffLevel - 1);
-  const cooldown = BACKOFF_CONFIG.base * Math.pow(2, level);
+  const base = cooldownBaseOverride ?? BACKOFF_CONFIG.base;
+  const cooldown = base * Math.pow(2, level);
   return Math.min(cooldown, BACKOFF_CONFIG.max);
 }
 
@@ -37,7 +38,10 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
     if (rule.text && lowerError && lowerError.includes(rule.text)) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT };
+        const cooldownMs = rule.cooldownBaseOverride != null
+          ? getQuotaCooldown(newLevel, rule.cooldownBaseOverride)
+          : getQuotaCooldown(newLevel);
+        return { shouldFallback: true, cooldownMs, newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT };
       }
       return { shouldFallback: true, cooldownMs: rule.cooldownMs, kind: rule.kind || ERROR_KIND.TRANSIENT };
     }

@@ -326,6 +326,9 @@ export const TABLES = {
       tokensTotal: "INTEGER DEFAULT 0",
       requests: "TEXT NOT NULL DEFAULT '[]'",
       error: "TEXT",
+      source: "TEXT NOT NULL DEFAULT 'agent'", // agent | chat
+      routeModel: "TEXT",
+      endpoint: "TEXT",
       startedAt: "TEXT",
       endedAt: "TEXT",
       createdAt: "TEXT NOT NULL",

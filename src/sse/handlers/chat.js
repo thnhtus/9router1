@@ -18,7 +18,7 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
-import { runWithModelAgentTrace } from "@/lib/modelAgent/requestTrace.js";
+import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest } from "@/lib/modelAgent/requestTrace.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
@@ -164,6 +164,17 @@ async function handleChatInner(request, clientRawRequest = null) {
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) return bypassResponse.response || bypassResponse;
 
+  // Auto-track real chat requests into the Model agents view (source "chat").
+  const chatTrace = await beginChatAutoTrackIfEnabled({ request, body, modelStr, clientRawRequest, settings, isSkillPickRequest });
+  const dispatch = () => dispatchChat({ request, body, clientRawRequest, modelStr, apiKey, settings, isSkillPickRequest, contextMarker, keyAccess, sessionId });
+  return chatTrace ? runInChatTrace(chatTrace, dispatch) : dispatch();
+}
+
+/**
+ * Everything after the bypass check: memory, skill injection, combo expansion, dispatch.
+ * Split out so an auto-tracked chat request can run inside the model-agent trace (ALS).
+ */
+async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey, settings, isSkillPickRequest, contextMarker, keyAccess, sessionId }) {
   // Agent memory: off by default; any failure leaves the request untouched.
   if (!isSkillPickRequest && settings.memoryEnabled && apiKey) {
     try {
@@ -316,6 +327,28 @@ async function handleChatInner(request, clientRawRequest = null) {
 
   return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
+
+/**
+ * Starts an auto-tracked chat run (Model agents, source "chat") when enabled.
+ * Returns the trace, or null when the request stays untracked:
+ * - toggle off (settings.modelAgentAutoTrack)
+ * - child request of a model-agent run (x-9r-model-agent-run, already recorded there)
+ * - 9router self-calls (skill picker, x-9r-skill-pick)
+ * - requests without a user prompt
+ */
+async function beginChatAutoTrackIfEnabled({ request, body, modelStr, clientRawRequest, settings, isSkillPickRequest }) {
+  if (!settings.modelAgentAutoTrack) return null;
+  if (isModelAgentRunRequest(request.headers)) return null;
+  if (isSkillPickRequest) return null;
+  const prompt = lastUserText(body);
+  if (!prompt) return null;
+  return beginChatAutoTrack({
+    model: modelStr,
+    prompt: prompt.slice(0, 32000),
+    endpoint: clientRawRequest?.endpoint || "",
+  });
+}
+
 
 /**
  * Handle single model chat request

@@ -45,11 +45,28 @@ describe("checkFallbackError — request-scoped vs account-scoped failures", () 
     });
   });
 
-  it("falls back with backoff for queue-timeout-no-priority errors", () => {
+  it("falls back with a long cooldown for queue-timeout-no-priority errors", () => {
+    // The provider queues a ~100k-token prompt for 10 min without priority credit and then
+    // drops it. A 2s cooldown put the same oversized prompt straight back into that queue,
+    // burning another 10 min per attempt; the queue class now starts at 60s.
     const msg = "This request waited 10 min and the model had not started to answer; a request without priority credit is stopped after 10 min. Its prompt is about 92,289 tokens: a shorter one is read sooner. Send it again when the line is shorter.";
     expect(checkFallbackError(503, msg)).toEqual({
-      shouldFallback: true, cooldownMs: 2000, newBackoffLevel: 1, kind: ERROR_KIND.QUOTA,
+      shouldFallback: true, cooldownMs: 60000, newBackoffLevel: 1, kind: ERROR_KIND.QUOTA,
     });
+    expect(checkFallbackError(503, msg, 1)).toEqual({
+      shouldFallback: true, cooldownMs: 120000, newBackoffLevel: 2, kind: ERROR_KIND.QUOTA,
+    });
+  });
+
+  it("treats a per-account concurrency queue as a long-cooldown quota error", () => {
+    const msg = "This account already has a request running. Wait for its answer, then send the next one: one request at a time per account. With priority credit, an account runs up to 4 requests at once and they go first when the model is busy: https://cheapllm.shop/dashboard#priority ($2 of credit for $1)";
+    expect(checkFallbackError(429, msg)).toEqual({
+      shouldFallback: true, cooldownMs: 60000, newBackoffLevel: 1, kind: ERROR_KIND.QUOTA,
+    });
+  });
+
+  it("keeps the short backoff for ordinary rate-limit wording", () => {
+    expect(checkFallbackError(429, "rate limit reached").cooldownMs).toBe(2000);
   });
 
   it("does not fall back for an ordinary bad request", () => {

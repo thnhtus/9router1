@@ -67,7 +67,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInstructionIds, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, contextBudgetEnabled, contextBudgetTokens, contextBudgetKeepToolResults, contextBudgetFoldCap, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInstructionIds, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, contextBudgetEnabled, contextBudgetTokens, contextBudgetKeepToolResults, contextBudgetFoldCap, contextBudgetFoldHistory, contextBudgetHistoryCap, contextBudgetKeepHistory, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -356,10 +356,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       budgetTokens: contextBudgetTokens,
       keepToolResults: contextBudgetKeepToolResults,
       foldCapChars: contextBudgetFoldCap,
+      foldHistory: contextBudgetFoldHistory !== false,
+      historyCapChars: contextBudgetHistoryCap,
+      keepHistory: contextBudgetKeepHistory,
     });
     if (contextBudgetResult.applied) {
       xf.push(`CONTEXTBUDGET:${contextBudgetResult.folded}`);
-      if (log?.line) log.line(reqTag, "⚙", `context ${Math.round(contextBudgetResult.before/1000)}k→${Math.round(contextBudgetResult.after/1000)}k tokens (folded ${contextBudgetResult.folded})`);
+      const detail = contextBudgetResult.foldedHistory
+        ? `folded ${contextBudgetResult.foldedToolResults} tool + ${contextBudgetResult.foldedHistory} turns`
+        : `folded ${contextBudgetResult.foldedToolResults} tool`;
+      if (log?.line) log.line(reqTag, "⚙", `context ${Math.round(contextBudgetResult.before/1000)}k→${Math.round(contextBudgetResult.after/1000)}k tokens (${detail})`);
     }
   }
 

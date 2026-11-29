@@ -26,6 +26,24 @@ export async function createModelAgentRun({ id, model, prompt }) {
   return getModelAgentRun(id);
 }
 
+/** Lightweight row for an auto-tracked real chat request (no runner, no output capture). */
+export async function createChatModelAgentRun({ id, model, prompt, endpoint = "", routeModel = "" }) {
+  const db = await getAdapter();
+  const t = now();
+  db.run(
+    `INSERT INTO ${TABLE}(id, model, prompt, status, output, tokensTotal, source, routeModel, endpoint, startedAt, createdAt, updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, model, prompt, "running", "", 0, "chat", routeModel, endpoint, t, t, t],
+  );
+  return getModelAgentRun(id);
+}
+
+export async function incrementModelAgentTokens(id, tokens) {
+  if (!tokens) return null;
+  const db = await getAdapter();
+  db.run(`UPDATE ${TABLE} SET tokensTotal = COALESCE(tokensTotal, 0) + ?, updatedAt = ? WHERE id = ?`, [tokens, now(), id]);
+  return getModelAgentRun(id);
+}
+
 export async function getModelAgentRun(id) {
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]);
