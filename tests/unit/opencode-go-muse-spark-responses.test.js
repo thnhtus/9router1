@@ -6,6 +6,7 @@ import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.j
 import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
 import { getExecutor } from "../../open-sse/executors/index.js";
 import { OpenCodeGoExecutor } from "../../open-sse/executors/opencode-go.js";
+import { normalizeResponsesInput } from "../../open-sse/translator/formats/responsesApi.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import "../translator/registerAll.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
@@ -44,6 +45,19 @@ describe("ocg/muse-spark-1.3-contributor catalog", () => {
       thinkingFormat: "openai",
     });
     expect(getThinkingLevels(PROVIDER, MODEL)).toContain("xhigh");
+  });
+});
+
+describe("Responses input orphan output handling", () => {
+  it("drops function_call_output items without a surviving named call", () => {
+    const input = [
+      { type: "function_call", call_id: "ok", name: "tool" },
+      { type: "function_call", call_id: "nameless", name: " " },
+      { type: "function_call_output", call_id: "ok", output: "result" },
+      { type: "function_call_output", call_id: "nameless", output: "orphan" },
+      { type: "function_call_output", call_id: "missing", output: "orphan" },
+    ];
+    expect(normalizeResponsesInput(input).map((item) => item.call_id)).toEqual(["ok", "nameless", "ok"]);
   });
 });
 
@@ -92,8 +106,10 @@ describe("OpenCodeGoExecutor routing + sanitization", () => {
         { type: "function_call", call_id: "x".repeat(100), name: "read", arguments: args },
         { type: "function_call", call_id: "bad", name: "   ", arguments: "{}" },
         { type: "function_call", call_id: "frag", name: "exec", arguments: "{not json" },
-        { type: "function_call_output", call_id: "c1", output: { ok: true, text: "héllo \"w\"" } },
-        { type: "function_call_output", call_id: "c2", output: null },
+        { type: "function_call_output", call_id: "x".repeat(100), output: { ok: true, text: "héllo \"w\"" } },
+        { type: "function_call_output", call_id: "frag", output: null },
+        // orphan output (no matching function_call) must be dropped, not forwarded (#444)
+        { type: "function_call_output", call_id: "call_f2b5a217", output: "stale" },
       ],
       tools: [
         { type: "function", function: { name: "read", description: "r", parameters: { type: "object", properties: {} } } },
@@ -118,6 +134,7 @@ describe("OpenCodeGoExecutor routing + sanitization", () => {
     // invalid fragment coerced, never double-encoded
     expect(calls[1].arguments).toBe("{}");
     const outputs = out.input.filter((i) => i.type === "function_call_output");
+    expect(outputs).toHaveLength(2);
     expect(JSON.parse(outputs[0].output)).toEqual({ ok: true, text: "héllo \"w\"" });
     expect(outputs[1].output).toBe("");
   });

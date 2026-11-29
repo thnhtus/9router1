@@ -66,6 +66,9 @@ const DEFAULT_SETTINGS = {
   contextBudgetTokens: 60000,
   contextBudgetKeepToolResults: 8,
   contextBudgetFoldCap: 1500,
+  // Auto-continue a single-model answer cut off by the output limit (length/max_tokens/max_output_tokens).
+  // Mirrors combo length continuation, but for direct model requests.
+  autoContinueOnLength: true,
   // User-authored system prompt, injected independently of the built-in savers.
   customPromptEnabled: false,
   customPrompt: "",

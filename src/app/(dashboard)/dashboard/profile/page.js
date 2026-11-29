@@ -81,11 +81,7 @@ export default function ProfilePage() {
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyTestLoading, setProxyTestLoading] = useState(false);
 
-  const [isRemoteHost, setIsRemoteHost] = useState(false);
-  useEffect(() => {
-    if (typeof window !== "undefined")
-      setIsRemoteHost(!["localhost", "127.0.0.1", "::1"].includes(window.location.hostname));
-  }, []);
+  const isRemoteHost = typeof window !== "undefined" && !["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
 
   useEffect(() => {
     fetch("/api/settings")
@@ -307,6 +303,21 @@ export default function ProfilePage() {
       }
     } catch (err) {
       console.error("Failed to update sticky limit:", err);
+    }
+  };
+
+  const updateAutoContinueOnLength = async (enabled) => {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoContinueOnLength: enabled }),
+      });
+      if (res.ok) {
+        setSettings(prev => ({ ...prev, autoContinueOnLength: enabled }));
+      }
+    } catch (err) {
+      console.error("Failed to update autoContinueOnLength:", err);
     }
   };
 
@@ -1514,6 +1525,21 @@ export default function ProfilePage() {
                 />
               </div>
             )}
+
+            {/* Auto-continue on length */}
+            <div className="flex items-start sm:items-center justify-between gap-4 pt-4 border-t border-border/50">
+              <div className="flex-1 min-w-0">
+                <p className="font-medium text-sm sm:text-base">Auto-continue on length</p>
+                <p className="text-xs sm:text-sm text-muted-foreground">
+                  Automatically continue replies cut off by the output token limit
+                </p>
+              </div>
+              <Toggle
+                checked={settings.autoContinueOnLength !== false}
+                onChange={() => updateAutoContinueOnLength(settings.autoContinueOnLength === false)}
+                disabled={loading}
+              />
+            </div>
 
             <p className="text-xs text-muted-foreground italic pt-2 border-t border-border/50">
               {settings.fallbackStrategy === "round-robin"

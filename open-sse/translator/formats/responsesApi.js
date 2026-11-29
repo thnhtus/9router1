@@ -8,17 +8,37 @@ import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
  * @param {string|Array} input - raw input from Responses API body
  * @returns {Array|null} normalized array or null if invalid
  */
+export function pruneOrphanResponsesOutputs(items) {
+  if (!Array.isArray(items)) return items;
+  const callIds = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if ((item.type === RESPONSES_ITEM.FUNCTION_CALL || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL)
+      && typeof item.name === "string" && item.name.trim() !== "" && item.call_id) {
+      callIds.add(clampResponsesCallId(item.call_id));
+    }
+  }
+  return items.filter((item) => {
+    if (!item || typeof item !== "object") return true;
+    if (item.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
+      return Boolean(item.call_id && callIds.has(clampResponsesCallId(item.call_id)));
+    }
+    return true;
+  });
+}
+
 export function normalizeResponsesInput(input) {
   if (typeof input === "string") {
     const text = input.trim() === "" ? "..." : input;
     return [{ type: RESPONSES_ITEM.MESSAGE, role: ROLE.USER, content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text }] }];
   }
   if (Array.isArray(input)) {
+    const pruned = pruneOrphanResponsesOutputs(input);
     // Empty input[] would produce messages:[] which all providers reject (#389)
-    if (input.length === 0) {
+    if (pruned.length === 0) {
       return [{ type: RESPONSES_ITEM.MESSAGE, role: ROLE.USER, content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text: "..." }] }];
     }
-    return input;
+    return pruned;
   }
   return null;
 }
@@ -33,7 +53,7 @@ let responsesCallIdSeq = 0;
 
 export function clampResponsesCallId(id) {
   if (typeof id !== "string" || !id) return `call_${Date.now()}_${(responsesCallIdSeq += 1)}`;
-  return id.length > MAX_RESPONSES_CALL_ID_LEN ? id.substring(0, MAX_RESPONSES_CALL_ID_LEN) : id;
+  return id.length > MAX_RESPONSES_CALL_ID_LEN ? id.slice(0, MAX_RESPONSES_CALL_ID_LEN) : id;
 }
 
 // Single-stringify: objects → JSON once; valid JSON strings pass through untouched;
@@ -94,7 +114,6 @@ export function convertResponsesApiFormat(body) {
 
   // Group items by conversation turn
   let currentAssistantMsg = null;
-  let pendingToolCalls = [];
   let pendingToolResults = [];
 
   const inputItems = normalizeResponsesInput(body.input);

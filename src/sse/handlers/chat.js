@@ -12,6 +12,7 @@ import { getSettings } from "@/lib/localDb";
 import { selectPromptInstructions } from "@/lib/promptInstructions";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { continueOnLength, continueJsonOnLength } from "open-sse/services/lengthContinuation.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
@@ -319,7 +320,7 @@ async function handleChatInner(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, { skipContinue = false } = {}) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -541,6 +542,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       if (chatSettings.memoryEvalEnabled) {
         const sessionId = resolveSessionIdentity({ headers: clientRawRequest?.headers, body })?.sessionId;
         if (sessionId) scheduleSessionEval(sessionId, { ownerType: "agent", ownerId: memoryOwnerIdFromKey(apiKey) || apiKey });
+      }
+      if (!skipContinue && chatSettings.autoContinueOnLength !== false) {
+        const contOpts = {
+          body,
+          models: [modelStr],
+          from: 0,
+          handleSingleModel: (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, requestedModel, { skipContinue: true }),
+          log,
+        };
+        const ct = result.response?.headers?.get?.("content-type") || "";
+        if (ct.includes("application/json")) return continueJsonOnLength(result.response, contOpts);
+        return continueOnLength(result.response, contOpts);
       }
       return result.response;
     }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { continueOnLength, CONTINUE_PROMPT } from "../../open-sse/services/lengthContinuation.js";
+import { continueOnLength, continueJsonOnLength, CONTINUE_PROMPT } from "../../open-sse/services/lengthContinuation.js";
 
 const enc = new TextEncoder();
 const frame = (delta, finish = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -102,7 +102,7 @@ describe("continueOnLength", () => {
   });
 });
 
-import { continueJsonOnLength, addUsage, joinSeam } from "../../open-sse/services/lengthContinuation.js";
+import { addUsage, joinSeam } from "../../open-sse/services/lengthContinuation.js";
 
 const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json" } });
 const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
