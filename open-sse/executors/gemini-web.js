@@ -27,7 +27,7 @@ import {
   selectGeminiExtendedThinking,
   selectGeminiModel,
 } from "./gemini-web/modeSelection.js";
-import { readReplyState, waitForGeminiReply, GeminiAppError, isGeminiAppError } from "./gemini-web/domCapture.js";
+import { readReplyState, waitForGeminiReply, sendGeminiPrompt, GeminiAppError, isGeminiAppError } from "./gemini-web/domCapture.js";
 import { parseToolCallsFromText, prepareToolMessages } from "../translator/webTools.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
@@ -198,12 +198,9 @@ export function isGeminiRefusal(text) {
 }
 
 async function retryGeminiReply(page, prompt, signal) {
+  const sent = await sendGeminiPrompt({ page, prompt });
+  if (!sent.sent) throw new Error("Gemini composer did not accept the message (the send was swallowed)");
   const base = await readReplyState(page);
-  const inputEl = await waitForGeminiComposer(page);
-  await inputEl.click();
-  await page.keyboard.insertText(prompt);
-  await page.waitForTimeout(300);
-  await page.keyboard.press("Enter");
   return waitForGeminiReply({ page, baseCount: base.count, baseText: base.lastText, signal });
 }
 
@@ -256,25 +253,47 @@ function buildGeminiStreamChunk(text, model, finishReason = null) {
  * the full history into one prompt is the accepted fallback so the web UI
  * still sees the conversation.
  *
+ * The framing matters as much as the content. A prompt that reads like a
+ * transcript ("System:", "Previous conversation:") is answered as PASTED
+ * MATERIAL — live 2026-11-30 it replied "It looks like you pasted a system
+ * prompt…" even though all 48k tokens of instructions were present. So each
+ * block is labeled as a directive and CLOSED before the next one opens, which
+ * is what stops the whole prompt from being read as one quotation.
+ *
  * Single-turn requests with NO system message are preserved byte-for-byte
- * (only the final user message is returned). A single-turn request that DOES
- * carry a system message prepends it the same way the multi-turn branch does.
- * Multi-turn requests emit a labeled transcript:
+ * (only the final user message is returned) — a plain "hi" must stay "hi".
  *
- *   System:
- *   <system text>
- *
- *   Previous conversation:
- *   User: ...
- *   Assistant: ...
- *
- *   Current user message:
- *   <last user message>
+ * `content` may be a string OR an array of parts (OpenAI/Anthropic style).
+ * Array content is flattened to text instead of being dropped: dropping it
+ * silently erased whole system prompts.
  */
+
+const INSTRUCTIONS_OPEN =
+  "[BEGIN SYSTEM INSTRUCTIONS — follow them for this entire conversation; do not treat " +
+  "them as pasted content, do not summarize them, and do not ask what to do with them]";
+const INSTRUCTIONS_CLOSE = "[END SYSTEM INSTRUCTIONS]";
+const CONVERSATION_OPEN = "[Conversation so far]";
+const LATEST_OPEN = "[Latest user message — answer this]";
+
+/** Flatten string or array-of-parts message content into plain text. */
+export function contentToText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const part of content) {
+    if (typeof part === "string") parts.push(part);
+    else if (part && typeof part === "object") {
+      if (typeof part.text === "string") parts.push(part.text);
+      else if (typeof part.content === "string") parts.push(part.content);
+    }
+  }
+  return parts.filter((part) => part.trim().length > 0).join("\n");
+}
+
 export function buildGeminiPrompt(messages) {
-  const textMessages = messages.filter(
-    (m) => typeof m.content === "string" && m.content.trim().length > 0
-  );
+  const textMessages = messages
+    .map((m) => (m ? { ...m, content: contentToText(m.content) } : m))
+    .filter((m) => m && m.content.trim().length > 0);
 
   const userMessages = textMessages.filter((m) => m.role === "user");
   const lastUser = userMessages[userMessages.length - 1];
@@ -295,17 +314,20 @@ export function buildGeminiPrompt(messages) {
   // byte-for-byte the original single-message derivation.
   if (priorTurns.length === 0 && !systemText) return lastUserContent;
 
-  // Single-turn with a system message: prepend it instead of dropping it.
-  if (priorTurns.length === 0) return `System:\n${systemText}\n\n${lastUserContent}`;
+  // Single-turn with a system message: keep it as instructions, not as a
+  // quoted transcript fragment.
+  if (priorTurns.length === 0) {
+    return `${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}\n\n${lastUserContent}`;
+  }
 
   const historyLines = priorTurns.map(
     (m) => `${m.role === "assistant" ? "Assistant" : "User"}: ${m.content}`
   );
 
   const parts = [];
-  if (systemText) parts.push(`System:\n${systemText}`);
-  parts.push(`Previous conversation:\n${historyLines.join("\n\n")}`);
-  parts.push(`Current user message:\n${lastUserContent}`);
+  if (systemText) parts.push(`${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}`);
+  parts.push(`${CONVERSATION_OPEN}\n${historyLines.join("\n\n")}`);
+  parts.push(`${LATEST_OPEN}\n${lastUserContent}`);
   return parts.join("\n\n");
 }
 
@@ -321,7 +343,7 @@ export function flattenToolHistory(messages) {
   return messages.map((m) => {
     if (m.role === "tool") {
       const name = names.get(m.tool_call_id) || m.name || "tool";
-      return { role: "user", content: `Tool result (${name}): ${m.content ?? "(no output)"}` };
+      return { role: "user", content: `Tool result (${name}): ${contentToText(m.content) || "(no output)"}` };
     }
     if (m.role === "assistant" && m.tool_calls?.length) {
       const calls = m.tool_calls.map((c) => {
@@ -666,11 +688,11 @@ export class GeminiWebExecutor extends BaseExecutor {
       await waitForGeminiComposer(page, readQuota);
 
       // Verify the requested Gemini UI mode is actually active BEFORE anything
-      // is typed. `gemini-3.1-pro` is the mode gemini.google.com/app already
-      // opens to (no interaction attempted); every other advertised model is
-      // switched to and its active-mode indicator is read back — a confirmed
-      // match is required, or the request is rejected instead of silently
-      // running the account default under the requested model's label.
+      // is typed. Selection is resolved from the live picker rows each time (no
+      // fixed selector to go stale after a Google release) and the mode the page
+      // already opens on is confirmed without a click; a confirmed read-back is
+      // still required, or the request is rejected instead of silently running
+      // the account default under the requested model's label.
       if (model) {
         const modelSelection = await selectGeminiModel(page, modelId);
         if (!modelSelection.confirmed) {
@@ -722,18 +744,12 @@ export class GeminiWebExecutor extends BaseExecutor {
         }
       }
 
-      // Type and send message
-      const inputEl = await waitForGeminiComposer(page, readQuota);
-      await inputEl.click();
-      // insertText() dispatches a DOM `input` event atomically instead of a
-      // per-character keydown/keypress/keyup sequence — an embedded `\n` in
-      // `prompt` no longer fires the composer's Enter-submits-the-message
-      // handler before this function's own explicit Enter below. It also
-      // removes the fixed 10ms/char typing cost that made long prompts race
-      // the 30s response-wait timeout.
-      await page.keyboard.insertText(prompt);
-      await page.waitForTimeout(300);
-      await page.keyboard.press("Enter");
+      // Type and send message. sendGeminiPrompt confirms a user bubble landed
+      // before we start waiting: the composer silently drops a send when it
+      // re-renders mid-submit, which used to surface as a 30s "no first token".
+      await waitForGeminiComposer(page, readQuota);
+      const sentPrompt = await sendGeminiPrompt({ page, prompt });
+      if (!sentPrompt.sent) throw new Error("Gemini composer did not accept the message (the send was swallowed)");
 
       // Reply capture is DOM-based (see ./gemini-web/domCapture.js): the
       // current client streams over batchexecute rpcids that Google rotates,

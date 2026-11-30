@@ -308,67 +308,112 @@ async function gatherBillingEvidence(c) {
 }
 
 /**
+ * Judge chain for "is this free without billing?". Jev first (free, noAuth), then
+ * backup System One judges used when the primary is out of quota / rate limited.
+ * Each entry is a router model id (providerAlias/modelId). The first that answers
+ * is used; the primary keeps the authoritative green gate, backups are "judge:".
+ * Override with the SNIFFER_JUDGE_MODEL env var or opts.routerModel.
+ */
+export const JUDGE_CHAIN = [
+  "oc/jev-1.13-free", // primary — opencode free lane, noAuth
+  "ocz/jev-1.13-free", // same model on the keyed Free lane (backup when oc quota ends)
+  "nace/drex-max",
+  "ollama/clef-flash",
+  "cloudflare-ai/@cf/cloudflare/clef-flash",
+];
+
+/** One System One judge attempt. Throws when the judge is unreachable/quota-exhausted. */
+async function judgeOnce(routerModel, candidate, evidence) {
+  const { handleSystemoneCore } = await import("open-sse/handlers/systemoneCore.js");
+  const { getModelInfo } = await import("@/sse/services/model.js");
+  const { getProviderCredentials } = await import("@/sse/services/auth.js");
+  const { checkAndRefreshToken } = await import("@/sse/services/tokenRefresh.js");
+
+  const { provider, model } = (await getModelInfo(routerModel)) || {};
+  if (!provider) throw new Error(`unknown judge model ${routerModel}`);
+  const creds = await getProviderCredentials(provider, new Set(), model);
+  if (!creds || creds.allRateLimited) throw new Error(`no credentials for ${provider}`);
+
+  const result = await handleSystemoneCore({
+    body: {
+      model,
+      state: `Provider: ${candidate.name || candidate.id}\nWebsite: ${candidate.website || ""}\nAPI: ${candidate.baseUrl || ""}\nCatalog note: ${candidate.notice || ""}\n\nEvidence:\n${evidence}`,
+      questions: {
+        freeUsable: {
+          type: "choice",
+          instructions: "Can a new user call this API for free WITHOUT first adding a credit card, billing method or paid plan? " +
+            "yes = free usage needs no card/billing. no = card/billing/top-up/paid plan required before requests work (one-off trial credits that need a card count as no). " +
+            "unknown = evidence does not say.",
+          criteria: { yes: null, no: null, unknown: null },
+        },
+      },
+    },
+    modelInfo: { provider, model },
+    credentials: await checkAndRefreshToken(provider, creds),
+    timeoutMs: 20000,
+  });
+  if (!result?.success) throw new Error(result?.error || `judge HTTP ${result?.status}`);
+  const a = (await result.response.json())?.answers?.freeUsable;
+  const choice = String(a?.choice || "").toLowerCase();
+  if (!["yes", "no", "unknown"].includes(choice)) throw new Error("judge gave no answer");
+  return { choice, confidence: a.confidence ?? null };
+}
+
+/**
  * Is the provider usable without adding billing (card / paid plan)? Evidence = REA recon
  * text posted by the agent (opts.evidence) or a plain fetch of website + /pricing.
- * Jev (System One, free oc/jev-1.13-free) judges it; keyword heuristic if Jev is down.
- * @returns {Promise<{freeUsable:"yes"|"no"|"unknown", confidence:number|null, source:string, evidence:string|null, checkedAt:string, error?:string}>}
+ * Judges are tried in order (JUDGE_CHAIN) so a Jev quota/rate-limit outage falls back to
+ * another System One judge instead of dropping straight to the keyword heuristic.
+ * @returns {Promise<{freeUsable:"yes"|"no"|"unknown", confidence:number|null, source:string, judgeModel:string|null, evidence:string|null, checkedAt:string, attempts?:object[], error?:string}>}
  */
 export async function checkFreeUsable(candidate, opts = {}) {
   const checkedAt = new Date().toISOString();
   const evidence = String(opts.evidence || (await gatherBillingEvidence(candidate))).slice(0, 6000);
   if (!evidence.trim()) return { freeUsable: "unknown", confidence: null, source: "no-evidence", evidence: null, checkedAt };
-  const routerModel = opts.routerModel || "oc/jev-1.13-free";
   const base = { evidence: evidence.slice(0, 1500), evidenceSource: opts.evidence ? opts.evidenceSource || "rea" : "fetch", checkedAt };
 
-  try {
-    const { handleSystemoneCore } = await import("open-sse/handlers/systemoneCore.js");
-    const { getModelInfo } = await import("@/sse/services/model.js");
-    const { getProviderCredentials } = await import("@/sse/services/auth.js");
-    const { checkAndRefreshToken } = await import("@/sse/services/tokenRefresh.js");
+  const chain = opts.routerModel
+    ? [opts.routerModel]
+    : (process.env.SNIFFER_JUDGE_MODEL ? [process.env.SNIFFER_JUDGE_MODEL, ...JUDGE_CHAIN] : JUDGE_CHAIN);
+  const attempts = [];
 
-    const { provider, model } = (await getModelInfo(routerModel)) || {};
-    if (!provider) throw new Error(`unknown Jev model ${routerModel}`);
-    const creds = await getProviderCredentials(provider, new Set(), model);
-    if (!creds || creds.allRateLimited) throw new Error(`no credentials for ${provider}`);
-
-    const result = await handleSystemoneCore({
-      body: {
-        model,
-        state: `Provider: ${candidate.name || candidate.id}\nWebsite: ${candidate.website || ""}\nAPI: ${candidate.baseUrl || ""}\nCatalog note: ${candidate.notice || ""}\n\nEvidence:\n${evidence}`,
-        questions: {
-          freeUsable: {
-            type: "choice",
-            instructions: "Can a new user call this API for free WITHOUT first adding a credit card, billing method or paid plan? " +
-              "yes = free usage needs no card/billing. no = card/billing/top-up/paid plan required before requests work (one-off trial credits that need a card count as no). " +
-              "unknown = evidence does not say.",
-            criteria: { yes: null, no: null, unknown: null },
-          },
-        },
-      },
-      modelInfo: { provider, model },
-      credentials: await checkAndRefreshToken(provider, creds),
-      timeoutMs: 20000,
-    });
-    if (!result?.success) throw new Error(result?.error || `Jev HTTP ${result?.status}`);
-    const a = (await result.response.json())?.answers?.freeUsable;
-    const choice = String(a?.choice || "").toLowerCase();
-    if (!["yes", "no", "unknown"].includes(choice)) throw new Error("Jev gave no answer");
-    const conf = a.confidence ?? null;
-    // An explicit billing phrase overrides Jev, so "add a credit card" is never greenlit.
-    // Low confidence is kept as-is; passesFreeGate rejects it.
-    if (choice !== "no" && billingHeuristic(evidence) === "no") {
-      return { freeUsable: "no", confidence: null, source: "heuristic", jevChoice: choice, ...base };
+  for (const routerModel of chain) {
+    try {
+      const { choice, confidence } = await judgeOnce(routerModel, candidate, evidence);
+      const primary = routerModel === JUDGE_CHAIN[0];
+      const source = `${primary ? "jev" : "judge"}:${routerModel}`;
+      // An explicit billing phrase overrides any judge, so "add a credit card" is never greenlit.
+      // Low confidence is kept as-is; passesFreeGate rejects it.
+      if (choice !== "no" && billingHeuristic(evidence) === "no") {
+        return { freeUsable: "no", confidence: null, source: "heuristic", judgeChoice: choice, judgeModel: routerModel, attempts, ...base };
+      }
+      return { freeUsable: choice, confidence, source, judgeModel: routerModel, attempts, ...base };
+    } catch (err) {
+      attempts.push({ model: routerModel, error: err.message });
     }
-    return { freeUsable: choice, confidence: conf, source: `jev:${routerModel}`, ...base };
-  } catch (err) {
-    return { freeUsable: billingHeuristic(evidence), confidence: null, source: "heuristic", error: err.message, ...base };
   }
+
+  // Every judge failed (all out of quota): fall back to the keyword heuristic, never auto-green.
+  return {
+    freeUsable: billingHeuristic(evidence),
+    confidence: null,
+    source: "heuristic",
+    judgeModel: null,
+    attempts,
+    error: attempts.map((a) => `${a.model}: ${a.error}`).join("; "),
+    ...base,
+  };
 }
 
-/** Install gate: only a Jev "yes" with confidence >= 0.6. A heuristic "yes" (Jev down) never passes. */
+/**
+ * Install gate: an authoritative judge "yes" with confidence >= 0.6.
+ * `jev:` is the primary, `judge:` is a backup judge — both qualify once a judge passes;
+ * a plain heuristic "yes" (every judge down) never passes and needs force.
+ */
 export const passesFreeGate = (p) => {
   const fc = p?.freeCheck;
-  return fc?.freeUsable === "yes" && String(fc.source).startsWith("jev:") && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+  const src = String(fc?.source || "");
+  return fc?.freeUsable === "yes" && (src.startsWith("jev:") || src.startsWith("judge:")) && typeof fc.confidence === "number" && fc.confidence >= 0.6;
 };
 
 /**

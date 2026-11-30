@@ -55,6 +55,9 @@ const MODE_ITEM = MODE_ITEM_SELECTORS.join(",");
 // failure-free match and the live model catalog.
 const UPSELL_ROW_PATTERN = /\b(carbon|upsell|upgrade to|try pro|learn more)\b/i;
 
+// Action rows in the same menu that are not modes (signed-out accounts see one).
+const SIGN_IN_ROW_PATTERN = /\b(sign in|get more access)\b/i;
+
 // Model -> Gemini UI mode map for the advertised ids. Keep the two catalogs in
 // sync: an advertised model with no entry here fails closed as `unknown_model`.
 export const GEMINI_WEB_MODEL_MODES = {
@@ -200,6 +203,23 @@ async function currentModeLabel(page, button) {
 }
 
 /**
+ * True when gemini.google.com is showing its signed-out shell for this
+ * browser context. Two independent markers, either is enough: a ServiceLogin
+ * link (anonymous users get one) or the placeholder avatar Google serves for
+ * "not signed in" (`…/a/default-user=`). A signed-out page still renders the
+ * mode menu, which is exactly why a row click silently does nothing there.
+ */
+export async function isGeminiSignedOut(page) {
+  return page
+    .evaluate(() => {
+      const login = document.querySelector('a[href*="accounts.google.com/ServiceLogin"]');
+      if (login) return true;
+      return !!document.querySelector('img[src*="/a/default-user"]');
+    })
+    .catch(() => false);
+}
+
+/**
  * Enumerate the picker's option rows. Used by both the mode switch (to pick a
  * row) and the live model catalog (to advertise whatever the account really
  * offers). Rows are returned in DOM order with their visible text split into
@@ -233,6 +253,10 @@ export async function readModeOptions(page, timeoutMs = 5000) {
             title: lines[0] || "",
             description: lines.slice(1).join(" "),
             checked,
+            // Only radio rows are modes. The picker also renders action rows
+            // ("Sign in / Get more access", role=menuitem) that must never be
+            // advertised as a model or clicked as a mode.
+            isMode: node.getAttribute("aria-checked") !== null || node.getAttribute("aria-selected") !== null,
           };
         });
     }, MODE_ITEM)
@@ -252,7 +276,13 @@ function toIdPart(title) {
 export function optionsToModels(options = []) {
   const used = new Set();
   return options
-    .filter((option) => option.title && !UPSELL_ROW_PATTERN.test(option.text || ""))
+    .filter(
+      (option) =>
+        option.title &&
+        option.isMode !== false &&
+        !UPSELL_ROW_PATTERN.test(option.text || "") &&
+        !SIGN_IN_ROW_PATTERN.test(option.text || "")
+    )
     .map((option) => {
       // Keep the already-advertised id when the row is a mode we know ("Everyday
       // help" IS gemini-web-hydrogen): saved combos, clients and the static
@@ -289,7 +319,13 @@ export async function selectGeminiUiMode(page, descriptor, timeoutMs = 5000) {
   const { options, reason } = await readModeOptions(page, timeoutMs);
   if (reason === "control_not_found") return { confirmed: false, reason, descriptor };
 
-  const matches = options.filter((option) => itemText.test(option.text) && !UPSELL_ROW_PATTERN.test(option.text));
+  const matches = options.filter(
+    (option) =>
+      option.isMode !== false &&
+      itemText.test(option.text) &&
+      !UPSELL_ROW_PATTERN.test(option.text) &&
+      !SIGN_IN_ROW_PATTERN.test(option.text)
+  );
   const target = matches.find((option) => !option.checked) ?? matches[0];
   if (!target) {
     await page.keyboard.press("Escape").catch(() => {});
@@ -299,6 +335,14 @@ export async function selectGeminiUiMode(page, descriptor, timeoutMs = 5000) {
   // Already the active mode (the page can open on it): no click needed, but the
   // indicator still has to confirm it below.
   if (!target.checked) {
+    // A signed-out session renders the mode rows but cannot switch modes at
+    // all — clicking one never takes effect (observed live 2026-11-30: the
+    // click waits forever and the trigger stays "Auto"). Report that as its own
+    // reason instead of blaming the indicator; the fix is re-logging.
+    if (await isGeminiSignedOut(page)) {
+      await page.keyboard.press("Escape").catch(() => {});
+      return { confirmed: false, reason: "session_signed_out", descriptor };
+    }
     await page
       .locator(MODE_ITEM)
       .nth(target.index)
@@ -311,6 +355,10 @@ export async function selectGeminiUiMode(page, descriptor, timeoutMs = 5000) {
   // ("currently Hydrogen", or the row's own title on newer builds) and the
   // row's own checked state. Both come from the live page, neither from the
   // click we just made.
+  return confirmActiveMode(page, descriptor, target, timeoutMs);
+}
+
+async function confirmActiveMode(page, descriptor, target, timeoutMs) {
   const opened = await resolveModeButton(page, timeoutMs);
   const label = await currentModeLabel(page, opened);
   const rowChecked = await page
@@ -318,7 +366,7 @@ export async function selectGeminiUiMode(page, descriptor, timeoutMs = 5000) {
     .nth(target.index)
     .getAttribute("aria-checked")
     .catch(() => null);
-  const labelConfirmed = !!label && (indicatorPattern.test(label) || labelMatchesTitle(label, target.title));
+  const labelConfirmed = !!label && (labelMatchesTitle(label, target.title) || descriptor.indicatorPattern.test(label));
 
   await page.keyboard.press("Escape").catch(() => {});
   await sleep(250);
@@ -367,7 +415,9 @@ export async function selectGeminiModel(page, modelId, timeoutMs) {
 export async function selectGeminiExtendedThinking(page, timeoutMs = 5000) {
   const descriptor = GEMINI_WEB_EXTENDED_THINKING_MODE;
   const { options } = await readModeOptions(page, timeoutMs);
-  const target = options.find((option) => descriptor.radioText.test(option.title || option.text));
+  const target = options.find(
+    (option) => option.isMode !== false && descriptor.radioText.test(option.title || option.text)
+  );
   if (!target) {
     await page.keyboard.press("Escape").catch(() => {});
     await sleep(250);
@@ -394,6 +444,10 @@ const REASON_DETAIL = {
   control_not_found: "the Gemini UI control used to switch modes was not found",
   indicator_not_found: "the active-mode indicator used to confirm the switch was not found",
   indicator_mismatch: "the active-mode indicator did not confirm the switch after attempting it",
+  session_signed_out:
+    "the connected Gemini web session is signed out, so its mode picker cannot switch modes. " +
+    "Only the default mode answers while signed out — reconnect this provider's cookies to use " +
+    "the other modes",
 };
 
 /**

@@ -465,6 +465,25 @@ exports[`GOLDEN buildHeaders (default executor providers) > chatgpt-web → head
 }
 `;
 
+exports[`GOLDEN buildHeaders (default executor providers) > cheapllm → headers (apiKey / oauth) 1`] = `
+{
+  "apiKey": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "nonStream": {
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "oauth": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+}
+`;
+
 exports[`GOLDEN buildHeaders (default executor providers) > chutes → headers (apiKey / oauth) 1`] = `
 {
   "apiKey": {
@@ -1068,6 +1087,25 @@ exports[`GOLDEN buildHeaders (default executor providers) > inception → header
 }
 `;
 
+exports[`GOLDEN buildHeaders (default executor providers) > inferbase → headers (apiKey / oauth) 1`] = `
+{
+  "apiKey": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "nonStream": {
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "oauth": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+}
+`;
+
 exports[`GOLDEN buildHeaders (default executor providers) > inference-net → headers (apiKey / oauth) 1`] = `
 {
   "apiKey": {
@@ -1207,6 +1245,25 @@ exports[`GOLDEN buildHeaders (default executor providers) > llm7 → headers (ap
 `;
 
 exports[`GOLDEN buildHeaders (default executor providers) > longcat → headers (apiKey / oauth) 1`] = `
+{
+  "apiKey": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "nonStream": {
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "oauth": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+}
+`;
+
+exports[`GOLDEN buildHeaders (default executor providers) > merkium → headers (apiKey / oauth) 1`] = `
 {
   "apiKey": {
     "Accept": "text/event-stream",
@@ -1945,6 +2002,25 @@ exports[`GOLDEN buildHeaders (default executor providers) > stepfun → headers 
 }
 `;
 
+exports[`GOLDEN buildHeaders (default executor providers) > synap → headers (apiKey / oauth) 1`] = `
+{
+  "apiKey": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "nonStream": {
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "oauth": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+}
+`;
+
 exports[`GOLDEN buildHeaders (default executor providers) > tencent → headers (apiKey / oauth) 1`] = `
 {
   "apiKey": {
@@ -2098,6 +2174,25 @@ exports[`GOLDEN buildHeaders (default executor providers) > vercel-ai-gateway �
 `;
 
 exports[`GOLDEN buildHeaders (default executor providers) > vertex-ai-express → headers (apiKey / oauth) 1`] = `
+{
+  "apiKey": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "nonStream": {
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+  "oauth": {
+    "Accept": "text/event-stream",
+    "Authorization": "Bearer <TOK>",
+    "Content-Type": "application/json",
+  },
+}
+`;
+
+exports[`GOLDEN buildHeaders (default executor providers) > vlm-run → headers (apiKey / oauth) 1`] = `
 {
   "apiKey": {
     "Accept": "text/event-stream",
@@ -2408,6 +2503,13 @@ exports[`GOLDEN buildUrl (default executor providers) > chatgpt-web → url (str
 }
 `;
 
+exports[`GOLDEN buildUrl (default executor providers) > cheapllm → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://cheapllm.shop/v1/chat/completions",
+  "stream": "https://cheapllm.shop/v1/chat/completions",
+}
+`;
+
 exports[`GOLDEN buildUrl (default executor providers) > chutes → url (stream + non-stream) 1`] = `
 {
   "nonStream": "https://llm.chutes.ai/v1/chat/completions",
@@ -2576,6 +2678,13 @@ exports[`GOLDEN buildUrl (default executor providers) > inception → url (strea
 }
 `;
 
+exports[`GOLDEN buildUrl (default executor providers) > inferbase → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://api.inferbase.ai/v1/chat/completions",
+  "stream": "https://api.inferbase.ai/v1/chat/completions",
+}
+`;
+
 exports[`GOLDEN buildUrl (default executor providers) > inference-net → url (stream + non-stream) 1`] = `
 {
   "nonStream": "https://api.inference.net/v1/chat/completions",
@@ -2622,6 +2731,13 @@ exports[`GOLDEN buildUrl (default executor providers) > longcat → url (stream 
 {
   "nonStream": "https://api.longcat.chat/openai/v1/chat/completions",
   "stream": "https://api.longcat.chat/openai/v1/chat/completions",
+}
+`;
+
+exports[`GOLDEN buildUrl (default executor providers) > merkium → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://chat.merkium.nl/api/v1/chat/completions",
+  "stream": "https://chat.merkium.nl/api/v1/chat/completions",
 }
 `;
 
@@ -2870,6 +2986,13 @@ exports[`GOLDEN buildUrl (default executor providers) > stepfun → url (stream 
 }
 `;
 
+exports[`GOLDEN buildUrl (default executor providers) > synap → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://synap402.com/v1/chat/completions",
+  "stream": "https://synap402.com/v1/chat/completions",
+}
+`;
+
 exports[`GOLDEN buildUrl (default executor providers) > tencent → url (stream + non-stream) 1`] = `
 {
   "nonStream": "https://api.hunyuan.cloud.tencent.com/v1/chat/completions",
@@ -2930,6 +3053,13 @@ exports[`GOLDEN buildUrl (default executor providers) > vertex-ai-express → ur
 {
   "nonStream": "https://aiplatform.googleapis.com/v1/publishers/google/models/MODEL_ID:generateContent/chat/completions",
   "stream": "https://aiplatform.googleapis.com/v1/publishers/google/models/MODEL_ID:generateContent/chat/completions",
+}
+`;
+
+exports[`GOLDEN buildUrl (default executor providers) > vlm-run → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://gateway.vlm.run/v1/openai/chat/completions",
+  "stream": "https://gateway.vlm.run/v1/openai/chat/completions",
 }
 `;
 

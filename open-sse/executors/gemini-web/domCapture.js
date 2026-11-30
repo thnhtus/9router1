@@ -6,6 +6,8 @@
 // contract: assistant messages render into `model-response` bubbles, so we
 // poll those and emit deltas as the text grows — immune to endpoint churn.
 
+import { isGeminiSignedOut } from "./modeSelection.js";
+
 const POLL_INTERVAL_MS = 400;
 const STABLE_POLLS_DONE = 5;
 // Safety valve: finish even if the thinking overlay never clears (UI change).
@@ -61,6 +63,81 @@ const READ_REPLY_STATE = `(() => {
 })()`;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Gemini's composer swallows a send when it re-renders between typing and the
+// Enter/click, leaving the text sitting in the box with no user-query rendered —
+// the caller then waits 30s for a reply that was never asked for. So: confirm
+// the user bubble exists before returning, and retry the send itself.
+const SEND_BUTTON = 'button[aria-label="Send message"], button.send-button, button[aria-label*="Send" i]';
+const USER_BUBBLE_COUNT = "document.querySelectorAll('user-query').length";
+
+/**
+ * Read the composer's own text, so a leftover prompt from a swallowed send can
+ * be cleared instead of being prepended to the next one.
+ */
+export async function readComposerText(page) {
+  return page
+    .evaluate(() =>
+      (document.querySelector('.ql-editor, [contenteditable="true"]')?.innerText || "").trim()
+    )
+    .catch(() => "");
+}
+
+async function clearComposer(page) {
+  if (!(await readComposerText(page))) return;
+  await page.locator('.ql-editor, [contenteditable="true"]').first().click({ force: true }).catch(() => {});
+  // Chrome on X11 (the executor's own user agent) ignores Meta; macOS needs it.
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A").catch(() => {});
+  await page.keyboard.press("Backspace").catch(() => {});
+  if (await readComposerText(page)) {
+    // Quill keeps its own model, so a DOM wipe needs an input event to sync.
+    await page
+      .evaluate(() => {
+        const ce = document.querySelector('.ql-editor, [contenteditable="true"]');
+        if (!ce) return;
+        ce.innerHTML = "<p><br></p>";
+        ce.dispatchEvent(new Event("input", { bubbles: true }));
+      })
+      .catch(() => {});
+  }
+}
+
+/**
+ * Type the prompt and confirm Gemini actually accepted it (a user bubble
+ * appeared). Returns the accepted prompt so a caller can retry the reply
+ * against the same turn instead of re-sending it.
+ *
+ * @param {{page: any, prompt: string, attempts?: number, timeoutMs?: number}} args
+ * @returns {Promise<{sent: boolean, attempts: number, leftInComposer: string}>}
+ */
+export async function sendGeminiPrompt({ page, prompt, attempts = 3, timeoutMs = 4000 }) {
+  const composer = page.locator('.ql-editor, [contenteditable="true"]').first();
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    await clearComposer(page);
+    const before = await page.evaluate(USER_BUBBLE_COUNT).catch(() => 0);
+    await composer.click({ force: attempt > 1 }).catch(() => {});
+    await page.keyboard.insertText(prompt);
+    await page.waitForTimeout(250);
+    const sendBtn = page.locator(SEND_BUTTON).first();
+    const clicked = (await sendBtn.count()) > 0
+      ? await sendBtn.click({ timeout: 2500, force: attempt > 1 }).then(() => true).catch(() => false)
+      : false;
+    if (!clicked) await page.keyboard.press("Enter").catch(() => {});
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(200);
+      const now = await page.evaluate(USER_BUBBLE_COUNT).catch(() => before);
+      if (now > before) return { sent: true, attempts: attempt, leftInComposer: "" };
+    }
+    // A swallowed send can still show an overlay on the composer; pressing
+    // Enter once more is usually what unblocks it.
+    await page.keyboard.press("Enter").catch(() => {});
+    await page.waitForTimeout(600);
+    const now = await page.evaluate(USER_BUBBLE_COUNT).catch(() => before);
+    if (now > before) return { sent: true, attempts: attempt, leftInComposer: "" };
+  }
+  return { sent: false, attempts, leftInComposer: await readComposerText(page) };
+}
 
 // Gemini appends follow-up suggestion chips to the answer text. They have no
 // stable class we can rely on, so cut the trailing block: a heading line ending
@@ -141,7 +218,13 @@ export async function waitForGeminiReply({
     if (!gotFirst && elapsed > firstTokenMs) {
       const st2 = await readReplyState(page);
       if (st2.appError) throw new GeminiAppError(st2.appError);
-      throw new Error("no first token from Gemini");
+      // A signed-out session swallows the message: the composer accepts the text
+      // and no bubble ever appears, so the bare timeout reads like a provider
+      // outage. Name the real cause instead.
+      const signedOut = await isGeminiSignedOut(page).catch(() => false);
+      throw new Error(signedOut
+        ? "no first token from Gemini — this Gemini web session is signed out, so it usually ignores the message entirely. Reconnect the provider's cookies to fix it"
+        : "no first token from Gemini");
     }
     await sleep(POLL_INTERVAL_MS);
 

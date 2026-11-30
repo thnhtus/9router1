@@ -73,7 +73,10 @@ export function handleBypassRequest(body, model, userAgent = "", ccFilterNaming 
   if (!shouldBypass) return null;
 
   const sourceFormat = detectFormat(body);
-  const stream = body.stream !== false;
+  // Same wire default as chatCore: an omitted `stream` answers with JSON. Keeping
+  // the old `!== false` here meant a bypassed request came back as SSE while the
+  // identical body on the normal path came back as JSON.
+  const stream = body.stream === true;
 
   // For naming bypass, generate title from user message
   if (namingBypass) {

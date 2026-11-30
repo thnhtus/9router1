@@ -27,10 +27,13 @@ export default {
   // control to set and never surfaces `reasoning_content`. Tool calling is
   // prompt-emulated only (translator/webTools.js), never native.
   //
-  // Model list mirrors the REAL mode picker on gemini.google.com (calibrated
-  // 2026-11-19): Auto (default), Everyday help (Hydrogen), Deeper analysis
-  // (Neon), plus the image generator. The Gemini UI has no separate
-  // "flash"/"pro/or" selectable modes, so only these are advertised.
+  // This list is a FALLBACK, not the source of truth. The dashboard reloads the
+  // real mode-picker rows from the connected account's own session through
+  // /api/providers/<id>/models (open-sse/services/geminiWebModels.js), so a
+  // Google rename or a new mode shows up there without a code change. Ids stay
+  // canonical (`gemini-web-hydrogen` survives "Everyday help" renaming) because
+  // modeSelection.js matches rows by canonical id first. Only these ids matter
+  // for requests on an account whose picker cannot be read.
   models: [
     { id: "gemini-web-auto", name: "Gemini Web (Auto)" },
     { id: "gemini-web-hydrogen", name: "Gemini Web (Everyday help)" },

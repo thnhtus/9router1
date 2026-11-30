@@ -27,6 +27,7 @@ export default function ProviderSnifferClient() {
   const [testKey, setTestKey] = useState("");
   const [draftModal, setDraftModal] = useState({ open: false, code: "", filename: "", provider: null });
   const [addModal, setAddModal] = useState(false);
+  const [forceBusy, setForceBusy] = useState(false);
 
   // Form for manual add
   const [newProv, setNewProv] = useState({
@@ -132,6 +133,37 @@ export default function ProviderSnifferClient() {
   const freePasses = (pid) => {
     const fc = providers.find((p) => p.id === pid)?.freeCheck;
     return fc?.freeUsable === "yes" && String(fc.source).startsWith("jev:") && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+  };
+
+  // Three-tier install gate shared by the card and the draft modal: the panel must say
+  // *why* the button is blocked (a title-only tooltip reads as a broken button).
+  const gateFor = (pid) => {
+    const fc = providers.find((p) => p.id === pid)?.freeCheck;
+    const src = String(fc?.source || "");
+    const judged = src.startsWith("jev:") || src.startsWith("judge:");
+    const green = fc?.freeUsable === "yes" && judged && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+    const confPct = typeof fc?.confidence === "number" ? `${Math.round(fc.confidence * 100)}%` : "n/a";
+    let reason = null;
+    if (!green) {
+      if (!fc) reason = "provider chưa được chấm lần nào, nên chưa có kết luận free-không-thẻ.";
+      else if (fc.freeUsable === "no") reason = `cần thẻ/billing trước khi dùng (${src}) — không đạt điều kiện free-không-thẻ.`;
+      else if (fc.freeUsable === "unknown") reason = `evidence không đủ để kết luận (${src}).`;
+      else if (src.startsWith("heuristic")) reason = `Jev và các judge dự phòng đều không trả lời (hết quota/lỗi) — chỉ còn heuristic từ khoá, không đủ tin cậy để auto-pass.${fc.error ? ` Chi tiết: ${fc.error}` : ""}`;
+      else reason = `confidence ${confPct} thấp hơn ngưỡng 60% (${src}).`;
+    }
+    return { fc, green, reason };
+  };
+
+  // Force install: the API accepts force:true and bypasses passesFreeGate (it returns 409 otherwise).
+  const installWithGate = async (pid) => {
+    const g = gateFor(pid);
+    if (g.green) return handleAction("install", pid);
+    setForceBusy(true);
+    try {
+      await handleAction("install", pid, { force: true });
+    } finally {
+      setForceBusy(false);
+    }
   };
 
   const filtered = providers.filter((p) => {
@@ -255,7 +287,6 @@ export default function ProviderSnifferClient() {
         {filtered.map((p) => {
           const badge = STATUS_BADGE[p.status] || STATUS_BADGE.candidate;
           const free = FREE_BADGE[p.freeCheck?.freeUsable] || FREE_BADGE.unknown;
-          const freeOk = freePasses(p.id);
           const isBusy = busyId === p.id;
           return (
             <Card key={p.id} className="p-4 flex flex-col justify-between gap-3 hover:border-primary/40 transition-colors">
@@ -335,6 +366,13 @@ export default function ProviderSnifferClient() {
                       {p.freeCheck.freeUsable === "yes" ? "✅" : p.freeCheck.freeUsable === "no" ? "❌" : "❔"} free without billing: <strong>{p.freeCheck.freeUsable}</strong>
                       {" "}({p.freeCheck.source}{p.freeCheck.confidence != null ? `, ${Math.round(p.freeCheck.confidence * 100)}%` : ""})
                       {p.freeCheck.error && <span className="text-muted-foreground"> — {p.freeCheck.error}</span>}
+                      {p.freeCheck.judgeModel && <span className="text-muted-foreground"> via {p.freeCheck.judgeModel}</span>}
+                    </div>
+                  )}
+                  {!gateFor(p.id).green && gateFor(p.id).reason && (
+                    <div className="font-sans flex items-start gap-1 text-warning-foreground">
+                      <span className="material-symbols-outlined text-[13px] leading-4">info</span>
+                      <span>Install blocked: {gateFor(p.id).reason}</span>
                     </div>
                   )}
                 </div>
@@ -466,6 +504,49 @@ export default function ProviderSnifferClient() {
             <pre className="p-3 bg-muted rounded font-mono text-[11px] max-h-96 overflow-auto border border-border whitespace-pre">
               {draftModal.code}
             </pre>
+
+            {/* Why the button is blocked, rendered in the panel (not a title tooltip). */}
+            {(() => {
+              const pid = draftModal.provider;
+              const g = gateFor(pid);
+              const fc = g.fc;
+              if (g.green) {
+                return (
+                  <div className="flex items-center gap-1.5 rounded border border-border bg-muted px-2.5 py-2 text-[11px]">
+                    <span className="material-symbols-outlined text-sm text-success">check_circle</span>
+                    <span>
+                      Free usable — judge <code className="font-mono">{fc.source}</code>
+                      {fc.judgeModel ? ` · ${fc.judgeModel}` : ""}
+                      {typeof fc.confidence === "number" ? ` · ${Math.round(fc.confidence * 100)}%` : ""}
+                    </span>
+                  </div>
+                );
+              }
+              return (
+                <div className="flex items-start gap-1.5 rounded border border-border bg-muted px-2.5 py-2 text-[11px] leading-relaxed">
+                  <span className="material-symbols-outlined text-sm text-warning-foreground">info</span>
+                  <span className="space-y-1">
+                    <span className="block">
+                      <strong className="text-foreground">Chưa pass Check free</strong> — {g.reason}
+                    </span>
+                    <span className="block text-muted-foreground">
+                      Bạn vẫn cài được: nút <strong className="text-foreground">Install anyway (force)</strong> ghi thật vào
+                      <code className="font-mono"> open-sse/providers/registry/</code> và bỏ qua gate.
+                    </span>
+                    {fc?.attempts?.length > 0 && (
+                      <span className="block font-mono text-[10px] text-muted-foreground break-all">
+                        judges: {fc.attempts.map((a) => `${a.model} → ${a.error}`).join(" | ")}
+                      </span>
+                    )}
+                    {!fc && (
+                      <span className="block text-muted-foreground">
+                        Bấm <strong className="text-foreground">Check free</strong> để chấm bằng Jev (nếu Jev hết quota, chain tự thử model System One dự phòng).
+                      </span>
+                    )}
+                  </span>
+                </div>
+              );
+            })()}
             <div className="flex items-center justify-between pt-2">
               <Button
                 variant="outline"
@@ -478,18 +559,38 @@ export default function ProviderSnifferClient() {
                 Copy JS Code
               </Button>
               <div className="flex items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={busyId === draftModal.provider || !freePasses(draftModal.provider)}
-                  title={freePasses(draftModal.provider) ? "Install to registry" : "Blocked: run Check free (Jev) first and pass"}
-                  onClick={() => handleAction("install", draftModal.provider)}
-                >
-                  <span className={`material-symbols-outlined text-sm ${busyId === draftModal.provider ? "animate-spin" : ""}`}>
-                    {busyId === draftModal.provider ? "sync" : "add_circle"}
-                  </span>{" "}
-                  Install to Providers
-                </Button>
+                {(() => {
+                  const pid = draftModal.provider;
+                  const g = gateFor(pid);
+                  return (
+                    <>
+                      {!g.green && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busyId === pid}
+                          onClick={() => handleAction("checkFree", pid)}
+                        >
+                          <span className={`material-symbols-outlined text-sm ${busyId === pid ? "animate-spin" : ""}`}>
+                            {busyId === pid ? "sync" : "verified_user"}
+                          </span>{" "}
+                          Check free
+                        </Button>
+                      )}
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={(g.green && busyId === pid) || forceBusy}
+                        onClick={() => installWithGate(pid)}
+                      >
+                        <span className={`material-symbols-outlined text-sm ${busyId === pid ? "animate-spin" : ""}`}>
+                          {busyId === pid ? "sync" : "add_circle"}
+                        </span>{" "}
+                        {g.green ? "Install to Providers" : "Install anyway (force)"}
+                      </Button>
+                    </>
+                  );
+                })()}
                 <Button
                   variant="outline"
                   size="sm"

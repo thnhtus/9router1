@@ -163,7 +163,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   const clientRequestedStreaming = body.stream === true || sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI;
   const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
-  let stream = providerRequiresStreaming ? true : (body.stream !== false);
+  // OpenAI's wire default is stream:false, so an omitted `stream` must answer with
+  // JSON. Treating "omitted" as streaming made every plain POST (curl, SDKs that
+  // don't set it, anything behind a JSON-parsing proxy) read an SSE body as an
+  // empty completion. The Accept header is the only remaining signal: `*/*` and
+  // `application/json` stay JSON, an SSE-only request still gets SSE.
+  const acceptHeader = clientRawRequest?.headers?.accept || "";
+  const clientPrefersJson = acceptHeader.includes("application/json");
+  const clientPrefersSSE = acceptHeader.includes("text/event-stream");
+  let stream = providerRequiresStreaming || clientRequestedStreaming || (clientPrefersSSE && !clientPrefersJson);
 
   // Image generation models require non-streaming (Google v1internal:generateContent)
   const modelType = getModelType(alias, model);
@@ -180,9 +188,6 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Check client Accept header preference for non-streaming requests
   // This fixes AI SDK compatibility where clients send Accept: application/json
-  const acceptHeader = clientRawRequest?.headers?.accept || "";
-  const clientPrefersJson = acceptHeader.includes("application/json");
-  const clientPrefersSSE = acceptHeader.includes("text/event-stream");
   if (clientPrefersJson && !clientPrefersSSE && body.stream !== true && !providerRequiresStreaming) {
     stream = false;
   }

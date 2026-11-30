@@ -353,7 +353,13 @@ const PROVIDER_MODELS_CONFIG = {
         apiKey: connection.apiKey,
         providerSpecificData: connection.providerSpecificData || {},
       }, { forceRefresh: true });
-      if (result?.models?.length) return { models: result.models };
+      if (result?.models?.length) {
+        // Keep the rows AND the warning: a signed-out session lists real modes
+        // that cannot answer, which the dashboard has to say out loud.
+        const payload = { models: result.models };
+        if (result.warning) payload.warning = result.warning;
+        return payload;
+      }
       return {
         models: getStaticProviderModels("gemini-web"),
         warning: result?.warning || "Gemini Web returned no live models; showing the static catalog.",
@@ -561,7 +567,7 @@ const PROVIDER_MODELS_CONFIG = {
 /**
  * GET /api/providers/[id]/models - Get models list from provider
  */
-export async function GET(request, { params }) {
+export async function GET(_request, { params }) {
   try {
     const { id } = await params;
     const connection = await getProviderConnectionById(id);

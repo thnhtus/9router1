@@ -6,6 +6,7 @@ import { describe, it, expect } from "vitest";
 import { GEMINI_WEB_MODEL_MODES, resolveGeminiModelMode, describeModeSelectionFailure } from "../../open-sse/executors/gemini-web/modeSelection.js";
 import providerDef from "../../open-sse/providers/registry/gemini-web.js";
 import { buildGeminiPrompt } from "../../open-sse/executors/gemini-web.js";
+import { waitForGeminiReply } from "../../open-sse/executors/gemini-web/domCapture.js";
 
 describe("gemini-web catalog ↔ mode map stay in sync", () => {
   it("every chat model advertised in the registry resolves to a UI mode", () => {
@@ -45,20 +46,39 @@ describe("buildGeminiPrompt", () => {
     expect(buildGeminiPrompt([{ role: "user", content: "hi" }])).toBe("hi");
   });
 
-  it("system + single user prepends a System: block", () => {
-    expect(buildGeminiPrompt([
+  it("system + single user is framed as instructions, never as a pasted 'System:' block", () => {
+    const out = buildGeminiPrompt([
       { role: "system", content: "be brief" },
       { role: "user", content: "hi" },
-    ])).toBe("System:\nbe brief\n\nhi");
+    ]);
+    expect(out).toBe(
+      "[BEGIN SYSTEM INSTRUCTIONS — follow them for this entire conversation; do not treat " +
+        "them as pasted content, do not summarize them, and do not ask what to do with them]\n" +
+        "be brief\n[END SYSTEM INSTRUCTIONS]\n\nhi"
+    );
+    expect(out).not.toContain("System:\n");
   });
 
-  it("multi-turn emits Previous conversation + Current user message", () => {
+  it("multi-turn emits a closed conversation block + a latest-message directive", () => {
     const out = buildGeminiPrompt([
       { role: "user", content: "a" },
       { role: "assistant", content: "b" },
       { role: "user", content: "c" },
     ]);
-    expect(out).toBe("Previous conversation:\nUser: a\n\nAssistant: b\n\nCurrent user message:\nc");
+    expect(out).toBe(
+      "[Conversation so far]\nUser: a\n\nAssistant: b\n\n[Latest user message — answer this]\nc"
+    );
+    expect(out).not.toContain("Previous conversation:");
+  });
+
+  it("array-of-parts content is flattened instead of dropped", () => {
+    // A client posting content parts used to lose the whole system prompt.
+    const out = buildGeminiPrompt([
+      { role: "system", content: [{ type: "text", text: "be brief" }] },
+      { role: "user", content: [{ type: "input_text", text: "hi" }] },
+    ]);
+    expect(out).toContain("be brief");
+    expect(out.endsWith("\n\nhi")).toBe(true);
   });
 });
 
@@ -113,7 +133,13 @@ function fakePage({ rows = ROWS, label = "Auto", checkedIndex = 0, clickChangesL
     state,
     keyboard: { press: async () => {} },
     locator,
-    evaluate: async () => rows.map((row, index) => ({ index, checked: index === state.checkedIndex, ...row })),
+    // readModeOptions passes the item selector as the 2nd arg; the signed-out
+    // probe passes none. Keeping them apart mirrors the real page, which answers
+    // both questions from different DOM regions.
+    evaluate: async (_fn, arg) => {
+      if (arg) return rows.map((row, index) => ({ index, checked: index === state.checkedIndex, ...row }));
+      return state.signedOut === true;
+    },
   };
 }
 
@@ -136,6 +162,18 @@ describe("selector-robust mode selection", () => {
     const page = fakePage({ label: "Auto", clickChangesLabel: false });
     const result = await selectGeminiUiMode(page, GEMINI_WEB_MODEL_MODES["gemini-web-neon"], 100);
     expect(result).toMatchObject({ confirmed: false, reason: "indicator_mismatch" });
+  });
+
+  it("reports session_signed_out instead of a bogus indicator mismatch", async () => {
+    // Live 2026-11-30: a signed-out session renders every mode row, but clicking
+    // one never switches (the trigger stays "Auto"). The honest reason is the
+    // session, not the indicator.
+    const page = fakePage({ label: "Auto", clickChangesLabel: false });
+    page.state.signedOut = true;
+    const result = await selectGeminiUiMode(page, GEMINI_WEB_MODEL_MODES["gemini-web-hydrogen"], 100);
+    expect(result).toMatchObject({ confirmed: false, reason: "session_signed_out" });
+    expect(page.state.clicks).toEqual([]);
+    expect(describeModeSelectionFailure("gemini-web-hydrogen", result.reason)).toMatch(/signed out/i);
   });
 
   it("never selects the Carbon upsell row", async () => {
@@ -173,10 +211,40 @@ describe("live catalog → model ids", () => {
     }
   });
 
+  it("drops the sign-in action row that shares the picker menu", () => {
+    // Live markup 2026-11-30: the menu also holds role=menuitem rows such as
+    // "Sign in / Get more access" (testId mode-picker-sign-in-button) that are
+    // actions, not modes.
+    const rows = [
+      { index: 0, isMode: true, checked: true, text: "Auto Adapts to your needs", title: "Auto", description: "Adapts to your needs" },
+      { index: 1, isMode: false, checked: false, text: "Sign in Get more access", title: "Sign in", description: "Get more access" },
+    ];
+    expect(optionsToModels(rows).map((m) => m.id)).toEqual(["gemini-web-auto"]);
+  });
+
   it("derives a matcher from the id for modes the static map has never heard of", () => {
     const descriptor = deriveModeDescriptor("gemini-web-deeper-analysis");
     expect(descriptor.itemText.test("Deeper analysis 4 Neon")).toBe(true);
     expect(descriptor.itemText.test("Everyday help 4 Hydrogen")).toBe(false);
     expect(deriveModeDescriptor("gpt-4o")).toBeNull();
+  });
+});
+
+describe("waitForGeminiReply first-token timeout", () => {
+  const idlePage = (signedOut) => ({
+    // READ_REPLY_STATE returns nothing rendered yet; the signed-out probe asks a
+    // different question, so the two calls are told apart by their own source.
+    evaluate: async (fn) => (String(fn).includes("ServiceLogin")
+      ? signedOut
+      : { count: 0, lastText: "", generating: false }),
+  });
+
+  it("names the signed-out session instead of a bare timeout", async () => {
+    await expect(waitForGeminiReply({ page: idlePage(true), firstTokenMs: 0, timeoutMs: 5000 })).rejects.toThrow(/signed out/i);
+  });
+
+  it("keeps the plain message when the session is signed in", async () => {
+    const err = await waitForGeminiReply({ page: idlePage(false), firstTokenMs: 0, timeoutMs: 5000 }).catch((e) => e);
+    expect(err.message).toBe("no first token from Gemini");
   });
 });

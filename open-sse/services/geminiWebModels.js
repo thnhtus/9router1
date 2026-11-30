@@ -17,7 +17,7 @@ import {
   resolveSystemChromeExecutable,
 } from "../executors/browserExecutableCheck.js";
 import { acquireGeminiBrowser, releaseGeminiBrowser } from "../executors/gemini-web/browserLease.js";
-import { readModeOptions, optionsToModels } from "../executors/gemini-web/modeSelection.js";
+import { readModeOptions, optionsToModels, isGeminiSignedOut } from "../executors/gemini-web/modeSelection.js";
 import { normalizeGeminiCookieInput } from "../utils/geminiCookies.js";
 import { toPlaywrightCookies } from "../utils/webCookieAuth.js";
 
@@ -45,9 +45,9 @@ function cacheKey(cookie) {
 async function readCatalogFromUi(cookie) {
   const { chromium } = await loadRuntimeDep("playwright-core");
   const executablePath = resolveSystemChromeExecutable();
-  const browser = await acquireGeminiBrowser(() =>
-    launchChromiumWithFallback(chromium, { headless: true, ...(executablePath ? { executablePath } : {}) })
-  );
+  const launchOptions = { headless: true };
+  if (executablePath) launchOptions.executablePath = executablePath;
+  const browser = await acquireGeminiBrowser(() => launchChromiumWithFallback(chromium, launchOptions));
   let context;
   try {
     context = await browser.newContext({ userAgent: GEMINI_USER_AGENT });
@@ -56,7 +56,16 @@ async function readCatalogFromUi(cookie) {
     await page.goto(GEMINI_URL, { waitUntil: "domcontentloaded", timeout: 25000 });
     const { options, reason } = await readModeOptions(page, 8000);
     if (reason) throw new Error("Gemini mode picker not found on the live page");
-    return optionsToModels(options);
+    // Keep the rows (they are real), but say so when the session behind them is
+    // signed out: every row except the default then fails at request time.
+    const signedOut = await isGeminiSignedOut(page);
+    return {
+      models: optionsToModels(options),
+      warning: signedOut
+        ? "This Gemini web session is signed out — the mode list is real, but only the " +
+          "default mode can answer. Reconnect the cookies to use the other modes."
+        : null,
+    };
   } finally {
     await context?.close().catch(() => {});
     releaseGeminiBrowser(browser);
@@ -79,10 +88,10 @@ export async function resolveGeminiWebModels(credentials, options = {}) {
   }
 
   try {
-    const models = await readCatalogFromUi(cookie);
+    const { models, warning } = await readCatalogFromUi(cookie);
     if (!models.length) return { models: [], warning: "Gemini mode picker returned no rows." };
-    catalogCache.set(key, { expiresAt: now + CACHE_TTL_MS, models });
-    return { models };
+    catalogCache.set(key, { expiresAt: now + CACHE_TTL_MS, models, warning });
+    return warning ? { models, warning } : { models };
   } catch (error) {
     return { models: [], warning: `Could not read Gemini Web modes: ${error?.message || error}` };
   }

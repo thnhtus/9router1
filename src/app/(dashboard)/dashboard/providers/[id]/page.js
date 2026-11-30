@@ -81,9 +81,10 @@ export default function ProviderDetailPage() {
   const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
   const [suggestedModels, setSuggestedModels] = useState([]);
-  const [liveModels, setLiveModels] = useState([]);
-  // Live-catalog fetch warning/error (surfaced for zed + gemini-web only).
-  const [liveModelsError, setLiveModelsError] = useState(null);
+  // Live per-connection model catalog, stored WITH the provider + connection it
+  // was read for. Keeping the key in state means a provider switch never has to
+  // reset anything, so the fetch effect below never sets state synchronously.
+  const [liveCatalog, setLiveCatalog] = useState(null);
   // Bumped by the gemini-web "Reload models" button to re-run the live fetch.
   const [liveModelsNonce, setLiveModelsNonce] = useState(0);
   const [reloadingLiveModels, setReloadingLiveModels] = useState(false);
@@ -169,9 +170,13 @@ export default function ProviderDetailPage() {
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey");
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
   const staticModels = getModelsByProviderId(providerId);
-  const models = (providerId === "cursor" || providerId === "zed" || providerId === "gemini-web") && liveModels.length > 0
-    ? liveModels
-    : staticModels;
+  const models =
+    (providerId === "cursor" || providerId === "zed" || providerId === "gemini-web") &&
+    liveCatalog?.providerId === providerId &&
+    liveCatalog.models.length > 0
+      ? liveCatalog.models
+      : staticModels;
+  const liveModelsError = liveCatalog?.providerId === providerId ? liveCatalog.warning : null;
   const providerAlias = getProviderAlias(providerId);
   
   const isOpenAICompatible = isOpenAICompatibleProvider(providerId);
@@ -481,10 +486,18 @@ export default function ProviderDetailPage() {
   };
 
   useEffect(() => {
-    fetchConnections();
-    fetchAliases();
-    fetchCustomModels();
-    fetchDisabledModels();
+    // Deferred one microtask: the loaders below set state as their fetches
+    // settle, and React's lint rule (rightly) does not want a synchronous
+    // setState in the effect body. Cancelled on unmount / provider switch.
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      fetchConnections();
+      fetchAliases();
+      fetchCustomModels();
+      fetchDisabledModels();
+    });
+    return () => { cancelled = true; };
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
   // Live per-connection catalogs (cursor, zed, gemini-web): the static registry
@@ -496,41 +509,42 @@ export default function ProviderDetailPage() {
   useEffect(() => {
     const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "gemini-web";
     const surfacesError = providerId === "zed" || providerId === "gemini-web";
-    if (!isLiveCatalog) {
-      setLiveModels([]);
-      return;
-    }
+    if (!isLiveCatalog) return;
 
     const connection = connections.find((item) => item.isActive !== false);
-    if (!connection?.id) {
-      setLiveModels([]);
-      if (surfacesError) setLiveModelsError(null);
-      return;
-    }
+    if (!connection?.id) return;
 
     let cancelled = false;
-    if (surfacesError) setLiveModelsError(null);
     fetch(`/api/providers/${connection.id}/models`, { cache: "no-store" })
       .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => null) }))
       .then(({ ok, data }) => {
         if (cancelled) return;
         if (ok && Array.isArray(data?.models) && data.models.length > 0) {
-          setLiveModels(data.models);
-          if (surfacesError && data?.warning) setLiveModelsError(data.warning);
+          setLiveCatalog({
+            providerId,
+            connectionId: connection.id,
+            models: data.models,
+            warning: surfacesError ? data?.warning || null : null,
+          });
           return;
         }
         if (surfacesError) {
-          setLiveModels([]);
-          setLiveModelsError(
-            data?.warning || data?.error || `${providerId} returned no live models.`
-          );
+          setLiveCatalog({
+            providerId,
+            connectionId: connection.id,
+            models: [],
+            warning: data?.warning || data?.error || `${providerId} returned no live models.`,
+          });
         }
       })
       .catch(() => {
-        if (!cancelled && surfacesError) {
-          setLiveModels([]);
-          setLiveModelsError(`Failed to reach the ${providerId} model catalog.`);
-        }
+        if (cancelled || !surfacesError) return;
+        setLiveCatalog({
+          providerId,
+          connectionId: connection.id,
+          models: [],
+          warning: `Failed to reach the ${providerId} model catalog.`,
+        });
       })
       .finally(() => {
         if (!cancelled) setReloadingLiveModels(false);
@@ -825,7 +839,7 @@ export default function ProviderDetailPage() {
   };
 
   const handleBulkDelete = () => {
-    const count = selectedConnectionIds.length;
+    const count = activeSelectedConnectionIds.length;
     if (count === 0) return;
     setConfirmState({
       title: `Delete ${count} Connection${count > 1 ? "s" : ""}`,
@@ -833,7 +847,7 @@ export default function ProviderDetailPage() {
       onConfirm: async () => {
         setConfirmState(null);
         let failed = 0;
-        const idsToDelete = [...selectedConnectionIds];
+        const idsToDelete = [...activeSelectedConnectionIds];
         for (const id of idsToDelete) {
           try {
             const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
@@ -945,8 +959,16 @@ export default function ProviderDetailPage() {
     }
   };
 
-  const selectedConnections = connections.filter((conn) => selectedConnectionIds.includes(conn.id));
-  const allSelected = connections.length > 0 && selectedConnectionIds.length === connections.length;
+  // Selection is pruned by derivation, not by an effect: an id whose connection
+  // disappeared simply stops counting, without a second render pass. Must be
+  // computed BEFORE its first reader — it runs during render, so declaring it
+  // below the reader is a temporal-dead-zone crash on every provider that has
+  // at least one connection.
+  const activeSelectedConnectionIds = selectedConnectionIds.filter((id) =>
+    connections.some((conn) => conn.id === id)
+  );
+
+  const allSelected = connections.length > 0 && activeSelectedConnectionIds.length === connections.length;
 
   const toggleSelectConnection = (connectionId) => {
     setSelectedConnectionIds((prev) => (
@@ -962,34 +984,6 @@ export default function ProviderDetailPage() {
       return;
     }
     setSelectedConnectionIds(connections.map((conn) => conn.id));
-  };
-
-  const clearSelection = () => {
-    setSelectedConnectionIds([]);
-    setBulkProxyPoolId("__none__");
-  };
-
-  useEffect(() => {
-    setSelectedConnectionIds((prev) => prev.filter((id) => connections.some((conn) => conn.id === id)));
-  }, [connections]);
-
-  const selectedProxySummary = (() => {
-    if (selectedConnections.length === 0) return "";
-    const poolIds = new Set(selectedConnections.map((conn) => conn.providerSpecificData?.proxyPoolId || "__none__"));
-    if (poolIds.size === 1) {
-      const onlyId = [...poolIds][0];
-      if (onlyId === "__none__") return "All selected currently unbound";
-      const pool = proxyPools.find((p) => p.id === onlyId);
-      return `All selected currently bound to ${pool?.name || onlyId}`;
-    }
-    return "Selected connections have mixed proxy bindings";
-  })();
-
-  const openBulkProxyModal = () => {
-    if (selectedConnections.length === 0) return;
-    const uniquePoolIds = [...new Set(selectedConnections.map((conn) => conn.providerSpecificData?.proxyPoolId || "__none__"))];
-    setBulkProxyPoolId(uniquePoolIds.length === 1 ? uniquePoolIds[0] : "__none__");
-    setShowBulkProxyModal(true);
   };
 
   const closeBulkProxyModal = () => {
@@ -1041,7 +1035,7 @@ export default function ProviderDetailPage() {
   };
 
 
-  const isSelected = (connectionId) => selectedConnectionIds.includes(connectionId);
+  const isSelected = (connectionId) => activeSelectedConnectionIds.includes(connectionId);
 
   const connectionsList = (
     <div className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
@@ -1571,14 +1565,14 @@ export default function ProviderDetailPage() {
               )}
               {connections.length > 0 && (
                 <>
-                  {selectedConnectionIds.length > 0 && (
+                  {activeSelectedConnectionIds.length > 0 && (
                     <Button
                       size="sm"
                       variant="danger"
                       icon="delete"
                       onClick={handleBulkDelete}
                     >
-                      Delete Selected ({selectedConnectionIds.length})
+                      Delete Selected ({activeSelectedConnectionIds.length})
                     </Button>
                   )}
                   <Button
@@ -1914,7 +1908,8 @@ export default function ProviderDetailPage() {
                   <Button
                     size="sm"
                     variant="secondary"
-                    icon={reloadingLiveModels ? "progress_activity" : "refresh"}
+                    icon="refresh"
+                    loading={reloadingLiveModels}
                     disabled={reloadingLiveModels}
                     onClick={() => {
                       setReloadingLiveModels(true);
@@ -1923,7 +1918,7 @@ export default function ProviderDetailPage() {
                   >
                     {reloadingLiveModels ? "Reloading..." : "Reload models"}
                   </Button>
-                  <span className="text-xs text-text-muted">
+                  <span className="text-xs text-muted-foreground">
                     Reads the mode list from the live Gemini web session.
                   </span>
                 </div>
