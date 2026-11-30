@@ -170,6 +170,12 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
         result.usage.completion_tokens_details = { reasoning_tokens: usage.thoughtsTokenCount };
       }
     }
+
+    // Second hop: a Gemini-native provider behind a Claude or Responses client
+    // still needs a final conversion, since the branch above only produces an
+    // OpenAI chat.completion. (OpenAI clients stop here.)
+    if (sourceFormat === FORMATS.CLAUDE) return openAICompletionToClaudeMessage(result);
+    if (sourceFormat === FORMATS.OPENAI_RESPONSES) return openAICompletionToResponses(result, customToolNames);
     return result;
   }
 

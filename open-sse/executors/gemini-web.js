@@ -13,6 +13,7 @@
 
 import { BaseExecutor } from "./base.js";
 import { SSE_DONE, SSE_HEADERS_NO_BUFFER } from "../utils/sseConstants.js";
+import { FORMATS } from "../translator/formats.js";
 import { isMissingBrowserExecutable, resolveSystemChromeExecutable, launchChromiumWithFallback } from "./browserExecutableCheck.js";
 import { loadRuntimeDep } from "../services/lazyRuntime.js";
 import { normalizeGeminiCookieInput } from "../utils/geminiCookies.js";
@@ -52,14 +53,37 @@ async function launchGeminiChromium(options) {
   return launchChromiumWithFallback(chromium, { ...options, ...(executablePath ? { executablePath } : {}) });
 }
 
-function formatChatCompletion(content, model, finishReason = "stop") {
+function buildGeminiTextParts(text) {
+  return [{ text: text ?? "" }];
+}
+
+function buildGeminiCompletion(text, model, finishReason = "STOP") {
+  const completion = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts: buildGeminiTextParts(text),
+        },
+        finishReason,
+      },
+    ],
+    modelVersion: model,
+  };
+  return completion;
+}
+
+// Tool mode still speaks OpenAI: translator/webTools.js injects a `<tool>`
+// contract into the prompt and chatgptWebTools.js parses the reply back into
+// OpenAI `tool_calls`, so that branch deliberately keeps the OpenAI shape and
+// declares it with `responseFormat: FORMATS.OPENAI`.
+function buildOpenAIChatCompletion(content, model, finishReason = "stop") {
   return {
     id: `chatcmpl-${Date.now()}`,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finishReason, logprobs: null }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }
 
@@ -110,13 +134,17 @@ async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
   return retryGeminiReply(page, prompt + "\n\n" + MALFORMED_TOOL_RETRY, signal);
 }
 
-function formatStreamChunk(content, model, finishReason = null) {
+function buildGeminiStreamChunk(text, model, finishReason = null) {
+  const candidate = {
+    content: {
+      role: "model",
+      parts: buildGeminiTextParts(text),
+    },
+  };
+  if (finishReason) candidate.finishReason = finishReason;
   return {
-    id: `chatcmpl-${Date.now()}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, delta: content ? { content } : {}, finish_reason: finishReason }],
+    candidates: [candidate],
+    modelVersion: model,
   };
 }
 
@@ -448,6 +476,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         url: GEMINI_URL,
         headers: {},
         transformedBody: body,
+        responseFormat: FORMATS.OPENAI,
       };
     }
 
@@ -463,6 +492,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         url: GEMINI_URL,
         headers: {},
         transformedBody: body,
+        responseFormat: FORMATS.OPENAI,
       };
     }
 
@@ -489,6 +519,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         url: GEMINI_URL,
         headers: {},
         transformedBody: body,
+        responseFormat: FORMATS.OPENAI,
       };
     }
 
@@ -555,6 +586,7 @@ export class GeminiWebExecutor extends BaseExecutor {
             url: GEMINI_URL,
             headers: {},
             transformedBody: body,
+            responseFormat: FORMATS.OPENAI,
           };
         }
       }
@@ -581,6 +613,7 @@ export class GeminiWebExecutor extends BaseExecutor {
             url: GEMINI_URL,
             headers: {},
             transformedBody: body,
+            responseFormat: FORMATS.OPENAI,
           };
         }
       }
@@ -605,11 +638,13 @@ export class GeminiWebExecutor extends BaseExecutor {
 
       if (stream && hasTools) {
         // Tool mode buffers the whole reply: the <tool> block can only be parsed once complete.
+        // The shared tool-mode builder consumes an OpenAI completion, so this branch keeps the
+        // OpenAI shape and declares it explicitly (see the execute() contract note).
         let responseText = await waitForGeminiReply({ page, baseCount: baseReply.count, baseText: baseReply.lastText, signal });
         responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal);
         return {
           response: await buildToolModeResponse(
-            new Response(JSON.stringify(formatChatCompletion(responseText, modelId)), { status: 200, headers: { "Content-Type": "application/json" } }),
+            new Response(JSON.stringify(buildOpenAIChatCompletion(responseText, modelId)), { status: 200, headers: { "Content-Type": "application/json" } }),
             toolDefs,
             true,
             { idSeed: "gweb", cid: `chatcmpl-${Date.now()}`, created: Math.floor(Date.now() / 1000), model: modelId }
@@ -617,6 +652,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
         };
       }
       if (stream) {
@@ -637,23 +673,19 @@ export class GeminiWebExecutor extends BaseExecutor {
                   signal,
                   onDelta: (delta) => {
                     controller.enqueue(
-                      encoder.encode(`data: ${JSON.stringify(formatStreamChunk(delta, modelId))}\n\n`)
+                      encoder.encode(`data: ${JSON.stringify(buildGeminiStreamChunk(delta, modelId))}\n\n`)
                     );
                   },
                 });
                 controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify(formatStreamChunk("", modelId, "stop"))}\n\n`)
+                  encoder.encode(`data: ${JSON.stringify(buildGeminiStreamChunk("", modelId, "STOP"))}\n\n`)
                 );
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
               } catch (error) {
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({ error: { message: error.message || "gemini-web stream failed" } })}\n\n`
-                  )
+                controller.error(
+                  error instanceof Error ? error : new Error(error?.message || "gemini-web stream failed")
                 );
-                controller.enqueue(encoder.encode(SSE_DONE));
-                controller.close();
               } finally {
                 await streamPage.close().catch(() => {});
                 await streamContext.close().catch(() => {});
@@ -672,6 +704,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.GEMINI,
         };
       }
 
@@ -682,17 +715,35 @@ export class GeminiWebExecutor extends BaseExecutor {
         signal,
       });
       responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal);
-      const jsonResponse = new Response(JSON.stringify(formatChatCompletion(responseText, modelId)), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+
+      if (hasTools) {
+        const toolResponse = await buildToolModeResponse(
+          new Response(JSON.stringify(buildOpenAIChatCompletion(responseText, modelId)), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+          toolDefs,
+          false,
+          { idSeed: "gweb" }
+        );
+        return {
+          response: toolResponse,
+          url: GEMINI_URL,
+          headers: {},
+          transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
+        };
+      }
+
       return {
-        response: hasTools
-          ? await buildToolModeResponse(jsonResponse, toolDefs, false, { idSeed: "gweb" })
-          : jsonResponse,
+        response: new Response(JSON.stringify(buildGeminiCompletion(responseText, modelId, "STOP")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
         url: GEMINI_URL,
         headers: {},
         transformedBody: body,
+        responseFormat: FORMATS.GEMINI,
       };
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : "Unknown error";
@@ -711,6 +762,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
         };
       }
       // Gemini's app rendered an inline error card instead of an answer (and a
@@ -723,6 +775,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
         };
       }
       // Playwright selector/click timeout errors are terminal — they indicate
@@ -743,6 +796,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
         };
       }
       if (error?.name === "AbortError" || /aborted/i.test(rawMessage)) {
@@ -751,6 +805,7 @@ export class GeminiWebExecutor extends BaseExecutor {
           url: GEMINI_URL,
           headers: {},
           transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
         };
       }
       return {
@@ -758,6 +813,7 @@ export class GeminiWebExecutor extends BaseExecutor {
         url: GEMINI_URL,
         headers: {},
         transformedBody: body,
+        responseFormat: FORMATS.OPENAI,
       };
     } finally {
       if (abortBrowser) signal?.removeEventListener("abort", abortBrowser);

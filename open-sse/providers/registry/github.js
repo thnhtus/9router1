@@ -42,22 +42,25 @@ export default {
     },
   },
   models: [
-    // Public chat models verified against GitHub's supported-models documentation
-    // and the Copilot /models catalog (2026-10-19). Live account discovery remains
-    // authoritative; internal aliases and utility-only models are not seeded here.
+    // Fallback chat catalog, synced 2026-11-30 against GitHub's supported-models
+    // documentation and this account's live Copilot /models listing. Live account
+    // discovery stays authoritative; internal aliases and utility-only models are
+    // not seeded here. GPT-5.3-Codex is the documented LTS fallback.
     // https://docs.github.com/en/copilot/reference/ai-models/supported-models
-    { id: "gpt-5-mini", name: "GPT-5 Mini" },
     { id: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
-    { id: "gpt-5.4", name: "GPT-5.4" },
-    { id: "gpt-5.4-mini", name: "GPT-5.4 Mini" },
-    { id: "gpt-5.5", name: "GPT-5.5" },
+    { id: "gpt-5.4-nano", name: "GPT-5.4 Nano" },
     { id: "gpt-5.6-luna", name: "GPT-5.6 Luna" },
     { id: "gpt-5.6-sol", name: "GPT-5.6 Sol" },
-    { id: "gpt-5.6-terra", name: "GPT-5.6 Terra" },
     { id: "gpt-6-astra", name: "GPT-6 Astra" },
     { id: "gpt-6-luna", name: "GPT-6 Luna" },
     { id: "gpt-6-sol", name: "GPT-6 Sol" },
     { id: "gpt-6.1-sol", name: "GPT-6.1 Sol" },
+    { id: "gpt-6.1-terra", name: "GPT-6.1 Terra" },
+    // Documented as GA but not yet served on this account's Copilot catalog
+    // (2026-11-30). Seeded so the picker matches the docs if a rollout lands
+    // before the live catalog is refreshed again.
+    { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
+    { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
     // Note: routing to Copilot's Anthropic-native /v1/messages shim (see
     // executors/github.js) is decided by model-NAME pattern at request time, not by
     // a static targetFormat field here — Copilot's live model catalog (see
@@ -68,6 +71,7 @@ export default {
     // shape, then the executor would translate again). Keep these as plain entries.
     { id: "claude-fable-5", name: "Claude Fable 5" },
     { id: "claude-fable-5.1", name: "Claude Fable 5.1" },
+    { id: "claude-fable-5.2", name: "Claude Fable 5.2" },
     { id: "claude-haiku-4.5", name: "Claude Haiku 4.5" },
     { id: "claude-haiku-5.5", name: "Claude Haiku 5.5" },
     { id: "claude-opus-4.8", name: "Claude Opus 4.8" },
@@ -77,11 +81,20 @@ export default {
     { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
     { id: "claude-sonnet-5", name: "Claude Sonnet 5" },
     { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5" },
-    { id: "gemini-3.7-flash", name: "Gemini 3.7 Flash" },
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
     { id: "gemini-4-argon", name: "Gemini 4 Argon" },
+    // Gemini 4 Carbon/Hydrogen/Neon and the Grok line are documented GA models
+    // that this account's catalog does not serve yet (only Argon is enabled).
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { id: "grok-4.5", name: "Grok 4.5" },
+    { id: "grok-4.6", name: "Grok 4.6" },
+    { id: "grok-4.7", name: "Grok 4.7" },
     { id: "kimi-k3", name: "Kimi K3" },
     { id: "mai-code-1.1-flash", name: "MAI-Code-1.1-Flash" },
+    { id: "mai-code-2", name: "MAI Code 2" },
+    { id: "mai-code-2-flash", name: "MAI Code 2 Flash" },
     { id: "text-embedding-3-small", name: "Text Embedding 3 Small (GitHub)", kind: "embedding" },
     { id: "text-embedding-ada-002", name: "Text Embedding Ada 002 (GitHub)", kind: "embedding" },
   ],

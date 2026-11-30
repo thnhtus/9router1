@@ -4,15 +4,21 @@
 // tool-result content down to a cap, keeping the most recent N tool results
 // verbatim so the model can still act on what it just read.
 //
-// ponytail: only folds tool-result content; assistant turns and system prompt are
-// untouched. If more reduction is needed, add history folding (summarize old turns)
-// as a second pass behind an env flag.
+// Three escalating passes, applied only while the prompt is still over budget:
+//   1. fold old tool-result content to a char cap
+//   2. fold old plain turns to a char cap
+//   3. drop the oldest whole tool rounds (assistant tool_calls + their results) —
+//      both sides go together, so tool_call/tool_result pairing stays valid.
+// Folding alone cannot get an agentic prompt below the ceiling: the system prompt,
+// the tool schema and the assistant tool_calls are all structural. Pass 3 is what
+// actually removes the mass that pushes a request into the provider's slow queue.
 
 const DEFAULT_BUDGET_TOKENS = parseInt(process.env.CONTEXT_BUDGET_TOKENS || "60000", 10) || 60000;
 const DEFAULT_KEEP_TOOL_RESULTS = parseInt(process.env.CONTEXT_BUDGET_KEEP_TOOL_RESULTS || "8", 10) || 8;
 const DEFAULT_FOLD_CAP_CHARS = parseInt(process.env.CONTEXT_BUDGET_FOLD_CAP || "1500", 10) || 1500;
 const DEFAULT_HISTORY_CAP_CHARS = parseInt(process.env.CONTEXT_BUDGET_HISTORY_CAP || "1200", 10) || 1200;
 const DEFAULT_KEEP_HISTORY = parseInt(process.env.CONTEXT_BUDGET_KEEP_HISTORY || "6", 10) || 6;
+const DEFAULT_KEEP_ROUNDS = parseInt(process.env.CONTEXT_BUDGET_KEEP_ROUNDS || "4", 10) || 4;
 const FOLD_MARKER = "\n...[truncated by context-budget: old tool result]";
 const HISTORY_FOLD_MARKER = "\n...[truncated by context-budget: older turn]";
 
@@ -85,6 +91,28 @@ function isPairedOrInstruction(m) {
   return false;
 }
 
+// A tool round starts at the assistant message that issued calls and continues through
+// every tool-result message answering it. Dropping a round means dropping both sides,
+// which keeps pairing valid for every remaining round.
+function isToolRoundStart(m) {
+  if (!m || typeof m !== "object") return false;
+  if (Array.isArray(m.tool_calls) && m.tool_calls.length) return true;
+  if (m.type === "function_call") return true;
+  return Array.isArray(m.content) && m.content.some((p) => p && p.type === "tool_use");
+}
+
+function findToolRounds(messages) {
+  const rounds = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (!isToolRoundStart(messages[i])) continue;
+    let end = i;
+    while (end + 1 < messages.length && isToolResultMessage(messages[end + 1])) end++;
+    rounds.push({ start: i, end });
+    i = end;
+  }
+  return rounds;
+}
+
 // Second pass: older *conversation* turns (user asks + assistant prose) are what makes an
 // agentic prompt reach ~100k tokens — tool results alone rarely add up. Truncating them to
 // a cap keeps the gist and the ordering while cutting the prompt the provider queues.
@@ -113,13 +141,14 @@ export function applyContextBudget(body, opts = {}) {
   const foldHistory = opts.foldHistory !== false;
   const historyCap = opts.historyCapChars || DEFAULT_HISTORY_CAP_CHARS;
   const keepHistory = opts.keepHistory ?? DEFAULT_KEEP_HISTORY;
+  const keepRounds = opts.keepRounds ?? DEFAULT_KEEP_ROUNDS;
   const before = estimateTokens(body);
-  if (before <= budget) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, applied: false };
+  if (before <= budget) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, droppedRounds: 0, applied: false, overBudget: false };
 
   const messages = Array.isArray(body?.messages) ? body.messages
     : Array.isArray(body?.input) ? body.input
     : null;
-  if (!messages || messages.length === 0) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, applied: false };
+  if (!messages || messages.length === 0) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, droppedRounds: 0, applied: false, overBudget: false };
 
   // Pass 1 — identify tool-result message indices; keep the last `keep` verbatim.
   const toolIdx = [];
@@ -150,7 +179,36 @@ export function applyContextBudget(body, opts = {}) {
     }
   }
 
+  // Pass 3 — still over budget: drop the oldest whole tool rounds. Folding capped the
+  // text but the round count itself is the remaining mass (each round keeps a tool_call
+  // block plus its result). Only rounds older than the trailing `keepRounds` are
+  // candidates, so the work in flight is never touched.
+  let droppedRounds = 0;
+  if (estimateTokens(body) > budget) {
+    const rounds = findToolRounds(messages);
+    const dropCount = Math.max(0, rounds.length - Math.max(1, keepRounds));
+    if (dropCount > 0) {
+      const dropSet = new Set();
+      for (const round of rounds.slice(0, dropCount)) {
+        for (let i = round.start; i <= round.end; i++) dropSet.add(i);
+      }
+      const kept = [];
+      for (let i = 0; i < messages.length; i++) {
+        if (dropSet.has(i)) { droppedRounds++; continue; }
+        kept.push(messages[i]);
+      }
+      kept.forEach((m, i) => { messages[i] = m; });
+      messages.length = kept.length;
+    }
+  }
+
   const after = estimateTokens(body);
   const folded = foldedToolResults + foldedHistory;
-  return { before, after, folded, foldedToolResults, foldedHistory, applied: folded > 0 };
+  return {
+    before, after, folded, foldedToolResults, foldedHistory, droppedRounds,
+    applied: folded > 0 || droppedRounds > 0,
+    // Still above the ceiling after every pass — the caller logs it so a request that
+    // will land in the provider's slow queue is visible instead of silently slow.
+    overBudget: after > budget,
+  };
 }
