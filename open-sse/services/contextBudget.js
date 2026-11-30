@@ -108,7 +108,7 @@ function foldHistoryTurn(m, cap) {
 // Returns { before, after, folded, foldedToolResults, foldedHistory, applied }
 export function applyContextBudget(body, opts = {}) {
   const budget = opts.budgetTokens || DEFAULT_BUDGET_TOKENS;
-  const keep = opts.keepToolResults || DEFAULT_KEEP_TOOL_RESULTS;
+  const keep = opts.keepToolResults ?? DEFAULT_KEEP_TOOL_RESULTS;
   const cap = opts.foldCapChars || DEFAULT_FOLD_CAP_CHARS;
   const foldHistory = opts.foldHistory !== false;
   const historyCap = opts.historyCapChars || DEFAULT_HISTORY_CAP_CHARS;

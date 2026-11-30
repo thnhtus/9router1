@@ -542,6 +542,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       contextBudgetTokens: chatSettings.contextBudgetTokens,
       contextBudgetKeepToolResults: chatSettings.contextBudgetKeepToolResults,
       contextBudgetFoldCap: chatSettings.contextBudgetFoldCap,
+      contextBudgetFoldHistory: chatSettings.contextBudgetFoldHistory,
+      contextBudgetHistoryCap: chatSettings.contextBudgetHistoryCap,
+      contextBudgetKeepHistory: chatSettings.contextBudgetKeepHistory,
       providerThinking,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,

@@ -49,6 +49,9 @@ export default function TokenSaverClient() {
   const [contextBudgetTokens, setContextBudgetTokens] = useState(60000);
   const [contextBudgetKeepToolResults, setContextBudgetKeepToolResults] = useState(8);
   const [contextBudgetFoldCap, setContextBudgetFoldCap] = useState(1500);
+  const [contextBudgetFoldHistory, setContextBudgetFoldHistory] = useState(true);
+  const [contextBudgetHistoryCap, setContextBudgetHistoryCap] = useState(1200);
+  const [contextBudgetKeepHistory, setContextBudgetKeepHistory] = useState(6);
   const [pxpipeEnabled, setPxpipeEnabled] = useState(false);
   const [pxpipeMinChars, setPxpipeMinChars] = useState(25000);
   const [pxpipeStatus, setPxpipeStatus] = useState({
@@ -121,7 +124,13 @@ export default function TokenSaverClient() {
       contextBudgetTokens,
       contextBudgetKeepToolResults,
       contextBudgetFoldCap,
+      contextBudgetHistoryCap,
+      contextBudgetKeepHistory,
     });
+  };
+  const handleContextBudgetFoldHistory = (value) => {
+    setContextBudgetFoldHistory(value);
+    patchSetting({ contextBudgetFoldHistory: value });
   };
 
   const handleHeadroomEnabled = (value) => {
@@ -448,6 +457,9 @@ export default function TokenSaverClient() {
           setContextBudgetTokens(data.contextBudgetTokens ?? 60000);
           setContextBudgetKeepToolResults(data.contextBudgetKeepToolResults ?? 8);
           setContextBudgetFoldCap(data.contextBudgetFoldCap ?? 1500);
+          setContextBudgetFoldHistory(data.contextBudgetFoldHistory !== false);
+          setContextBudgetHistoryCap(data.contextBudgetHistoryCap ?? 1200);
+          setContextBudgetKeepHistory(data.contextBudgetKeepHistory ?? 6);
               setPxpipeEnabled(!!data.pxpipeEnabled);
           if (typeof data.pxpipeMinChars === "number") setPxpipeMinChars(data.pxpipeMinChars);
           refreshHeadroomStatus();
@@ -807,6 +819,48 @@ export default function TokenSaverClient() {
               />
               results
             </label>
+          </div>
+        </div>
+        <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Fold older turns</p>
+            <p className="text-sm text-muted-foreground">
+              Truncate old user/assistant text to keep long agent prompts out of the provider&apos;s slow queue. Tool-call pairing, system prompts and the latest turns stay whole.
+            </p>
+          </div>
+          <div className="flex items-center gap-3 shrink-0 flex-wrap justify-end">
+            <Toggle
+              checked={contextBudgetFoldHistory}
+              onChange={() => handleContextBudgetFoldHistory(!contextBudgetFoldHistory)}
+            />
+            {contextBudgetFoldHistory && (
+              <>
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  cap
+                  <Input
+                    type="number"
+                    value={contextBudgetHistoryCap}
+                    onChange={(e) => setContextBudgetHistoryCap(Math.max(100, Number(e.target.value)))}
+                    onBlur={handleContextBudgetBlur}
+                    min="100"
+                    className="w-24"
+                  />
+                  chars
+                </label>
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  keep
+                  <Input
+                    type="number"
+                    value={contextBudgetKeepHistory}
+                    onChange={(e) => setContextBudgetKeepHistory(Math.max(1, Number(e.target.value)))}
+                    onBlur={handleContextBudgetBlur}
+                    min="1"
+                    className="w-20"
+                  />
+                  turns
+                </label>
+              </>
+            )}
           </div>
         </div>
         <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
