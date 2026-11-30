@@ -43,6 +43,104 @@ export { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
 const GEMINI_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
+/** When this connection's proxy config is unusable — a bad request, never a retry. */
+export class GeminiProxyConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "GeminiProxyConfigError";
+  }
+}
+
+/**
+ * The chat path passes `proxyOptions` explicitly; the image adapter does not, so
+ * rebuild the same shape from the connection's provider data (auth.js already
+ * merged the resolved pool into `providerSpecificData`).
+ */
+export function proxyOptionsFromCredentials(credentials, proxyOptions = null) {
+  if (proxyOptions) return proxyOptions;
+  const data = credentials?.providerSpecificData;
+  if (!data || typeof data !== "object") return null;
+  return {
+    connectionProxyEnabled: data.connectionProxyEnabled === true,
+    connectionProxyUrl: data.connectionProxyUrl || "",
+    connectionNoProxy: data.connectionNoProxy || "",
+    vercelRelayUrl: data.vercelRelayUrl || "",
+    username: data.connectionProxyUsername || data.proxyUsername || "",
+    password: data.connectionProxyPassword || data.proxyPassword || "",
+    strictProxy: data.strictProxy === true,
+  };
+}
+
+/**
+ * Map the unified connection proxy config onto a Playwright browser-context
+ * proxy.
+ *
+ * Relay backends (vercel/cloudflare/deno/netlify) rewrite URLs server-side and
+ * cannot be used as a browser proxy, so they are rejected instead of silently
+ * falling back to the direct IP (which is what triggered the "unusual traffic"
+ * 429 in the first place). A strict pool must not silently degrade either.
+ *
+ * @returns {null | { server: string, username?: string, password?: string }}
+ */
+export function resolvePlaywrightProxy(proxyOptions) {
+  if (proxyOptions?.vercelRelayUrl) {
+    throw new GeminiProxyConfigError(
+      "Gemini Web cannot use a relay proxy (vercel/cloudflare/deno/netlify) — a browser needs a plain HTTP/SOCKS proxy"
+    );
+  }
+  const enabled = proxyOptions?.connectionProxyEnabled === true;
+  const raw = String(proxyOptions?.connectionProxyUrl || "").trim();
+  if (!enabled || !raw) {
+    if (proxyOptions?.strictProxy === true) {
+      throw new GeminiProxyConfigError(
+        "Strict proxy is enabled for this connection but no usable proxy URL was resolved — refusing to run Gemini Web over the direct IP"
+      );
+    }
+    return null;
+  }
+  // `no_proxy` is honoured on the HTTP path; a browser context has one proxy
+  // for the whole session, so an excluded host means "go direct".
+  const noProxy = String(proxyOptions?.connectionNoProxy || "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  if (noProxy.some((entry) => "gemini.google.com".endsWith(entry.replace(/^\./, "")))) return null;
+
+  const trimmed = raw.replace(/\/+$/, "");
+  const withScheme = /^[a-z0-9+.-]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new GeminiProxyConfigError(`Invalid proxy URL for Gemini Web: "${raw}"`);
+  }
+  // Playwright wants host:port (plus scheme) and separate credentials, so an
+  // inline `user:pass@` proxy URL is split out here.
+  const proxy = { server: `${parsed.protocol}//${parsed.host}` };
+  const username = proxyOptions.username || decodeURIComponent(parsed.username || "");
+  const password = proxyOptions.password || decodeURIComponent(parsed.password || "");
+  if (username) proxy.username = String(username);
+  if (password) proxy.password = String(password);
+  return proxy;
+}
+
+/**
+ * Google answers a flagged egress IP with a redirect to /sorry/index ("unusual
+ * traffic") or a 429. Cookie-based requests look identical to bot traffic, so
+ * this is an IP problem, not an expired session — name it.
+ */
+function blockingProxyHint() {
+  return (
+    " — Google flagged the egress IP (unusual traffic / 429). Signing in again will not help: " +
+    "route this connection through a proxy pool (an IP that matches the sign-in region)"
+  );
+}
+
+/** True when the page shows Google's /sorry anti-bot interstitial or a 429. */
+function isProxyBlockedPage(url, text) {
+  return /\/sorry\/index|ipv4\.google\.com\/sorry/.test(String(url || "")) || /unusual traffic|detected unusual traffic/i.test(text || "");
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 // Module-level (not a per-request closure) so browserLease's
@@ -309,6 +407,9 @@ async function geminiAppBlocker(page, readQuota = () => null) {
   const quota = readQuota();
   if (quota) return quota;
   const text = await page.evaluate(() => document.body?.innerText?.slice(0, 2000) ?? "").catch(() => "");
+  if (isProxyBlockedPage(page.url(), text)) {
+    return `Gemini refused the request ("Something went wrong")${blockingProxyHint()}`;
+  }
   if (GEMINI_APP_ERROR_TEXT.test(text)) {
     return "Gemini refused the request (\"Something went wrong\") — the Google account cannot open Gemini. Sign in again, or enable Gemini Apps Activity for the account";
   }
@@ -463,7 +564,7 @@ export class GeminiWebExecutor extends BaseExecutor {
     }
   }
 
-  async execute({ model, body, stream, credentials, signal, log }) {
+  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
     const requestBody = body || {};
 
     // Gemini Web has no native function calling. Tools are emulated with the
@@ -530,10 +631,12 @@ export class GeminiWebExecutor extends BaseExecutor {
     let browser = null;
     let context = null;
     let abortBrowser = null;
+    let playwrightProxy = null;
     try {
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
       }
+      playwrightProxy = resolvePlaywrightProxy(proxyOptionsFromCredentials(credentials, proxyOptions));
       const { acquireGeminiBrowser } = await import("./gemini-web/browserLease.js");
       browser = await acquireGeminiBrowser(launchGeminiChromium);
       // Holder so the abort listener keeps working after the streaming path
@@ -546,6 +649,7 @@ export class GeminiWebExecutor extends BaseExecutor {
 
       context = await browser.newContext({
         userAgent: GEMINI_USER_AGENT,
+        ...(playwrightProxy ? { proxy: playwrightProxy } : {}),
       });
       session.context = context;
 
@@ -747,6 +851,17 @@ export class GeminiWebExecutor extends BaseExecutor {
       };
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : "Unknown error";
+      // Proxy misconfiguration is a bad request: retrying or falling back to
+      // another account cannot fix it, and it must not trip the circuit breaker.
+      if (error instanceof GeminiProxyConfigError) {
+        return {
+          response: errorResponse(400, rawMessage),
+          url: GEMINI_URL,
+          headers: {},
+          transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
+        };
+      }
       // A missing Playwright browser is a host/config problem, not a transient
       // upstream fault. Surface an actionable error and tag it with the
       // connection-cooldown hint so accountFallback skips the provider circuit
@@ -838,7 +953,7 @@ export class GeminiWebExecutor extends BaseExecutor {
    *
    * @returns {Promise<Array<{ b64: string, mime: string, width?: number, height?: number }>>}
    */
-  async generateMedia({ prompt, n = 1, size, credentials, signal, log }) {
+  async generateMedia({ prompt, n = 1, size, credentials, signal, log, proxyOptions = null }) {
     if (!prompt) throw new Error("prompt is required for image generation");
     const cookie = resolveGeminiWebCookie(credentials);
     if (!cookie) throw new Error("Missing Gemini cookies");
@@ -850,8 +965,12 @@ export class GeminiWebExecutor extends BaseExecutor {
       let context = null;
       try {
         const { acquireGeminiBrowser } = await import("./gemini-web/browserLease.js");
+        const playwrightProxy = resolvePlaywrightProxy(proxyOptionsFromCredentials(credentials, proxyOptions));
         browser = await acquireGeminiBrowser(launchGeminiChromium);
-        context = await browser.newContext({ userAgent: GEMINI_USER_AGENT });
+        context = await browser.newContext({
+          userAgent: GEMINI_USER_AGENT,
+          ...(playwrightProxy ? { proxy: playwrightProxy } : {}),
+        });
         await context.addCookies(toPlaywrightCookies(cookie, ".google.com"));
         const page = await context.newPage();
         const readQuota = await openGeminiApp(page);
