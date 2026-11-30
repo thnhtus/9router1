@@ -5,26 +5,55 @@
 // BACK the active-mode indicator to confirm the switch actually took effect
 // before the caller is allowed to proceed.
 //
-// Selectors below were calibrated against a live Gemini Pro account on
-// 2026-11-19. The mode picker button carries `aria-label` "Open mode picker,
-// currently <Mode>"; opening it reveals a `gem-menu` overlay (test-id
-// `gem-mode-menu`) whose items are `gem-menu-item[role="menuitemradio"]`:
-//   - Auto (default) → "Adapts to your needs"
-//   - Everyday help → "4 Hydrogen"  → picks the Hydrogen mode
-//   - Deeper analysis → "4 Neon"     → picks the Neon mode
-//   - Code & complex work → "4 Carbon" (test-id ends `upsell_MODE_CATEGORY_ULTRA`)
-//     is an UPSELL row — clicking it does NOT switch, so it is never matched.
-// The "Thinking level" submenu is three radios: Low / Medium / High.
+// Selectors were first calibrated against a live Gemini Pro account on
+// 2026-11-19. That calibration is no longer sufficient on its own: Google
+// reshuffles the mode picker's `data-test-id`s and menu markup between
+// releases, and a single hardcoded selector turns every such release into a
+// hard 400 for the whole provider. So every step below resolves its control
+// through a CANDIDATE LIST (most specific first) and falls back to a
+// text/role scan of the live DOM.
 //
 // The design stays fail-closed: a click landing is never treated as success —
-// only a confirmed read-back of the aria-label / radio state is. If a selector
-// is wrong, the lookup fails and the caller gets a clear 400
+// only a confirmed read-back of the active-mode label / radio state is. If no
+// candidate resolves, the caller gets a clear 400
 // (`unsupported_control_for_provider`) instead of a response silently labeled
 // with a model/mode that never actually ran.
 
-const MODE_BUTTON = '[data-test-id="bard-mode-menu-button"]';
-const MENU_ITEM = 'gem-menu-item[role="menuitemradio"]';
-const THINK_RADIO = 'gem-menu-item[role="menuitemradio"]';
+// Mode-picker trigger. `bard-mode-menu-button` is the 2026-11-19 name; the rest
+// cover the chip/button variants seen after it (`mode-menu-button`,
+// `change-mode-button`) plus attribute/AI-code fallbacks.
+const MODE_BUTTON_CANDIDATES = [
+  '[data-test-id="bard-mode-menu-button"]',
+  '[data-test-id="mode-menu-button"]',
+  '[data-test-id="change-mode-button"]',
+  '[data-test-id="mode-picker-button"]',
+  'button[aria-haspopup="menu"][aria-label*="mode" i]',
+  'button[aria-haspopup="listbox"][aria-label*="mode" i]',
+];
+const MODE_MENU_CANDIDATES = [
+  'gem-menu[data-test-id="gem-mode-menu"]',
+  'gem-menu[role="menu"]',
+  'gem-menu',
+  '[role="menu"][data-test-id*="mode" i]',
+  '[role="menu"]',
+];
+
+// One option row inside the picker. `gem-menu-item[role="menuitemradio"]` is the
+// 2026-11-19 markup; the rest cover plain role=menuitem / radio / li rows.
+const MODE_ITEM_SELECTORS = [
+  'gem-menu-item[role="menuitemradio"]',
+  'gem-menu-item[role="menuitem"]',
+  'gem-menu-item',
+  '[role="menuitemradio"]',
+  '[role="menuitem"]',
+  '[role="radio"]',
+];
+const MODE_ITEM = MODE_ITEM_SELECTORS.join(",");
+
+// Rows the UI shows but never switches to (paid tier teasers). Clicking one
+// leaves the account in its previous mode, so they are excluded from both the
+// failure-free match and the live model catalog.
+const UPSELL_ROW_PATTERN = /\b(carbon|upsell|upgrade to|try pro|learn more)\b/i;
 
 // Model -> Gemini UI mode map for the advertised ids. Keep the two catalogs in
 // sync: an advertised model with no entry here fails closed as `unknown_model`.
@@ -32,12 +61,15 @@ export const GEMINI_WEB_MODEL_MODES = {
   "gemini-web-auto": {
     id: "gemini-web-auto",
     isDefault: false,
-    itemText: /Adapts to your needs/,
+    itemText: /Adapts to your needs|\bAuto\b/i,
     indicatorPattern: /\bAuto\b/i,
   },
   "gemini-web-hydrogen": {
     id: "gemini-web-hydrogen",
     isDefault: false,
+    // UI shows "Everyday help" with a "4 Hydrogen" loadout line; older builds
+    // only carry the model name, so match either (never the bare word inside a
+    // different mode's description — see matchesOnlyOwnRow in the unit test).
     itemText: /Hydrogen/,
     indicatorPattern: /\bHydrogen\b/i,
   },
@@ -67,21 +99,177 @@ export const GEMINI_WEB_EXTENDED_THINKING_MODE = {
   radioText: /^High\b/,
 };
 
-async function openModePicker(page, timeoutMs) {
-  await page.waitForSelector(MODE_BUTTON, { timeout: timeoutMs });
-  // Defensive close in case a previous interaction left an overlay/backdrop.
-  await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(350);
-  await page.click(MODE_BUTTON);
-  await page
-    .waitForSelector('gem-menu[data-test-id="gem-mode-menu"]', { timeout: timeoutMs })
-    .catch(() => null);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** First candidate selector that resolves to a visible node, or null. */
+async function firstVisible(page, selectors, timeoutMs) {
+  const deadline = Date.now() + Math.max(timeoutMs, 1000);
+  for (const selector of selectors) {
+    const locator = page.locator(selector).first();
+    const remaining = Math.max(deadline - Date.now(), 500);
+    const visible = await locator.isVisible().catch(() => false);
+    if (visible) return selector;
+    // Give the page a chance to render before moving down the candidate list.
+    await locator.waitFor({ state: "visible", timeout: remaining }).then(
+      () => true,
+      () => false
+    );
+    if (await locator.isVisible().catch(() => false)) return selector;
+  }
+  return null;
 }
 
-async function currentModeLabel(page) {
-  const aria = await page.getAttribute(MODE_BUTTON, "aria-label").catch(() => null);
-  const m = aria && /currently\s+([A-Za-z]+)/i.exec(aria);
-  return m ? m[1] : null;
+/** Text/role scan fallback: find the mode trigger by its visible label. */
+async function findModeButtonByText(page) {
+  const handle = await page
+    .evaluateHandle(() => {
+      const labels = /(mode|model)/i;
+      const nodes = [...document.querySelectorAll('button,[role="button"],[role="combobox"]')];
+      return (
+        nodes.find((node) => {
+          const aria = node.getAttribute("aria-label") || "";
+          const text = (node.innerText || "").trim();
+          return aria.match(labels) || (text && text.length <= 40 && text.match(labels) && node.getAttribute("aria-haspopup"));
+        }) || null
+      );
+    })
+    .catch(() => null);
+  const element = handle?.asElement?.();
+  if (!element) return null;
+  await handle.dispose?.().catch(() => {});
+  return element;
+}
+
+/** Resolve the mode-picker trigger; returns { locator } | { element } | null. */
+async function resolveModeButton(page, timeoutMs) {
+  const selector = await firstVisible(page, MODE_BUTTON_CANDIDATES, timeoutMs);
+  if (selector) return { locator: page.locator(selector).first(), selector };
+  const element = await findModeButtonByText(page);
+  return element ? { element } : null;
+}
+
+async function openModePicker(page, timeoutMs) {
+  const button = await resolveModeButton(page, timeoutMs);
+  if (!button) return null;
+  await page.keyboard.press("Escape").catch(() => {});
+  await sleep(250);
+  if (button.locator) await button.locator.click({ timeout: timeoutMs }).catch(() => null);
+  else await button.element.click({ timeout: timeoutMs }).catch(() => null);
+
+  const deadline = Date.now() + Math.max(timeoutMs, 1500);
+  while (Date.now() < deadline) {
+    for (const selector of MODE_MENU_CANDIDATES) {
+      if (await page.locator(selector).first().isVisible().catch(() => false)) {
+        return { button, menuSelector: selector };
+      }
+    }
+    if ((await page.locator(MODE_ITEM).count().catch(() => 0)) > 0) {
+      return { button, menuSelector: null };
+    }
+    await sleep(150);
+  }
+  return { button, menuSelector: null };
+}
+
+/** Visible label of the mode trigger ("Auto", "Hydrogen", …) or null. */
+async function currentModeLabel(page, button) {
+  const readLabel = async () => {
+    if (!button?.locator) return null;
+    const aria = await button.locator.getAttribute("aria-label").catch(() => null);
+    return aria;
+  };
+  const aria = await readLabel();
+  if (aria) {
+    const m = /currently\s+([A-Za-z0-9. ]+)/i.exec(aria);
+    if (m) return m[1].trim();
+    const trailing = /,\s*([A-Za-z0-9. ]+)\s*$/i.exec(aria);
+    if (trailing) return trailing[1].trim();
+  }
+  // Fallbacks: the trigger's own text, then any selected radio inside the menu.
+  if (button?.locator) {
+    const text = await button.locator.innerText().catch(() => null);
+    if (text && text.trim()) return text.trim();
+  }
+  if (button?.element) {
+    const text = await button.element.innerText().catch(() => null);
+    if (text && text.trim()) return text.trim();
+  }
+  const checked = page.locator(`${MODE_ITEM}[aria-checked="true"], ${MODE_ITEM}[checked], ${MODE_ITEM}[aria-selected="true"]`).first();
+  const checkedText = await checked.innerText().catch(() => null);
+  return checkedText ? checkedText.trim() : null;
+}
+
+/**
+ * Enumerate the picker's option rows. Used by both the mode switch (to pick a
+ * row) and the live model catalog (to advertise whatever the account really
+ * offers). Rows are returned in DOM order with their visible text split into
+ * title/description.
+ */
+export async function readModeOptions(page, timeoutMs = 5000) {
+  const opened = await openModePicker(page, timeoutMs);
+  if (!opened) return { options: [], reason: "control_not_found" };
+
+  const rows = await page
+    .evaluate((itemSelector) => {
+      const clean = (value) => (value || "").replace(/\u00a0/g, " ").trim();
+      const isHidden = (node) => {
+        const style = getComputedStyle(node);
+        return node.hidden || style.display === "none" || style.visibility === "hidden" || node.offsetParent === null;
+      };
+      return [...document.querySelectorAll(itemSelector)]
+        .filter((node) => !isHidden(node))
+        .map((node, index) => {
+          const testId = node.getAttribute("data-test-id") || "";
+          const lines = clean(node.innerText)
+            .split("\n")
+            .map(clean)
+            .filter(Boolean);
+          const checked =
+            node.getAttribute("aria-checked") === "true" || node.getAttribute("aria-selected") === "true";
+          return {
+            index,
+            testId,
+            text: lines.join(" "),
+            title: lines[0] || "",
+            description: lines.slice(1).join(" "),
+            checked,
+          };
+        });
+    }, MODE_ITEM)
+    .catch(() => []);
+
+  return { options: rows, reason: rows.length ? null : "control_not_found", opened };
+}
+
+function toIdPart(title) {
+  return String(title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** Turn picker rows into advertised model descriptors (`gemini-web-<mode>`). */
+export function optionsToModels(options = []) {
+  const used = new Set();
+  return options
+    .filter((option) => option.title && !UPSELL_ROW_PATTERN.test(option.text || ""))
+    .map((option) => {
+      // Keep the already-advertised id when the row is a mode we know ("Everyday
+      // help" IS gemini-web-hydrogen): saved combos, clients and the static
+      // registry must keep resolving after a Google rename. Only genuinely new
+      // rows get an id derived from their title.
+      const canonical = Object.entries(GEMINI_WEB_MODEL_MODES).find(
+        ([id, descriptor]) => !used.has(id) && descriptor.itemText.test(option.text || "")
+      );
+      const id = canonical ? canonical[0] : `gemini-web-${toIdPart(option.title) || option.index}`;
+      used.add(id);
+      return {
+        id,
+        name: option.description ? `Gemini Web (${option.title} — ${option.description})` : `Gemini Web (${option.title})`,
+        title: option.title,
+        description: option.description,
+      };
+    });
 }
 
 /**
@@ -98,31 +286,79 @@ export async function selectGeminiUiMode(page, descriptor, timeoutMs = 5000) {
     return { confirmed: false, reason: "control_not_found", descriptor };
   }
 
-  await openModePicker(page, timeoutMs);
+  const { options, reason } = await readModeOptions(page, timeoutMs);
+  if (reason === "control_not_found") return { confirmed: false, reason, descriptor };
 
-  const item = page.locator(MENU_ITEM).filter({ hasText: itemText }).first();
-  const count = await item.count().catch(() => 0);
-  if (!count) return { confirmed: false, reason: "control_not_found", descriptor };
-
-  await item.click({ timeout: timeoutMs }).catch(() => null);
-
-  const label = await currentModeLabel(page);
-  if (!label || !indicatorPattern.test(label)) {
-    return { confirmed: false, reason: "indicator_mismatch", descriptor };
+  const matches = options.filter((option) => itemText.test(option.text) && !UPSELL_ROW_PATTERN.test(option.text));
+  const target = matches.find((option) => !option.checked) ?? matches[0];
+  if (!target) {
+    await page.keyboard.press("Escape").catch(() => {});
+    return { confirmed: false, reason: "control_not_found", descriptor };
   }
 
+  // Already the active mode (the page can open on it): no click needed, but the
+  // indicator still has to confirm it below.
+  if (!target.checked) {
+    await page
+      .locator(MODE_ITEM)
+      .nth(target.index)
+      .click({ timeout: timeoutMs })
+      .catch(() => null);
+    await sleep(400);
+  }
+
+  // Two independent read-backs, either of which is enough: the trigger label
+  // ("currently Hydrogen", or the row's own title on newer builds) and the
+  // row's own checked state. Both come from the live page, neither from the
+  // click we just made.
+  const opened = await resolveModeButton(page, timeoutMs);
+  const label = await currentModeLabel(page, opened);
+  const rowChecked = await page
+    .locator(MODE_ITEM)
+    .nth(target.index)
+    .getAttribute("aria-checked")
+    .catch(() => null);
+  const labelConfirmed = !!label && (indicatorPattern.test(label) || labelMatchesTitle(label, target.title));
+
   await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(350);
-  return { confirmed: true, descriptor };
+  await sleep(250);
+
+  if (labelConfirmed || rowChecked === "true") return { confirmed: true, descriptor };
+  return { confirmed: false, reason: label ? "indicator_mismatch" : "indicator_not_found", descriptor };
+}
+
+/** "Everyday help" vs the row title — the label can quote either name. */
+function labelMatchesTitle(label, title) {
+  if (!label || !title) return false;
+  const norm = (value) => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const a = norm(label);
+  const b = norm(title);
+  return !!a && !!b && (a === b || a.includes(b) || b.includes(a));
 }
 
 export function resolveGeminiModelMode(modelId) {
   return GEMINI_WEB_MODEL_MODES[modelId] ?? GEMINI_WEB_MODEL_MODES[LEGACY_ALIASES[modelId]] ?? null;
 }
 
+/**
+ * Descriptor for a model id that is not in the static map: the live catalog
+ * advertises modes the map has never heard of (e.g. a new "Everyday help"
+ * variant), so fall back to deriving the matcher from the id's own words —
+ * `gemini-web-everyday-help` matches any row containing "everyday" / "help".
+ * Unknown *legacy-shaped* ids still fail closed as `unknown_model`.
+ */
+export function deriveModeDescriptor(modelId) {
+  const match = /^gemini-web-(?:mode-)?([a-z0-9-]+)$/i.exec(modelId || "");
+  if (!match) return null;
+  const words = match[1].split("-").filter((word) => word.length > 2);
+  if (!words.length) return null;
+  const pattern = new RegExp(words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "i");
+  return { id: modelId, isDefault: false, itemText: pattern, indicatorPattern: pattern };
+}
+
 /** Select + verify the requested advertised model's Gemini UI mode. */
 export async function selectGeminiModel(page, modelId, timeoutMs) {
-  const descriptor = resolveGeminiModelMode(modelId);
+  const descriptor = resolveGeminiModelMode(modelId) ?? deriveModeDescriptor(modelId);
   if (!descriptor) return { confirmed: false, reason: "unknown_model" };
   return selectGeminiUiMode(page, descriptor, timeoutMs);
 }
@@ -130,20 +366,25 @@ export async function selectGeminiModel(page, modelId, timeoutMs) {
 /** Select + verify the Extended Thinking control. */
 export async function selectGeminiExtendedThinking(page, timeoutMs = 5000) {
   const descriptor = GEMINI_WEB_EXTENDED_THINKING_MODE;
-  await openModePicker(page, timeoutMs);
-  const item = page.locator(THINK_RADIO).filter({ hasText: descriptor.radioText }).first();
-  const count = await item.count().catch(() => 0);
-  if (!count) {
+  const { options } = await readModeOptions(page, timeoutMs);
+  const target = options.find((option) => descriptor.radioText.test(option.title || option.text));
+  if (!target) {
     await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(350);
+    await sleep(250);
     return { confirmed: false, reason: "control_not_found", descriptor };
   }
-  await item.click({ timeout: timeoutMs }).catch(() => null);
-  await page.waitForTimeout(300);
-  const checked = await item.getAttribute("aria-checked").catch(() => null);
+  if (!target.checked) {
+    await page
+      .locator(MODE_ITEM)
+      .nth(target.index)
+      .click({ timeout: timeoutMs })
+      .catch(() => null);
+    await sleep(300);
+  }
+  const checked = await page.locator(MODE_ITEM).nth(target.index).getAttribute("aria-checked").catch(() => null);
   await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(350);
-  return checked === "true"
+  await sleep(250);
+  return checked === "true" || target.checked
     ? { confirmed: true, descriptor }
     : { confirmed: false, reason: "indicator_mismatch", descriptor };
 }

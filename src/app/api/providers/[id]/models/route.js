@@ -13,6 +13,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
+import { resolveGeminiWebModels } from "open-sse/services/geminiWebModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
 
@@ -342,6 +343,22 @@ const PROVIDER_MODELS_CONFIG = {
         warning: "Kimchi returned no live models; falling back to static catalog.",
       };
     }
+  },
+  // Gemini Web's advertised models ARE the mode-picker rows on the live page,
+  // so the catalog is read from the connection's own session (browser). Soft
+  // failure: empty models + warning keeps the dashboard on the static list.
+  "gemini-web": {
+    customResolver: async (connection) => {
+      const result = await resolveGeminiWebModels({
+        apiKey: connection.apiKey,
+        providerSpecificData: connection.providerSpecificData || {},
+      }, { forceRefresh: true });
+      if (result?.models?.length) return { models: result.models };
+      return {
+        models: getStaticProviderModels("gemini-web"),
+        warning: result?.warning || "Gemini Web returned no live models; showing the static catalog.",
+      };
+    },
   },
   cursor: {
     customResolver: async (connection) => {

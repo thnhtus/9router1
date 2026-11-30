@@ -82,8 +82,11 @@ export default function ProviderDetailPage() {
   const [scheduleConnection, setScheduleConnection] = useState(null);
   const [suggestedModels, setSuggestedModels] = useState([]);
   const [liveModels, setLiveModels] = useState([]);
-  // Live-catalog fetch warning/error (surfaced for zed only; cursor behavior unchanged).
+  // Live-catalog fetch warning/error (surfaced for zed + gemini-web only).
   const [liveModelsError, setLiveModelsError] = useState(null);
+  // Bumped by the gemini-web "Reload models" button to re-run the live fetch.
+  const [liveModelsNonce, setLiveModelsNonce] = useState(0);
+  const [reloadingLiveModels, setReloadingLiveModels] = useState(false);
   const [kiloFreeModels, setKiloFreeModels] = useState([]);
   const [disabledModelIds, setDisabledModelIds] = useState([]);
   const [confirmState, setConfirmState] = useState(null);
@@ -166,7 +169,7 @@ export default function ProviderDetailPage() {
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey");
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
   const staticModels = getModelsByProviderId(providerId);
-  const models = (providerId === "cursor" || providerId === "zed") && liveModels.length > 0
+  const models = (providerId === "cursor" || providerId === "zed" || providerId === "gemini-web") && liveModels.length > 0
     ? liveModels
     : staticModels;
   const providerAlias = getProviderAlias(providerId);
@@ -484,12 +487,15 @@ export default function ProviderDetailPage() {
     fetchDisabledModels();
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
-  // Live per-connection catalogs (cursor, zed): the static registry carries
-  // no usable list, so resolve from the active connection. Fires only when
-  // the provider id or connection list changes — no polling, no loop.
-  // Cursor path is statement-identical to before; zed adds error surfacing.
+  // Live per-connection catalogs (cursor, zed, gemini-web): the static registry
+  // carries only a fallback list, so resolve from the active connection. Fires
+  // on provider/connection change only (plus the gemini-web reload button) —
+  // no polling, no loop.
+  // gemini-web is the web UI's mode picker read off the account's own session,
+  // so a Google rename surfaces here instead of as a 400 at request time.
   useEffect(() => {
-    const isLiveCatalog = providerId === "cursor" || providerId === "zed";
+    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "gemini-web";
+    const surfacesError = providerId === "zed" || providerId === "gemini-web";
     if (!isLiveCatalog) {
       setLiveModels([]);
       return;
@@ -498,35 +504,40 @@ export default function ProviderDetailPage() {
     const connection = connections.find((item) => item.isActive !== false);
     if (!connection?.id) {
       setLiveModels([]);
-      if (providerId === "zed") setLiveModelsError(null);
+      if (surfacesError) setLiveModelsError(null);
       return;
     }
 
     let cancelled = false;
-    if (providerId === "zed") setLiveModelsError(null);
+    if (surfacesError) setLiveModelsError(null);
     fetch(`/api/providers/${connection.id}/models`, { cache: "no-store" })
       .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => null) }))
       .then(({ ok, data }) => {
         if (cancelled) return;
         if (ok && Array.isArray(data?.models) && data.models.length > 0) {
           setLiveModels(data.models);
-          if (providerId === "zed" && data?.warning) setLiveModelsError(data.warning);
+          if (surfacesError && data?.warning) setLiveModelsError(data.warning);
           return;
         }
-        if (providerId === "zed") {
+        if (surfacesError) {
           setLiveModels([]);
-          setLiveModelsError(data?.warning || data?.error || "Zed returned no live models.");
+          setLiveModelsError(
+            data?.warning || data?.error || `${providerId} returned no live models.`
+          );
         }
       })
       .catch(() => {
-        if (!cancelled && providerId === "zed") {
+        if (!cancelled && surfacesError) {
           setLiveModels([]);
-          setLiveModelsError("Failed to reach the Zed model catalog.");
+          setLiveModelsError(`Failed to reach the ${providerId} model catalog.`);
         }
+      })
+      .finally(() => {
+        if (!cancelled) setReloadingLiveModels(false);
       });
 
     return () => { cancelled = true; };
-  }, [providerId, connections]);
+  }, [providerId, connections, liveModelsNonce]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
@@ -1895,8 +1906,27 @@ export default function ProviderDetailPage() {
                   })()}
                 </div>
               )}
-              {providerId === "zed" && !!liveModelsError && (
+              {(providerId === "zed" || providerId === "gemini-web") && !!liveModelsError && (
                 <p className="text-xs text-red-500 mb-3 break-words">{liveModelsError}</p>
+              )}
+              {providerId === "gemini-web" && (
+                <div className="mb-3 flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={reloadingLiveModels ? "progress_activity" : "refresh"}
+                    disabled={reloadingLiveModels}
+                    onClick={() => {
+                      setReloadingLiveModels(true);
+                      setLiveModelsNonce((n) => n + 1);
+                    }}
+                  >
+                    {reloadingLiveModels ? "Reloading..." : "Reload models"}
+                  </Button>
+                  <span className="text-xs text-text-muted">
+                    Reads the mode list from the live Gemini web session.
+                  </span>
+                </div>
               )}
               {renderModelsSection()}
             </Card>
