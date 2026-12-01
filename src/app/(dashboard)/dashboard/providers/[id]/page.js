@@ -25,6 +25,7 @@ import AddToComboModal from "./AddToComboModal";
 import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
+import CopilotModelsCard from "./CopilotModelsCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
@@ -73,7 +74,6 @@ export default function ProviderDetailPage() {
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [showAddToComboModal, setShowAddToComboModal] = useState(false);
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
-  const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
@@ -171,12 +171,17 @@ export default function ProviderDetailPage() {
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
   const staticModels = getModelsByProviderId(providerId);
   const models =
-    (providerId === "cursor" || providerId === "zed" || providerId === "gemini-web") &&
+    (providerId === "cursor" || providerId === "zed" || providerId === "gemini-web" || providerId === "github") &&
     liveCatalog?.providerId === providerId &&
     liveCatalog.models.length > 0
       ? liveCatalog.models
       : staticModels;
   const liveModelsError = liveCatalog?.providerId === providerId ? liveCatalog.warning : null;
+  // Copilot's catalog is per-account, so the connection carries the policy that
+  // decides whether the entitled list, the raw catalog, or a hand-picked list is
+  // advertised. Only read it for github — the card below is github-only too.
+  const shownCopilotModels =
+    providerId === "github" && liveCatalog?.providerId === providerId ? liveCatalog.models : null;
   const providerAlias = getProviderAlias(providerId);
   
   const isOpenAICompatible = isOpenAICompatibleProvider(providerId);
@@ -500,14 +505,17 @@ export default function ProviderDetailPage() {
     return () => { cancelled = true; };
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
-  // Live per-connection catalogs (cursor, zed, gemini-web): the static registry
-  // carries only a fallback list, so resolve from the active connection. Fires
-  // on provider/connection change only (plus the gemini-web reload button) —
+  // Live per-connection catalogs (cursor, zed, gemini-web, github): the static
+  // registry carries only a fallback list, so resolve from the active connection.
+  // GitHub belongs here because its catalog is per-account and names models a
+  // free plan cannot invoke (they 400 model_not_supported at request time), so
+  // the live, entitlement-filtered list is the honest one.
+  // Fires on provider/connection change only (plus the reload button) —
   // no polling, no loop.
   // gemini-web is the web UI's mode picker read off the account's own session,
   // so a Google rename surfaces here instead of as a 400 at request time.
   useEffect(() => {
-    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "gemini-web";
+    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "gemini-web" || providerId === "github";
     const surfacesError = providerId === "zed" || providerId === "gemini-web";
     if (!isLiveCatalog) return;
 
@@ -524,6 +532,10 @@ export default function ProviderDetailPage() {
             providerId,
             connectionId: connection.id,
             models: data.models,
+            // Only github reads these two: the policy that produced the list and
+            // the models the account cannot invoke.
+            policy: data?.policy || null,
+            unavailable: Array.isArray(data?.unavailable) ? data.unavailable : [],
             warning: surfacesError ? data?.warning || null : null,
           });
           return;
@@ -1795,6 +1807,18 @@ export default function ProviderDetailPage() {
 
       {/* Per-provider user overrides (custom headers / connect timeout) */}
       <CustomConfigCard providerId={providerId} />
+
+      {/* Copilot only: which models the account can actually invoke */}
+      {providerId === "github" && connections.length > 0 && (
+        <CopilotModelsCard
+          connections={connections}
+          catalog={{ models: shownCopilotModels || [], unavailable: liveCatalog?.unavailable || [] }}
+          onReload={() => {
+            setReloadingLiveModels(true);
+            setLiveModelsNonce((n) => n + 1);
+          }}
+        />
+      )}
 
       {/* Models */}
       {(() => {

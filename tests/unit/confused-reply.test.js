@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   isConfusedReplyText,
   isLeakedToolMarkupText,
+  isNonAnswerReplyText,
   isRetryableWebReplyText,
   inspectConfusedReply,
   settleConfusedReply,
@@ -237,6 +238,17 @@ describe("inspectConfusedReply", () => {  it("flags a non-stream body whose cont
     expect(confused).toBe(true);
   });
 
+  it("flags a Gemini-wire stream (candidates[].parts[]) that opens with the boilerplate", async () => {
+    // gemini-web answers with `candidates`, not `choices`; before the pickText fix the
+    // guard read an empty string and let every one of these replies through.
+    const res = sseResponse([
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "I don't have direct access to your " }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "filesystem or git repository. Paste the file here?" }] } }] })}\n\n`,
+    ]);
+    const { confused } = await inspectConfusedReply(res);
+    expect(confused).toBe(true);
+  });
+
   it("replays the buffered head plus the rest of a normal stream", async () => {
     const first = `data: ${JSON.stringify({ choices: [{ delta: { content: "hello " } }] })}\n\n`;
     const second = `data: ${JSON.stringify({ choices: [{ delta: { content: "world" } }] })}\n\n`;
@@ -304,5 +316,85 @@ describe("settleConfusedReply", () => {
       expect(WEB_MIRROR_PROVIDERS.has(p)).toBe(true);
     }
     expect(WEB_MIRROR_PROVIDERS.has("openai")).toBe(false);
+  });
+});
+
+describe("isNonAnswerReplyText", () => {
+  // Live 2026-12-01 on gemini-web: the mirror answered a `harness:pi` task with a
+  // capability report instead of the work, then asked for the material to be pasted.
+  const LIVE_NO_ACCESS_VI =
+    "Tôi không có quyền truy cập trực tiếp vào file hệ thống, git repository, hoặc các tool " +
+    "local của dự án (/Users/thanhtu1/persona/orca1) trong giao diện chat này để kiểm tra tiến " +
+    "độ code hay file migration plan thực tế.\n\nBạn có thể dán nội dung file migration plan " +
+    "(kèm theo git status, git log -n 5, hoặc danh sách file đã sửa) vào đây để tôi đối chiếu và " +
+    "tóm tắt tiến độ hiện tại cho bạn.";
+
+  // Same session, next turn: no work, and the reply blames the transcript it was given.
+  const LIVE_NO_CONTEXT_VI =
+    "Hiện tại cuộc hội thoại chưa có lịch sử trước đó nên mình chưa rõ ngữ cảnh hoặc tác vụ " +
+    "trước mà bạn đang làm dở (và phần danh sách <available_skills> từ founder-offer trở đi " +
+    "cùng nội dung trước đó đã bị cắt bớt do giới hạn độ dài).\n\nBạn đang muốn mình tiếp tục " +
+    "kiểm tra file, sửa code hay chạy tác vụ gì trong dự án (/Users/thanhtu1/persona/9router1)? " +
+    "Hãy nhắc lại ngắn gọn để mình bắt tay vào làm ngay nhé.";
+
+  it("flags the live Vietnamese 'no access to files/git/tools, paste the plan' reply", () => {
+    expect(isNonAnswerReplyText(LIVE_NO_ACCESS_VI)).toBe(true);
+  });
+
+  it("flags the live Vietnamese 'no prior history, restate the task' reply", () => {
+    expect(isNonAnswerReplyText(LIVE_NO_CONTEXT_VI)).toBe(true);
+  });
+
+  it("flags the English equivalent", () => {
+    expect(
+      isNonAnswerReplyText(
+        "I don't have direct access to your filesystem, git repository, or local project tools " +
+          "in this chat interface. Paste the contents of the migration plan (plus git status, " +
+          "git log -n 5, or the list of changed files) here and I'll summarize progress."
+      )
+    ).toBe(true);
+    expect(
+      isNonAnswerReplyText(
+        "I can't run commands, inspect local files, or modify code as a coding agent here. If you " +
+          "share the code, I can help you read through the logic. What are you working on?"
+      )
+    ).toBe(true);
+    expect(
+      isNonAnswerReplyText(
+        "There is no prior conversation history in this session, so I don't know which task you " +
+          "mean. Please restate the task and I'll continue."
+      )
+    ).toBe(true);
+  });
+
+  it("keeps a reply that names its limits but still does the work", () => {
+    expect(
+      isNonAnswerReplyText(
+        "Tôi đã đọc open-sse/executors/gemini-web.js:222 và thêm nhánh retry cho reply không phải câu trả lời."
+      )
+    ).toBe(false);
+    expect(
+      isNonAnswerReplyText(
+        "I can't read files outside the repo, so run this and paste nothing: `git status --porcelain` " +
+          "from the project root gives you the answer."
+      )
+    ).toBe(false);
+  });
+
+  it("keeps a plain answer, a permission note, and a short mention of truncation", () => {
+    expect(isNonAnswerReplyText("Branch: master")).toBe(false);
+    expect(
+      isNonAnswerReplyText(
+        "Bạn không có quyền truy cập file .env của dự án; hãy thêm biến NINEROUTER_KEY vào môi trường rồi chạy lại."
+      )
+    ).toBe(false);
+    expect(isNonAnswerReplyText("Your prompt was truncated at 40k near rule 59.")).toBe(false);
+    expect(isNonAnswerReplyText("")).toBe(false);
+    expect(isNonAnswerReplyText(null)).toBe(false);
+  });
+
+  it("is retried by the web-mirror guard", () => {
+    expect(isRetryableWebReplyText(LIVE_NO_ACCESS_VI)).toBe(true);
+    expect(isRetryableWebReplyText(LIVE_NO_CONTEXT_VI)).toBe(true);
   });
 });

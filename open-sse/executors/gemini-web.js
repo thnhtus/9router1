@@ -28,7 +28,11 @@ import {
   selectGeminiModel,
 } from "./gemini-web/modeSelection.js";
 import { readReplyState, waitForGeminiReply, sendGeminiPrompt, GeminiAppError, isGeminiAppError } from "./gemini-web/domCapture.js";
-import { isConfusedReplyText } from "../services/confusedReply.js";
+import {
+  isConfusedReplyText,
+  isNonAnswerReplyText,
+  reportsCapabilityDenial,
+} from "../services/confusedReply.js";
 import { parseToolCallsFromText, prepareToolMessages } from "../translator/webTools.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
@@ -198,6 +202,26 @@ export function isGeminiRefusal(text) {
   );
 }
 
+/** A reply that only describes its own limits instead of doing the work. */
+export function isWebBoilerplateReply(text) {
+  return isConfusedReplyText(text) || isNonAnswerReplyText(text);
+}
+
+/**
+ * The tool-shaped variant of the same failure. Handed a tool contract, the mirror still anses
+ * "I can't check /path — I don't have access to your filesystem or shell" and then prints the
+ * command for the USER to run. isWebBoilerplateReply misses it whenever the reply also shows
+ * the command (that reads as work), but here the claim is provably false: the request carried
+ * the tools. Only applied when toolDefs are present, so plain chat keeps the honest reply.
+ */
+export function isToolDeflectionReply(text, toolDefs) {
+  return Boolean(toolDefs?.length) && reportsCapabilityDenial(text) && !hasToolBlock(text);
+}
+
+function hasToolBlock(text) {
+  return typeof text === "string" && (text.includes("<tool") || text.includes("<tool_call"));
+}
+
 async function retryGeminiReply(page, prompt, signal) {
   const sent = await sendGeminiPrompt({ page, prompt });
   if (!sent.sent) throw new Error("Gemini composer did not accept the message (the send was swallowed)");
@@ -213,6 +237,25 @@ const MALFORMED_TOOL_RETRY =
   "Answer the last request again: either emit one complete tool block with the exact nonce, " +
   "or answer in plain text with no tool block.";
 
+// The mirror drifted into "I can't see your files / there is no prior conversation, restate
+// the task". Both claims are false for this request: the chat above IS the conversation and
+// the tool contract in it is how work gets done, so the re-ask names them and demands work.
+// The mirror was handed a tool contract and still answered "I can't reach your filesystem,
+// here is the command you should run". The claim is false for this request, so the re-ask
+// states the contract in the imperative and forbids the deflection and the paste request.
+const TOOL_DEFLECTION_RETRY =
+  "You do have tools for this: calling a tool IS how you reach the repository, read files, and " +
+  "run commands here — you are not a chat window, and no local access is required. Do not say " +
+  "you lack access and do not print a command for me to run. Emit exactly one tool block in " +
+  "the required format, with the required nonce, to do the last request now.";
+
+const NON_ANSWER_RETRY =
+  "That reply only described what you could not reach. Everything you need is in this chat: " +
+  "the transcript above is the real conversation, and the tool contract tells you how to act " +
+  "(file reads, commands, edits go through those tool calls, not through direct access). " +
+  "Do the last request now using the tools and reply only with its result; do not ask me to " +
+  "paste files, logs, or status, and do not ask me to restate the task.";
+
 // The transcript framing can still be read as pasted material on a long system prompt.
 const CONFUSED_REPLY_RETRY =
   "That reply described the request instead of answering it. The text above is the live " +
@@ -220,12 +263,24 @@ const CONFUSED_REPLY_RETRY =
   "its result.";
 
 async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
-  if (isConfusedReplyText(responseText)) {
-    const retried = await retryGeminiReply(page, prompt + "\n\n" + CONFUSED_REPLY_RETRY, signal);
-    // Still confused: surface it as an upstream fault so account fallback tries elsewhere
-    // instead of handing the client the boilerplate.
-    if (isConfusedReplyText(retried)) {
-      throw new GeminiAppError(retried || "Gemini repeated the request instead of answering it");
+  const deflects = isToolDeflectionReply(responseText, toolDefs);
+  if (isWebBoilerplateReply(responseText) || deflects) {
+    const retried = await retryGeminiReply(
+      page,
+      prompt + "\n\n" + (deflects ? TOOL_DEFLECTION_RETRY : isConfusedReplyText(responseText) ? CONFUSED_REPLY_RETRY : NON_ANSWER_RETRY),
+      signal
+    );
+    // Still boilerplate: surface it as an upstream fault so account fallback tries elsewhere
+    // instead of handing the client the paragraph.
+    if (isWebBoilerplateReply(retried) || isToolDeflectionReply(retried, toolDefs)) {
+      // Do not echo the boilerplate paragraph back as the error text — name the fault.
+      throw new GeminiAppError(
+        isConfusedReplyText(retried)
+          ? "Gemini described the request as pasted material instead of answering it"
+          : isToolDeflectionReply(retried, toolDefs)
+            ? "Gemini claimed it cannot reach the files instead of calling the tools it was given"
+            : "Gemini only reported that it cannot reach the files or lost the context instead of answering"
+      );
     }
     return retried;
   }

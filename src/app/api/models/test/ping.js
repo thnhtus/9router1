@@ -194,10 +194,16 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
   const providerId = resolveProviderId(String(model).split("/")[0]);
   parsed = unwrapClineEnvelope(parsed, providerId);
 
-  if (!res.ok) {
-    const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-    return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 500)}` : ""}`, status: res.status };
-  }
+    if (!res.ok) {
+      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
+      // `code` survives here because Copilot's "not entitled to this model"
+      // answer must stay legible (model_not_supported) instead of being
+      // flattened into a bare HTTP 400 line in the dashboard.
+      const code = parsed?.error?.code || parsed?.code;
+      const suffix = detail ? `: ${String(detail).slice(0, 500)}` : "";
+      const codeSuffix = code && !suffix.includes(String(code)) ? ` (code: ${code})` : "";
+      return { ok: false, latencyMs, error: `HTTP ${res.status}${suffix}${codeSuffix}`, status: res.status, code: code || null };
+    }
 
   const providerStatus = parsed?.status;
   const providerMsg = parsed?.msg || parsed?.message;

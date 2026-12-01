@@ -14,6 +14,7 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { resolveGeminiWebModels } from "open-sse/services/geminiWebModels.js";
+import { resolveCopilotModels } from "open-sse/services/copilotModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
 
@@ -231,31 +232,36 @@ const PROVIDER_MODELS_CONFIG = {
     parseResponse: (data) => data.models || []
   },
   github: {
-    url: "https://api.githubcopilot.com/models",
-    method: "GET",
-    headers: {
-      "Content-Type": "application/json",
-      "Copilot-Integration-Id": "vscode-chat",
-      "editor-version": "vscode/1.107.1",
-      "editor-plugin-version": "copilot-chat/0.26.7",
-      "user-agent": "GitHubCopilotChat/0.26.7"
+    // The Copilot catalog is per-account: it names models a free/limited plan
+    // cannot invoke, so trusting `policy.state` alone lists dead models in the
+    // dashboard. resolveCopilotModels probes each model once (~2s, cached 5min)
+    // and keeps only the ones that answer instead of 400 model_not_supported.
+    // `copilotModelPolicy` on the connection decides between the entitled list,
+    // the raw catalog, and the connection's own enabledModels.
+    customResolver: async (connection) => {
+      const providerSpecificData = connection.providerSpecificData || {};
+      const result = await resolveCopilotModels({
+        accessToken: connection.accessToken,
+        refreshToken: connection.refreshToken,
+        providerSpecificData,
+      }, { forceRefresh: true, log: console });
+      if (result?.models?.length) {
+        return {
+          models: result.models,
+          policy: result.policy || "entitled",
+          // Explained in the dashboard so a short list reads as "this plan",
+          // not as "the integration is broken".
+          unavailable: result.unavailable || [],
+          selectedModels: Array.isArray(providerSpecificData.enabledModels)
+            ? providerSpecificData.enabledModels
+            : null,
+        };
+      }
+      return {
+        models: getStaticProviderModels("github"),
+        warning: "Copilot returned no live models; falling back to the static catalog.",
+      };
     },
-    authHeader: "Authorization",
-    authPrefix: "Bearer ",
-    parseResponse: (data) => {
-      if (!data?.data) return [];
-      // Filter out embeddings, non-chat models, and disabled models
-      return data.data
-        .filter(m => m.capabilities?.type === "chat")
-        .filter(m => m.policy?.state !== "disabled") // Only return explicitly enabled models
-        .map(m => ({
-          id: m.id,
-          name: m.name || m.id,
-          version: m.version,
-          capabilities: m.capabilities,
-          isDefault: m.model_picker_enabled === true
-        }));
-    }
   },
   openai: createOpenAIModelsConfig("https://api.openai.com/v1/models"),
   openrouter: createOpenAIModelsConfig("https://openrouter.ai/api/v1/models"),
@@ -668,6 +674,9 @@ export async function GET(_request, { params }) {
         provider: connection.provider,
         connectionId: connection.id,
         models: result.models,
+        ...(result.policy ? { policy: result.policy } : {}),
+        ...(result.unavailable ? { unavailable: result.unavailable } : {}),
+        ...(result.selectedModels ? { selectedModels: result.selectedModels } : {}),
         ...(result.warning ? { warning: result.warning } : {})
       });
     }

@@ -39,6 +39,92 @@ const WAITING_FOR_TASK =
 const SHARE_REQUEST =
   /\bshare what you'?d like to|\btell me what you'?d like to|\blet me know what you'?d like to|\bshare (?:what|how) you'?d like|\bwhat you'?d like (?:me )?to (?:inspect|run|modify|do|build|fix|change|write)\b|\bpoint me at\b|\bwhat are you (?:working on|trying to (?:do|build|accomplish))\b/i;
 
+// A CAPABILITY DENIAL: the mirror says it cannot reach the local machine — "I don't have
+// direct access to your filesystem, git repository, or local project tools in this chat
+// interface". True of the browser UI, irrelevant to an agentic client that just handed it
+// <tool> definitions, and never an answer to the task.
+const NO_ACCESS_EN =
+  /\b(?:i|we)\s*(?:do not|don'?t|can'?t|cannot|am not able to|'?m not able to|have no)\b[^.\n]{0,60}\b(?:access|reach|read|see|inspect|run|use|execute)\b[^.\n]{0,80}\b(?:files?|filesystem|file system|git|repos?itor(?:y|ies)|local|machine|terminal|shell|command line|tools?|codebase|project)\b/i;
+// "Tôi không có quyền truy cập trực tiếp vào file hệ thống, git repository, hoặc các tool
+// local của dự án … trong giao diện chat này"
+const NO_ACCESS_VI =
+  /\b(?:tôi|mình|em)\s+(?:không|chưa|ko|k)\s*(?:có\s+)?(?:thể\s+)?(?:quyền\s+)?(?:truy\s+cập|đọc|xem|chạy|dùng|sử\s+dụng|mở)\b[^.\n]{0,110}\b(?:file|tệp|hệ\s+thống|máy|git|repo|repository|tool|công\s+cụ|terminal|shell|dự\s+án|codebase)\b|\bkhông\s+(?:thể\s+)?truy\s+cập\s+(?:được\s+)?(?:vào\s+)?(?:file|tệp|hệ\s+thống|máy|git|repo|tool|công\s+cụ)\b/i;
+// "there is no prior conversation history, so I don't know what you're referring to"
+const NO_HISTORY_EN =
+  /\b(?:no|without|don'?t (?:see|have)|do not (?:see|have)|can'?t see|there'?s no|there is no|not seeing)\b[^.\n]{0,60}\b(?:prior|previous|earlier|preceding|past)\b[^.\n]{0,30}\b(?:conversation|messages?|context|history|turns?|exchange)\b/i;
+// "cuộc hội thoại chưa có lịch sử trước đó nên mình chưa rõ ngữ cảnh"
+// Note: `\b` is unusable around Vietnamese syllables — a diacritic like "ó" is not a word
+// character, so `\bcó\b` never matches "chưa có lịch sử". Space-delimited phrases need no
+// anchor at all.
+const NO_HISTORY_VI =
+  /(?:chưa|không|ko)\s+(?:có|rõ|thấy|biết|nhớ|thể)\s[^.\n]{0,60}(?:lịch\s+sử|ngữ\s+cảnh|hội\s+thoại\s+trước|tin\s+nhắn\s+trước|nội\s+dung\s+trước|context)/i;
+// "phần cuối … bị cắt ngang / bị cắt bớt do giới hạn độ dài"
+const TRUNCATED_LOCALIZED = /\bbị\s+cắt\s+(?:bớt|ngang|cụt|mất|đi)\b|\bdo\s+giới\s+hạn\s+độ\s+dài\b/i;
+// The half that makes the denial useless: it asks the user to hand over the material it
+// claims it cannot reach ("paste the migration plan here", "share the file").
+const ASKS_FOR_MATERIAL_EN =
+  /\b(?:paste|share|provide|send|upload|attach|give me|include)\b[^.\n]{0,80}\b(?:content|contents|file|files|code|snippet|output|log|logs|diff|patch|repository|repo|status|plan|text|details)\b/i;
+const ASKS_FOR_MATERIAL_VI =
+  /\b(?:dán|gửi|chia\s+sẻ|cung\s+cấp|đính\s+kèm|cho\s+(?:tôi|mình)\s+(?:xem|biết))\b[^.\n]{0,100}\b(?:nội\s+dung|file|tệp|code|log|đoạn|danh\s+sách|kết\s+quả|thông\s+tin|dự\s+án|kế\s+hoạch)\b/i;
+const ASKS_TO_RESTATE =
+  /\b(?:nhắc\s+lại|nói\s+lại|xác\s+nhận\s+lại)\b|\brestate\b|\brepeat\s+(?:the|your)\s+(?:task|request|question)\b|\bremind\s+me\b/i;
+// "Bạn đang muốn mình tiếp tục kiểm tra file, sửa code hay chạy tác vụ gì trong dự án …?"
+const ASKS_WHAT_TO_DO_VI =
+  /\bbạn\s+(?:đang\s+)?(?:muốn|cần)\b[^.\n]{0,80}\b(?:mình|tôi)\b[^.\n]{0,40}\b(?:làm|kiểm\s+tra|sửa|chạy|tiếp\s+tục|xem|viết)\b/i;
+// Narrow on purpose: "changed files", "danh sách file đã sửa" and "would be updated" all
+// appear INSIDE the boilerplate, so the generic DID_WORK list cannot decide this one.
+const REPORTED_WORK_EN =
+  /\b(?:i|we)\s+(?:have\s+|'?ve\s+|just\s+)?(?:ran|run|executed|updated|fixed|created|added|removed|wrote|modified|patched|deleted)\b|\b\d+\s+(?:passed|failed)\b/i;
+const REPORTED_WORK_VI =
+  /(?:^|[\s,.!?;:])(?:đã|vừa)\s+(?:chạy|sửa|cập\s+nhật|thêm|xoá|xóa|tạo|viết|kiểm\s+tra\s+xong)\s/i;
+
+/** An answer that does the work, gives a command to run, or shows code — never boilerplate. */
+function reportsWork(t) {
+  if (typeof t !== "string") return false;
+  return /```/.test(t) || /`[^`\n]+`/.test(t) || REPORTED_WORK_EN.test(t) || REPORTED_WORK_VI.test(t);
+}
+
+/**
+ * True when the reply claims it cannot reach the local machine, whatever it asks for next.
+ * Only meaningful for a request that DID hand over tools: there the claim is simply false.
+ * On a plain chat request the same sentence can be honest, so callers must opt in.
+ */
+export function reportsCapabilityDenial(text) {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t || t.length > 1200) return false;
+  return NO_ACCESS_EN.test(t) || NO_ACCESS_VI.test(t);
+}
+
+/**
+ * True when the reply is a "I cannot reach your files / I lost the context" boilerplate
+ * instead of an answer. Kept separate from isConfusedReplyText so each phrasing family has
+ * one home: that one is about pasted material, this one about a capability or context gap.
+ *
+ * Both halves are required — the denial alone is what a real answer says before printing
+ * the command the user should run ("I can't read your repo, so run: git status"). The reply
+ * only becomes useless when it then asks the user to paste the material or restate the task.
+ */
+export function isNonAnswerReplyText(text) {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t || t.length > 1200) return false;
+  const denies = NO_ACCESS_EN.test(t) || NO_ACCESS_VI.test(t);
+  const lacksContext = NO_HISTORY_EN.test(t) || NO_HISTORY_VI.test(t) || TRUNCATED_LOCALIZED.test(t);
+  if (!denies && !lacksContext) return false;
+  const asks =
+    ASKS_FOR_MATERIAL_EN.test(t) ||
+    ASKS_FOR_MATERIAL_VI.test(t) ||
+    ASKS_TO_RESTATE.test(t) ||
+    ASKS_WHAT_TO_DO_VI.test(t) ||
+    WAITING_FOR_TASK.test(t) ||
+    SHARE_REQUEST.test(t);
+  if (!asks) return false;
+  // A reply that already reports work (or prints the command to run) is an answer, whatever
+  // it says about its own limits.
+  return !reportsWork(t);
+}
+
 /**
  * The reply blames the incoming turn rather than answering it.
  *
@@ -112,9 +198,13 @@ export function isLeakedToolMarkupText(text) {
   return unfenced.slice(0, open.index).trim() === "" || /\n[\s\S]{0,4000}<\/tool/.test(rest);
 }
 
-/** Both failure shapes call for the same action: drop the reply and ask elsewhere. */
+/**
+ * Every failure shape calls for the same action: drop the reply and ask elsewhere. A mirror
+ * that only reports it cannot reach the files is no more an answer than one that echoed the
+ * prompt, so both are retried instead of reaching the client as a completion.
+ */
 export function isRetryableWebReplyText(text) {
-  return isConfusedReplyText(text) || isLeakedToolMarkupText(text);
+  return isConfusedReplyText(text) || isLeakedToolMarkupText(text) || isNonAnswerReplyText(text);
 }
 
 // Providers that answer through a web UI mirror rather than an API.
@@ -135,6 +225,12 @@ const PROBE_BYTES = 64 * 1024;
 
 function pickText(body) {
   if (!body || typeof body !== "object") return "";
+  // Gemini wire (gemini-web answers `candidates[]`, never `choices[]`): without this the
+  // stream guard is blind to exactly the provider that produces these boilerplate replies.
+  const parts = body.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    return parts.map((p) => (typeof p === "string" ? p : p?.text || "")).join("");
+  }
   const choice = body.choices?.[0];
   const content = choice?.message?.content ?? choice?.delta?.content ?? body.content;
   if (typeof content === "string") return content;

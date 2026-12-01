@@ -177,6 +177,9 @@ import p180 from "./vlm-run.js";
 import p181 from "./cheapllm.js";
 import p182 from "./synap.js";
 import p183 from "./merkium.js";
+import p184 from "./hanzo.js";
+import p185 from "./orcarouter.js";
+import p186 from "./plugsky.js";
 export default [
   p0,
   p1,
@@ -354,4 +357,7 @@ export default [
   p181,
   p182,
   p183,
+  p184,
+  p185,
+  p186,
 ];
