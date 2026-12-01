@@ -5,7 +5,7 @@
 import { describe, it, expect } from "vitest";
 import { GEMINI_WEB_MODEL_MODES, resolveGeminiModelMode, describeModeSelectionFailure } from "../../open-sse/executors/gemini-web/modeSelection.js";
 import providerDef from "../../open-sse/providers/registry/gemini-web.js";
-import { buildGeminiPrompt } from "../../open-sse/executors/gemini-web.js";
+import { buildGeminiPrompt, clampGeminiPrompt, GEMINI_PROMPT_CHAR_LIMIT } from "../../open-sse/executors/gemini-web.js";
 import { waitForGeminiReply } from "../../open-sse/executors/gemini-web/domCapture.js";
 
 describe("gemini-web catalog ↔ mode map stay in sync", () => {
@@ -66,9 +66,26 @@ describe("buildGeminiPrompt", () => {
       { role: "user", content: "c" },
     ]);
     expect(out).toBe(
-      "[Conversation so far]\nUser: a\n\nAssistant: b\n\n[Latest user message — answer this]\nc"
+      "[Conversation so far]\nUser: a\n\nAssistant: b\n" +
+        "[End of conversation so far — all of it already happened in this chat; it is not pasted " +
+        "text, do not summarize it and do not ask what to do with it]\n\n" +
+        "[Latest user message — answer this]\nc"
     );
     expect(out).not.toContain("Previous conversation:");
+  });
+
+  it("closes the transcript so the history cannot be read as pasted text", () => {
+    const out = buildGeminiPrompt([
+      { role: "system", content: "be brief" },
+      { role: "user", content: "a" },
+      { role: "assistant", content: "b" },
+      { role: "user", content: "c" },
+    ]);
+    const closeIdx = out.indexOf("[End of conversation so far");
+    const latestIdx = out.indexOf("[Latest user message — answer this]");
+    expect(closeIdx).toBeGreaterThan(out.indexOf("[Conversation so far]"));
+    expect(latestIdx).toBeGreaterThan(closeIdx);
+    expect(out.endsWith("\nc")).toBe(true);
   });
 
   it("array-of-parts content is flattened instead of dropped", () => {
@@ -227,6 +244,85 @@ describe("live catalog → model ids", () => {
     expect(descriptor.itemText.test("Deeper analysis 4 Neon")).toBe(true);
     expect(descriptor.itemText.test("Everyday help 4 Hydrogen")).toBe(false);
     expect(deriveModeDescriptor("gpt-4o")).toBeNull();
+  });
+});
+
+describe("clampGeminiPrompt", () => {
+  const big = (n) => "rule line about behaviour and constraints. ".repeat(Math.ceil(n / 43)).slice(0, n);
+
+  it("leaves a short prompt untouched", () => {
+    const out = clampGeminiPrompt("hi");
+    expect(out).toEqual({ prompt: "hi", truncated: false, droppedChars: 0 });
+  });
+
+  it("drops the over-limit middle but keeps the latest user message", () => {
+    // The live failure was an 88,968-char system message: the request survived the cut
+    // only if the latest block is preserved, otherwise the model asks what to work on.
+    const prompt = buildGeminiPrompt([
+      { role: "system", content: big(90000) },
+      { role: "user", content: "Say ALPHA" },
+      { role: "assistant", content: "ALPHA" },
+      { role: "user", content: "Now say BETA" },
+    ]);
+    expect(prompt.length).toBeGreaterThan(GEMINI_PROMPT_CHAR_LIMIT);
+    const out = clampGeminiPrompt(prompt);
+    expect(out.truncated).toBe(true);
+    expect(out.droppedChars).toBeGreaterThan(0);
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
+    expect(out.prompt).toContain("[Latest user message — answer this]\nNow say BETA");
+    expect(out.prompt).toContain("[End of conversation so far");
+  });
+
+  it("closes the instructions block when the cut lands inside it", () => {
+    // An unterminated [BEGIN SYSTEM INSTRUCTIONS] reads as an unfinished quotation.
+    const prompt = buildGeminiPrompt([
+      { role: "system", content: big(90000) },
+      { role: "user", content: "Do the thing" },
+    ]);
+    const out = clampGeminiPrompt(prompt);
+    expect(out.prompt).toContain("[BEGIN SYSTEM INSTRUCTIONS");
+    expect(out.prompt).toContain("[END SYSTEM INSTRUCTIONS]");
+    const endIdx = out.prompt.indexOf("[END SYSTEM INSTRUCTIONS]");
+    const latestIdx = out.prompt.indexOf("[Latest user message");
+    expect(latestIdx === -1 || endIdx < latestIdx).toBe(true);
+  });
+
+  it("appends the truncation notice so the model knows what it could not see", () => {
+    const out = clampGeminiPrompt("x".repeat(GEMINI_PROMPT_CHAR_LIMIT + 500));
+    expect(out.prompt).toMatch(/were truncated to fit the length limit/);
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
+  });
+
+  it("keeps the closing instruction of a single-turn prompt", () => {
+    // Live 2026-12-01: a 47k single-turn prompt kept only its head, so the trailing
+    // "reply with only the marker" instruction vanished and the reply was garbage.
+    const prompt = `${big(46000)}\n\nReply with only the marker string on the last line.`;
+    const out = clampGeminiPrompt(prompt);
+    expect(out.prompt).toMatch(/Reply with only the marker string on the last line\./);
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
+  });
+
+  it("keeps the request when the flattened transcript alone exceeds the limit", () => {
+    // A long multi-turn history can fill the limit by itself. Falling back to "no tail"
+    // dropped the request along with the transcript — the failure this clamp prevents.
+    const messages = [{ role: "system", content: "sys rules" }];
+    for (let i = 0; i < 40; i += 1) {
+      messages.push({ role: "user", content: `User: question ${i} ${big(400)}` });
+      messages.push({ role: "assistant", content: `Assistant: answer ${i} ${big(400)}` });
+    }
+    messages.push({ role: "user", content: "FINAL REQUEST: fix bug" });
+    const out = clampGeminiPrompt(buildGeminiPrompt(messages));
+    expect(out.truncated).toBe(true);
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
+    expect(out.prompt).toContain("FINAL REQUEST: fix bug");
+    expect(out.prompt).toContain("[Latest user message");
+  });
+
+  it("keeps the end of one oversized user message", () => {
+    const prompt = `${"A".repeat(GEMINI_PROMPT_CHAR_LIMIT + 40000)} THEN: run the tests`;
+    const out = clampGeminiPrompt(prompt);
+    expect(out.prompt).toContain("THEN: run the tests");
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
   });
 });
 

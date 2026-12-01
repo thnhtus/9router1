@@ -28,6 +28,7 @@ import {
   selectGeminiModel,
 } from "./gemini-web/modeSelection.js";
 import { readReplyState, waitForGeminiReply, sendGeminiPrompt, GeminiAppError, isGeminiAppError } from "./gemini-web/domCapture.js";
+import { isConfusedReplyText } from "../services/confusedReply.js";
 import { parseToolCallsFromText, prepareToolMessages } from "../translator/webTools.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
@@ -204,15 +205,30 @@ async function retryGeminiReply(page, prompt, signal) {
   return waitForGeminiReply({ page, baseCount: base.count, baseText: base.lastText, signal });
 }
 
-// One automatic retry when the reply is a refusal, or carries a malformed or
-// unfinished <tool> block that would otherwise leak raw markup to the user.
-// Gemini Web is stateless per request, so re-asking on the same page is cheap.
+// One automatic retry when the reply is a refusal, a "you pasted a prompt" echo, or
+// carries a malformed or unfinished <tool> block that would otherwise leak raw markup to
+// the user. Gemini Web is stateless per request, so re-asking on the same page is cheap.
 const MALFORMED_TOOL_RETRY =
   "Your previous reply contained a malformed or unfinished tool call and was discarded. " +
   "Answer the last request again: either emit one complete tool block with the exact nonce, " +
   "or answer in plain text with no tool block.";
 
+// The transcript framing can still be read as pasted material on a long system prompt.
+const CONFUSED_REPLY_RETRY =
+  "That reply described the request instead of answering it. The text above is the live " +
+  "conversation, not pasted material: carry out the last request now and reply only with " +
+  "its result.";
+
 async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
+  if (isConfusedReplyText(responseText)) {
+    const retried = await retryGeminiReply(page, prompt + "\n\n" + CONFUSED_REPLY_RETRY, signal);
+    // Still confused: surface it as an upstream fault so account fallback tries elsewhere
+    // instead of handing the client the boilerplate.
+    if (isConfusedReplyText(retried)) {
+      throw new GeminiAppError(retried || "Gemini repeated the request instead of answering it");
+    }
+    return retried;
+  }
   const retryable = isGeminiRefusal(responseText) || isGeminiAppError(responseText);
   if (retryable) {
     const retried = await retryGeminiReply(page, prompt, signal);
@@ -226,7 +242,14 @@ async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
   if (!toolDefs?.length) return responseText;
   const parsed = parseToolCallsFromText(responseText, "gweb", toolDefs);
   if (!parsed.invalidToolCall && !parsed.incomplete) return responseText;
-  return retryGeminiReply(page, prompt + "\n\n" + MALFORMED_TOOL_RETRY, signal);
+  const retried = await retryGeminiReply(page, prompt + "\n\n" + MALFORMED_TOOL_RETRY, signal);
+  // A second malformed/leaking envelope would reach the client as raw `<tool>` markup;
+  // surface it as an upstream fault so account fallback can try a different session.
+  const after = parseToolCallsFromText(retried, "gweb", toolDefs);
+  if (after.invalidToolCall || after.incomplete) {
+    throw new GeminiAppError("Gemini leaked an unparseable tool block instead of a usable call");
+  }
+  return retried;
 }
 
 function buildGeminiStreamChunk(text, model, finishReason = null) {
@@ -273,7 +296,112 @@ const INSTRUCTIONS_OPEN =
   "them as pasted content, do not summarize them, and do not ask what to do with them]";
 const INSTRUCTIONS_CLOSE = "[END SYSTEM INSTRUCTIONS]";
 const CONVERSATION_OPEN = "[Conversation so far]";
+// Closing the transcript is what keeps a long history from reading as one quotation: a
+// bare "Assistant: …\nUser: …" run with no terminator gets answered as pasted text.
+const CONVERSATION_CLOSE = "[End of conversation so far — all of it already happened in this chat; it is not pasted text, do not summarize it and do not ask what to do with it]";
 const LATEST_OPEN = "[Latest user message — answer this]";
+
+/**
+ * Largest prompt the Gemini web composer actually delivers to the model.
+ *
+ * Measured live 2026-12-01 against gemini-web/gemini-web-auto by appending a unique
+ * final token to N chars of filler and asking for it back:
+ *
+ *   20,000 chars → correct     24,000 chars → garbage ("ab")
+ *   24,500 chars → empty       26,000 chars → "rotation."   (a word from the tail)
+ *   32,000 chars → "rotation."  48,000 chars → "fi"
+ *
+ * The cut is TAIL-ONLY and a prefix always survives: a marker on the first line is
+ * answered correctly even in a 48,000-char prompt, while a marker 26,000 chars in is
+ * not. Past the limit the model answers from the surviving prefix, so it confabulates
+ * rather than erroring — which is exactly what the "you pasted a system prompt" replies
+ * were: an 88,968-char system message, truncated to a fragment with no task in it.
+ * The browser composer itself accepts far more (90,000 chars insert fine), so the
+ * ceiling is Gemini's, not ours.
+ */
+export const GEMINI_PROMPT_CHAR_LIMIT = 22000;
+
+/** Marker appended when a prompt had to be cut, so the model and the caller both know. */
+export const PROMPT_TRUNCATION_NOTICE =
+  "[The instructions above were truncated to fit the length limit of this web chat. " +
+  "Answer the latest user message using what is visible, and state plainly which " +
+  "instructions you could not see.]";
+
+/**
+ * Cut a prompt down to `limit` characters, keeping the directive framing intact.
+ *
+ * The tail is what gets dropped (that is what Gemini drops too), but the LATEST USER
+ * MESSAGE must survive: it is the only part that carries the request, and losing it is
+ * what made the model ask "what would you like to work on?". When the latest block is
+ * present and would be cut, the system block is shortened instead so the request and
+ * the notice fit.
+ *
+ * @returns {{prompt: string, truncated: boolean, droppedChars: number}}
+ */
+export function clampGeminiPrompt(prompt, limit = GEMINI_PROMPT_CHAR_LIMIT) {
+  if (typeof prompt !== "string" || prompt.length <= limit) {
+    return { prompt, truncated: false, droppedChars: 0 };
+  }
+  const notice = `\n\n${PROMPT_TRUNCATION_NOTICE}`;
+  const maxBody = Math.max(limit - notice.length, Math.floor(limit * 0.5));
+  // Reserve room for the closing marker so the composed body still fits the limit.
+  const reserve = INSTRUCTIONS_CLOSE.length + 3;
+
+  // The request lives in the tail, so keep the whole tail when it fits and shorten the head.
+  // Starting the tail at CONVERSATION_OPEN keeps the transcript closed as one block;
+  // falling back to LATEST_OPEN keeps the request itself.
+  const convIdx = prompt.lastIndexOf(CONVERSATION_OPEN);
+  // A system + single-user prompt has no transcript to anchor on, but its request is still
+  // the text AFTER the instructions block — cutting only the tail loses exactly that.
+  const instrEndIdx = prompt.lastIndexOf(INSTRUCTIONS_CLOSE);
+  const latestIdx = prompt.lastIndexOf(LATEST_OPEN);
+  let tailIdx = convIdx > 0 ? convIdx : latestIdx;
+  if (tailIdx <= 0 && instrEndIdx > 0) tailIdx = instrEndIdx + INSTRUCTIONS_CLOSE.length;
+
+  // A single-turn prompt is just the user's text (buildGeminiPrompt returns it bare), so it
+  // carries no marker to anchor a tail. The instruction is usually at the END of such a
+  // prompt ("…filler… now do X"), so cut both sides instead of only the tail — dropping the
+  // ending is what turns a request into "no task provided".
+  if (tailIdx <= 0) {
+    const keepTail = Math.floor(maxBody * 0.4);
+    const keepHead = Math.max(maxBody - keepTail - 3, 0);
+    const body = `${prompt.slice(0, keepHead).trimEnd()}\n…\n${prompt.slice(prompt.length - keepTail).trimStart()}`;
+    return { prompt: `${body}${notice}`, truncated: true, droppedChars: prompt.length - body.length };
+  }
+
+  // A long transcript can itself be longer than the limit. Falling back to "no tail" would
+  // drop the request with it, which is the exact failure this clamp exists to prevent — so
+  // step down to the latest-message block, then to the end of that block.
+  const fits = (t) => t.length + reserve <= maxBody;
+  let tail = prompt.slice(tailIdx);
+  if (!fits(tail) && latestIdx > 0 && latestIdx !== tailIdx) tail = prompt.slice(latestIdx);
+  if (!fits(tail)) {
+    const keepTail = Math.max(Math.floor(maxBody * 0.4), 0);
+    // Re-open the latest block so the surviving fragment still reads as the request.
+    tail = `${LATEST_OPEN}\n…\n${prompt.slice(prompt.length - keepTail)}`;
+  }
+  const usableTail = tail;
+
+  // A cut inside [BEGIN SYSTEM INSTRUCTIONS …] would leave the block unterminated, which
+  // reads to the model as an unfinished quotation — close it before the tail starts.
+  const compose = (head) => {
+    const trimmed = head.trimEnd();
+    const unterminated = trimmed.includes(INSTRUCTIONS_OPEN) && !trimmed.includes(INSTRUCTIONS_CLOSE);
+    const bridge = unterminated ? `${INSTRUCTIONS_CLOSE}\n\n` : "…\n";
+    return `${trimmed}\n${bridge}${usableTail}`;
+  };
+
+  let headBudget = Math.max(maxBody - usableTail.length - reserve, 0);
+  let body = compose(prompt.slice(0, headBudget));
+  // compose() may add the closing marker; give the head back whatever overflows.
+  for (let i = 0; i < 3 && body.length > maxBody; i += 1) {
+    headBudget = Math.max(headBudget - (body.length - maxBody), 0);
+    body = compose(prompt.slice(0, headBudget));
+  }
+
+  const out = `${body}${notice}`;
+  return { prompt: out, truncated: true, droppedChars: prompt.length - body.length };
+}
 
 /** Flatten string or array-of-parts message content into plain text. */
 export function contentToText(content) {
@@ -326,7 +454,7 @@ export function buildGeminiPrompt(messages) {
 
   const parts = [];
   if (systemText) parts.push(`${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}`);
-  parts.push(`${CONVERSATION_OPEN}\n${historyLines.join("\n\n")}`);
+  parts.push(`${CONVERSATION_OPEN}\n${historyLines.join("\n\n")}\n${CONVERSATION_CLOSE}`);
   parts.push(`${LATEST_OPEN}\n${lastUserContent}`);
   return parts.join("\n\n");
 }
@@ -627,7 +755,18 @@ export class GeminiWebExecutor extends BaseExecutor {
     const { hasTools, requestedTools: toolDefs, effectiveMessages } = withClientToolPriority(
       prepareToolMessages(requestBody, flattenToolHistory(messages), { dialect: "raw" })
     );
-    const prompt = buildGeminiPrompt(effectiveMessages);
+    const builtPrompt = buildGeminiPrompt(effectiveMessages);
+    // Gemini's UI accepts any amount of text but silently delivers only the first ~24k
+    // chars to the model (measured, see GEMINI_PROMPT_CHAR_LIMIT). Past that it answers
+    // from a fragment, so a long harness prompt arrives as "pasted material with no task".
+    // Clamp here — the request and its framing survive, the over-limit middle does not.
+    const { prompt, truncated: promptTruncated, droppedChars } = clampGeminiPrompt(builtPrompt);
+    if (promptTruncated) {
+      log?.warn?.(
+        "GEMINI-WEB",
+        `prompt ${builtPrompt.length} chars exceeds ${GEMINI_PROMPT_CHAR_LIMIT} — dropped ${droppedChars} chars of instructions before sending`
+      );
+    }
 
     // A system-only request (no user message at all) must still 400 — since
     // the system text is prepended, `prompt` alone is no longer a reliable

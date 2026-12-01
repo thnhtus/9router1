@@ -24,6 +24,7 @@ import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequire
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { settleConfusedReply } from "open-sse/services/confusedReply.js";
 import { networkRouteKey, isRouteDown, markRouteDown } from "open-sse/services/accountFallback.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
@@ -452,6 +453,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  // A web-mirror account that answered with the "pasted material" boilerplate is
+  // asked once more; if every account does it, the request fails loudly instead.
+  const confusedState = { retries: 0 };
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
@@ -470,6 +474,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
+      }
+      // Every account echoed the prompt: the mirror cannot do this request, say so
+      // instead of handing the client a canned "you pasted a prompt" paragraph.
+      if (confusedState.retries > 0) {
+        return errorResponse(HTTP_STATUS.BAD_GATEWAY, `[${provider}/${model}] Web mirror echoed the prompt instead of answering (confused reply)`);
       }
       log.warn("CHAT", "No more accounts available", { provider });
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
@@ -579,6 +588,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const sessionId = resolveSessionIdentity({ headers: clientRawRequest?.headers, body })?.sessionId;
         if (sessionId) scheduleSessionEval(sessionId, { ownerType: "agent", ownerId: memoryOwnerIdFromKey(apiKey) || apiKey });
       }
+      // Web-mirror providers can answer a long system prompt with "it looks like you
+      // pasted…"; that reply is dropped and the next account is asked instead.
+      const confused = await settleConfusedReply({ result, provider, credentials, exclude: excludeConnectionIds, state: confusedState, log });
+      if (confused.retry) continue;
+      result.response = confused.response;
+
       if (!skipContinue && chatSettings.autoContinueOnLength !== false) {
         const contOpts = {
           body,
