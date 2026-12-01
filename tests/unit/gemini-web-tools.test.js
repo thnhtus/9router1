@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { prepareToolMessages, serializeToolsToPrompt, parseToolCallsFromText, getToolNonce } from "../../open-sse/translator/webTools.js";
+import {
+  prepareToolMessages,
+  serializeToolsToPrompt,
+  parseToolCallsFromText,
+  getToolNonce,
+  toolAnswerMarker,
+  hasAnswerMarker,
+  stripAnswerMarker,
+} from "../../open-sse/translator/webTools.js";
 import { buildToolModeResponse } from "../../open-sse/executors/chatgptWebTools.js";
 
 const tools = [
@@ -121,7 +129,7 @@ describe("gemini-web tool emulation", () => {
   });
 });
 
-import { flattenToolHistory, buildGeminiPrompt, isGeminiRefusal } from "../../open-sse/executors/gemini-web.js";
+import { flattenToolHistory, buildGeminiPrompt, isGeminiRefusal, clampGeminiPrompt, GEMINI_PROMPT_CHAR_LIMIT } from "../../open-sse/executors/gemini-web.js";
 
 describe("gemini-web tool history", () => {
   it("keeps tool results visible to the model in the flattened prompt", () => {
@@ -224,5 +232,146 @@ describe("isGeminiRefusal", () => {
     expect(isGeminiRefusal("Branch: master")).toBe(false);
     expect(isGeminiRefusal("x".repeat(400) + " I'm having a hard time fulfilling your request")).toBe(false);
     expect(isGeminiRefusal(null)).toBe(false);
+  });
+});
+
+describe("client-tool contract placement and budget", () => {
+  const BashTool = {
+    type: "function",
+    function: {
+      name: "bash",
+      description: "Run a shell command",
+      parameters: { type: "object", properties: { command: { type: "string" } } },
+    },
+  };
+  const agentTools = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: "function",
+      function: {
+        name: `tool_${i}`,
+        description: "Does a thing on the user's machine with a moderately long description.",
+        parameters: {
+          type: "object",
+          properties: { command: { type: "string" }, timeout: { type: "number" } },
+        },
+      },
+    }));
+
+  it("compacts a 69-tool contract into the char budget", () => {
+    // Live 2026-12-01: 69 tools → 23.5k chars of contract, larger than the whole prompt
+    // limit, so the clamp dropped it whole and Gemini answered "I don't have a bash tool".
+    const budget = 9000;
+    const full = serializeToolsToPrompt(agentTools(69), { dialect: "raw" });
+    const lean = serializeToolsToPrompt(agentTools(69), { dialect: "raw", maxChars: budget });
+    expect(full.length).toBeGreaterThan(budget);
+    expect(lean.length).toBeLessThanOrEqual(budget);
+    expect(lean).toContain("tool_68");
+    expect(lean).toContain('nonce="');
+    // A small toolset is left alone (same array: the nonce is keyed by array identity).
+    const small = agentTools(3);
+    expect(serializeToolsToPrompt(small, { dialect: "raw", maxChars: budget })).toBe(
+      serializeToolsToPrompt(small, { dialect: "raw" })
+    );
+  });
+
+  it("returns the contract instead of injecting it when asked to separate it", () => {
+    const { effectiveMessages, toolContract } = prepareToolMessages(
+      { tools: [BashTool] },
+      [{ role: "user", content: "check git status" }],
+      { dialect: "raw", contract: "separate" }
+    );
+    expect(toolContract).toContain('nonce="');
+    expect(effectiveMessages.some((m) => m.role === "system")).toBe(false);
+    // The reminder still tells the model where the contract is.
+    expect(effectiveMessages[0].content).toContain("at the end of this message");
+  });
+
+  it("keeps the contract and the request when the prompt is clamped", () => {
+    const tools = agentTools(69);
+    const prepared = prepareToolMessages({ tools }, [{ role: "user", content: "check git status of /tmp" }], {
+      dialect: "raw",
+      contract: "separate",
+      maxChars: 9000,
+    });
+    const prompt = buildGeminiPrompt(
+      [{ role: "system", content: "rule line about repo conventions. ".repeat(600).slice(0, 21000) }, ...prepared.effectiveMessages],
+      { toolContract: prepared.toolContract }
+    );
+    expect(prompt.length).toBeGreaterThan(GEMINI_PROMPT_CHAR_LIMIT);
+    const out = clampGeminiPrompt(prompt);
+    expect(out.truncated).toBe(true);
+    expect(out.prompt.length).toBeLessThanOrEqual(GEMINI_PROMPT_CHAR_LIMIT);
+    expect(out.prompt).toContain("check git status of /tmp");
+    expect(out.prompt).toContain("[Client tools —");
+    expect(out.prompt).toContain("tool_68");
+    expect(out.prompt.trimEnd().endsWith("a tool can read]")).toBe(true);
+  });
+
+  it("puts the contract after the latest user message", () => {
+    const prompt = buildGeminiPrompt(
+      [{ role: "user", content: "check git status" }],
+      { toolContract: "- bash: Run a shell command" }
+    );
+    expect(prompt.indexOf("[Latest user message")).toBeLessThan(prompt.indexOf("[Client tools —"));
+    expect(prompt).toContain("- bash: Run a shell command");
+  });
+});
+
+describe("answer marker contract", () => {
+  const tools = [
+    { type: "function", function: { name: "bash", description: "Run a shell command", parameters: { type: "object" } } },
+  ];
+
+  it("asks for the marker on its own line right under the contract head", () => {
+    const prompt = serializeToolsToPrompt(tools, { dialect: "raw" });
+    const nonce = getToolNonce(tools);
+    const marker = toolAnswerMarker(nonce);
+    expect(marker).toBe(`#gweb-${nonce}`);
+    expect(prompt).toContain(`Begin every answer with this exact token on its own line: ${marker}`);
+    // Never the very first character: the envelope check reads the top of the reply.
+    expect(prompt.startsWith(marker)).toBe(false);
+    const lines = prompt.split("\n");
+    expect(lines[0]).toContain("provides tools beyond your built-in ones");
+    expect(lines[1]).toContain(`#gweb-${nonce}`);
+  });
+
+  it("travels with the contract so the clamp cannot drop it", () => {
+    const prepared = prepareToolMessages({ tools }, [{ role: "user", content: "check git status" }], {
+      dialect: "raw",
+      contract: "separate",
+      maxChars: 9000,
+    });
+    expect(prepared.answerMarker).toBe(getToolNonce(prepared.requestedTools));
+    expect(prepared.toolContract).toContain(`#gweb-${prepared.answerMarker}`);
+  });
+
+  it("is empty for the JSON dialect, which has no marker contract", () => {
+    const prepared = prepareToolMessages({ tools }, [{ role: "user", content: "x" }], {
+      dialect: "json",
+      contract: "separate",
+    });
+    expect(prepared.answerMarker).toBe("");
+    expect(serializeToolsToPrompt(tools, { dialect: "json" })).not.toContain("#gweb-");
+  });
+
+  it("recognises the marker the way a chat renderer leaves it", () => {
+    const nonce = "abc123";
+    expect(hasAnswerMarker("#gweb-abc123\n\nBranch: master", nonce)).toBe(true);
+    expect(hasAnswerMarker("### #gweb-abc123\n\nBranch: master", nonce)).toBe(true);
+    expect(hasAnswerMarker("**#gweb-abc123**\n\nBranch: master", nonce)).toBe(true);
+    expect(hasAnswerMarker("- #gweb-abc123\n\nBranch: master", nonce)).toBe(true);
+    // A different nonce is a stale/echoed contract, not proof this reply saw ours.
+    expect(hasAnswerMarker("#gweb-zzz999\n\nBranch: master", nonce)).toBe(false);
+    // Quoting the marker inside a code fence must not satisfy the check.
+    expect(hasAnswerMarker("```\n#gweb-abc123\n```\nBranch: master", nonce)).toBe(false);
+  });
+
+  it("strips the marker without touching the answer's own styling", () => {
+    expect(stripAnswerMarker("#gweb-abc123\n\nResults:\n- a.js", "abc123")).toBe("Results:\n- a.js");
+    expect(stripAnswerMarker("### #gweb-abc123\n**Results:** x", "abc123")).toBe("**Results:** x");
+    expect(stripAnswerMarker("#gweb-abc123\n\n<tool name=\"bash\" nonce=\"abc123\">\n<command>ls</command>\n</tool>", "abc123")).toContain("<tool name=");
+    // Nothing to strip: the text passes through byte-for-byte.
+    const plain = "Branch: master";
+    expect(stripAnswerMarker(plain, "abc123")).toBe(plain);
   });
 });

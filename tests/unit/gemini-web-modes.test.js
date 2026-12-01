@@ -335,8 +335,10 @@ describe("waitForGeminiReply first-token timeout", () => {
       : { count: 0, lastText: "", generating: false }),
   });
 
-  it("names the signed-out session instead of a bare timeout", async () => {
-    await expect(waitForGeminiReply({ page: idlePage(true), firstTokenMs: 0, timeoutMs: 5000 })).rejects.toThrow(/signed out/i);
+  it("names the signed-out shell without claiming a hard sign-out", async () => {
+    // The page can render the signed-out shell AND still answer (measured 2026-12-01),
+    // so the message must not tell the user to reconnect cookies as the fix.
+    await expect(waitForGeminiReply({ page: idlePage(true), firstTokenMs: 0, timeoutMs: 5000 })).rejects.toThrow(/signed-out shell/i);
   });
 
   it("keeps the plain message when the session is signed in", async () => {

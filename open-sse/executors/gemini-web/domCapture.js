@@ -12,8 +12,13 @@ const POLL_INTERVAL_MS = 400;
 const STABLE_POLLS_DONE = 5;
 // Safety valve: finish even if the thinking overlay never clears (UI change).
 const STABLE_POLLS_FORCE = 20;
-const FIRST_TOKEN_TIMEOUT_MS = 30000;
-const REPLY_TIMEOUT_MS = 60000;
+// Measured first-token landings on a warmed session: 6–32s typical, but a cold or
+// rate-limited turn regularly takes 70–95s (probe on 2026-12-01: reply at 87s).
+// At 30s those turns ended as "no first token" 503s that a retry then answered, so
+// the first-token gate waits as long as the reply gate and only the reply gate
+// decides failure.
+const FIRST_TOKEN_TIMEOUT_MS = 75000;
+const REPLY_TIMEOUT_MS = 120000;
 
 // Gemini's app can render a request failure instead of an assistant bubble.
 export class GeminiAppError extends Error {
@@ -223,7 +228,7 @@ export async function waitForGeminiReply({
       // outage. Name the real cause instead.
       const signedOut = await isGeminiSignedOut(page).catch(() => false);
       throw new Error(signedOut
-        ? "no first token from Gemini — this Gemini web session is signed out, so it usually ignores the message entirely. Reconnect the provider's cookies to fix it"
+        ? "no first token from Gemini. The page renders the signed-out shell but a session in that state still answers (measured), so this is most likely a stalled turn; retrying usually works. If every attempt ends here, reconnect the provider's cookies."
         : "no first token from Gemini");
     }
     await sleep(POLL_INTERVAL_MS);

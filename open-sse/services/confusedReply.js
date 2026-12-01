@@ -7,6 +7,12 @@
 // Detection is deliberately narrow: the reply must SAY it was given pasted material AND
 // offer to wait for a task (or say the task was missing). A short answer, or one that
 // explains "you pasted X, here is what it means", never matches.
+//
+// Phrasing is the fallback, not the primary check: when the request carried tools, the
+// contract asks for a marker token and isUnmarkedToolReplyText() drops any reply that
+// arrives without it. That check is language-independent, so a denial phrased in a way no
+// pattern below predicts is still caught.
+import { hasAnswerMarker } from "../translator/webTools.js";
 const PASTED_LOOKS_LIKE =
   /\b(?:looks like|seems like|appears? (?:that )?(?:you'?ve|you have))\b[^.\n]{0,100}\b(?:pasted|pasting|pasted-in|pasted a|pasted an)\b/i;
 const PASTED_NOUN =
@@ -43,8 +49,34 @@ const SHARE_REQUEST =
 // direct access to your filesystem, git repository, or local project tools in this chat
 // interface". True of the browser UI, irrelevant to an agentic client that just handed it
 // <tool> definitions, and never an answer to the task.
+// The adverb slot is load-bearing: live 2026-12-01 "I still don't have a bash tool or any
+// shell/filesystem tool declared in my environment" was missed by the bare `\s*` form.
 const NO_ACCESS_EN =
-  /\b(?:i|we)\s*(?:do not|don'?t|can'?t|cannot|am not able to|'?m not able to|have no)\b[^.\n]{0,60}\b(?:access|reach|read|see|inspect|run|use|execute)\b[^.\n]{0,80}\b(?:files?|filesystem|file system|git|repos?itor(?:y|ies)|local|machine|terminal|shell|command line|tools?|codebase|project)\b/i;
+  /\b(?:i|we)(?:\s+(?:still|also|just|only|currently|now|really|simply|honestly|unfortunately))?\s*(?:do not|don'?t|can'?t|cannot|am not able to|'?m not able to|have no)\b[^.\n]{0,60}\b(?:access|reach|read|see|inspect|run|use|execute)\b[^.\n]{0,80}\b(?:files?|filesystem|file system|git|repos?itor(?:y|ies)|local|machine|terminal|shell|command line|tools?|codebase|project)\b/i;
+// "There's no bash tool available in this conversation, so I can't check the repository"
+// — the denial phrased as a missing tool rather than a missing permission.
+const NO_TOOL_ACCESS =
+  /\b(?:no|not\s+any|don'?t\s+have\s+(?:a|any)|do\s+not\s+have\s+(?:a|any)|i\s+can'?t\s+(?:access|use|call)|without)\b[^.\n]{0,40}\b(?:bash|shell|terminal|command|filesystem|file\s+system|local\s+files?|repo(?:sitory)?|client)\b[^.\n]{0,20}\b(?:tool|tools|access|commands?)\b|\b(?:bash|shell|terminal)\s+tools?\s+(?:is|are)\s+(?:not\s+available|unavailable)\b/i;
+// "Mình không có công cụ thực thi lệnh terminal (bash) hay kết nối trực tiếp tới repository
+// local của bạn" — the denial names a TOOL, so the `truy cập|đọc|chạy` verb that NO_ACCESS_VI
+// keys on never appears. Live 2026-12-01, 19 leaked replies on commandcode/harness:pi.
+const NO_TOOL_ACCESS_VI =
+  /(?:không|chưa|ko|k)\s*(?:hề\s+)?(?:có|được\s+(?:cung\s+cấp|trang\s+bị))\s*(?:sẵn\s+)?(?:công\s+cụ|tool|khả\s+năng|trình\s+thực\s+thi)[^.\n]{0,120}(?:terminal|bash|shell|dòng\s+lệnh|chạy\s+lệnh|thực\s+thi\s+lệnh|file|tệp|hệ\s+thống|repo|repository|máy\s+cục\s+bộ|local)/i;
+// The model enumerating its OWN toolset as proof it cannot do the work:
+// "mình chỉ có các công cụ google:search, image_agent:fetch_images, retriever:expand_tools".
+// EN twin: "the only tools I have are …". Both mean the tool contract did not reach it.
+const ONLY_LISTED_TOOLS =
+  /(?:chỉ|duy\s+nhất)\s+(?:có|có\s+sẵn|được\s+(?:cung\s+cấp|trang\s+bị))\s+(?:các\s+|những\s+)?(?:công\s+cụ|tool)|\b(?:the\s+)?only\s+(?:tools?|functions?)\s+(?:i|we)\s+have\b|\b(?:i|we)\s+only\s+have\b[^.\n]{0,60}\b(?:tools?|functions?)\b/i;
+// The tools are named but declared absent: "các tool read, bash, edit … không có sẵn dưới
+// dạng function declaration" / "the tools listed … are not available to me".
+const TOOLS_NOT_DECLARED =
+  /(?:tool|công\s+cụ|hàm)[^.\n]{0,120}(?:không|chưa)\s+(?:được\s+)?(?:có\s+sẵn|khai\s+báo|định\s+nghĩa|đăng\s+ký)\b|\b(?:tools?|functions?)\b[^.\n]{0,120}\b(?:are|is)\s+(?:not|n't)\s+(?:available|declared|defined|exposed|accessible)\b/i;
+// The inverse claim: instead of "I have no tools", the reply says the tool it was handed is
+// not callable from the text ("if I could call bash", "the tool block would only be text").
+// Same fault — the contract did not reach it — phrased as a limitation of the channel.
+const NO_TOOL_CALL_CLAIM =
+  /\b(?:if\s+i\s+could|i\s+(?:can'?t|cannot|am\s+not\s+able\s+to)\s+(?:actually\s+)?(?:call|run|invoke|execute))\b[^.\n]{0,80}\b(?:tool|tools|bash|shell|command)\b|\b(?:this|the)\s+chat\s+(?:cannot|can'?t|does\s+not)\s+(?:run|execute|call)\b/i;
+
 // "Tôi không có quyền truy cập trực tiếp vào file hệ thống, git repository, hoặc các tool
 // local của dự án … trong giao diện chat này"
 const NO_ACCESS_VI =
@@ -81,7 +113,12 @@ const REPORTED_WORK_VI =
 /** An answer that does the work, gives a command to run, or shows code — never boilerplate. */
 function reportsWork(t) {
   if (typeof t !== "string") return false;
-  return /```/.test(t) || /`[^`\n]+`/.test(t) || REPORTED_WORK_EN.test(t) || REPORTED_WORK_VI.test(t);
+  return /```/.test(t) || /`[^`\n]+`/.test(t) || reportsReportedWork(t);
+}
+
+/** Strictly: the reply claims the work was done. A code fence alone is not a claim. */
+function reportsReportedWork(t) {
+  return typeof t === "string" && (REPORTED_WORK_EN.test(t) || REPORTED_WORK_VI.test(t));
 }
 
 /**
@@ -89,11 +126,24 @@ function reportsWork(t) {
  * Only meaningful for a request that DID hand over tools: there the claim is simply false.
  * On a plain chat request the same sentence can be honest, so callers must opt in.
  */
+/** The ways a mirror says it cannot reach the machine: no permission, no tool, no history. */
+function deniesAccess(t) {
+  return (
+    NO_ACCESS_EN.test(t) ||
+    NO_ACCESS_VI.test(t) ||
+    NO_TOOL_ACCESS.test(t) ||
+    NO_TOOL_ACCESS_VI.test(t) ||
+    ONLY_LISTED_TOOLS.test(t) ||
+    TOOLS_NOT_DECLARED.test(t) ||
+    NO_TOOL_CALL_CLAIM.test(t)
+  );
+}
+
 export function reportsCapabilityDenial(text) {
   if (typeof text !== "string") return false;
   const t = text.trim();
   if (!t || t.length > 1200) return false;
-  return NO_ACCESS_EN.test(t) || NO_ACCESS_VI.test(t);
+  return deniesAccess(t);
 }
 
 /**
@@ -105,13 +155,18 @@ export function reportsCapabilityDenial(text) {
  * the command the user should run ("I can't read your repo, so run: git status"). The reply
  * only becomes useless when it then asks the user to paste the material or restate the task.
  */
-export function isNonAnswerReplyText(text) {
+export function isNonAnswerReplyText(text, { hasTools = false } = {}) {
   if (typeof text !== "string") return false;
   const t = text.trim();
   if (!t || t.length > 1200) return false;
-  const denies = NO_ACCESS_EN.test(t) || NO_ACCESS_VI.test(t);
+  const denies = deniesAccess(t);
   const lacksContext = NO_HISTORY_EN.test(t) || NO_HISTORY_VI.test(t) || TRUNCATED_LOCALIZED.test(t);
   if (!denies && !lacksContext) return false;
+  // `hasTools`: the request DID hand over tools, so a capability denial is false on its face
+  // and needs no second half. Printing the command for the user to run (a code fence) is the
+  // same refusal, so fences/backticks no longer count as work — only a report of work does.
+  // Scoped to `denies` only: a truncation complaint inside a real answer must not drop it.
+  if (hasTools && denies) return !reportsReportedWork(t);
   const asks =
     ASKS_FOR_MATERIAL_EN.test(t) ||
     ASKS_FOR_MATERIAL_VI.test(t) ||
@@ -199,12 +254,38 @@ export function isLeakedToolMarkupText(text) {
 }
 
 /**
+ * The structural check that replaces reading the reply: the request carried tools, the
+ * contract demanded a marker token, and the reply arrived without it.
+ *
+ * A model that never received the contract (a truncated prompt, a fresh session that dropped
+ * the tail) cannot produce the token, and neither can a boilerplate that ignores the tools.
+ * A model that DID receive it opens with it, and the executor strips it before the client.
+ *
+ * Guards keep the check from eating good replies: nothing to check without a marker in play,
+ * a reply that already called a tool is a real call, and a long reply is an answer whatever
+ * its first line says (the marker only ever opens one).
+ */
+export function isUnmarkedToolReplyText(text, { answerMarker = "" } = {}) {
+  if (typeof text !== "string" || !answerMarker) return false;
+  const t = text.trim();
+  if (!t || t.length > 4000) return false;
+  if (hasAnswerMarker(t, answerMarker)) return false;
+  if (t.includes("<tool") || t.includes("<tool_call")) return false;
+  return true;
+}
+
+/**
  * Every failure shape calls for the same action: drop the reply and ask elsewhere. A mirror
  * that only reports it cannot reach the files is no more an answer than one that echoed the
  * prompt, so both are retried instead of reaching the client as a completion.
  */
-export function isRetryableWebReplyText(text) {
-  return isConfusedReplyText(text) || isLeakedToolMarkupText(text) || isNonAnswerReplyText(text);
+export function isRetryableWebReplyText(text, { hasTools = false, answerMarker = "" } = {}) {
+  return (
+    isConfusedReplyText(text) ||
+    isLeakedToolMarkupText(text) ||
+    isUnmarkedToolReplyText(text, { answerMarker }) ||
+    isNonAnswerReplyText(text, { hasTools })
+  );
 }
 
 // Providers that answer through a web UI mirror rather than an API.
@@ -270,11 +351,21 @@ function pickSSEText(buf) {
  * error rather than the boilerplate. The failed account is excluded so the retry reaches a
  * different web session (same page → same confusion).
  */
-export async function settleConfusedReply({ result, provider, credentials, exclude, state = { retries: 0 }, log, maxRetries = 1 }) {
+export async function settleConfusedReply({
+  result,
+  provider,
+  credentials,
+  exclude,
+  state = { retries: 0 },
+  log,
+  maxRetries = 1,
+  hasTools = false,
+  answerMarker = "",
+}) {
   if (!WEB_MIRROR_PROVIDERS.has(provider) || !result?.response) {
     return { retry: false, response: result?.response };
   }
-  const probe = await inspectConfusedReply(result.response).catch(() => ({ confused: false, response: result.response }));
+  const probe = await inspectConfusedReply(result.response, { hasTools, answerMarker }).catch(() => ({ confused: false, response: result.response }));
   if (!probe.confused) return { retry: false, response: probe.response ?? result.response };
   if (state.retries >= maxRetries) return { retry: false, response: result.response, stuck: true };
   state.retries += 1;
@@ -291,7 +382,7 @@ export async function settleConfusedReply({ result, provider, credentials, exclu
  * Returns `{ confused, response }` — `response` is always a usable Response with an
  * unread body (the buffered head is replayed in front of the remainder).
  */
-export async function inspectConfusedReply(response) {
+export async function inspectConfusedReply(response, { hasTools = false, answerMarker = "" } = {}) {
   if (!response?.body) return { confused: false, response };
   const contentType = response.headers?.get?.("content-type") || "";
 
@@ -308,7 +399,7 @@ export async function inspectConfusedReply(response) {
     } catch {
       return { confused: false, response };
     }
-    if (!isRetryableWebReplyText(pickText(body))) return { confused: false, response };
+    if (!isRetryableWebReplyText(pickText(body), { hasTools, answerMarker })) return { confused: false, response };
     return { confused: true, response: null };
   }
 
@@ -327,7 +418,7 @@ export async function inspectConfusedReply(response) {
     chunks.push(value);
     buffered += value.byteLength;
     buf += decoder.decode(value, { stream: true });
-    if (isRetryableWebReplyText(pickSSEText(buf))) {
+    if (isRetryableWebReplyText(pickSSEText(buf), { hasTools, answerMarker })) {
       await reader.cancel().catch(() => {});
       return { confused: true, response: null };
     }

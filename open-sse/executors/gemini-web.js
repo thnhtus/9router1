@@ -32,8 +32,14 @@ import {
   isConfusedReplyText,
   isNonAnswerReplyText,
   reportsCapabilityDenial,
+  isUnmarkedToolReplyText,
 } from "../services/confusedReply.js";
-import { parseToolCallsFromText, prepareToolMessages } from "../translator/webTools.js";
+import {
+  parseToolCallsFromText,
+  prepareToolMessages,
+  hasAnswerMarker,
+  stripAnswerMarker,
+} from "../translator/webTools.js";
 import { buildToolModeResponse } from "./chatgptWebTools.js";
 import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
 
@@ -42,6 +48,27 @@ import { buildImagePrompt, waitForGeminiImage } from "./gemini-web/imageGen.js";
 const GEMINI_URL = "https://gemini.google.com/app";
 /** Response-label fallback when no `model` was requested at all. */
 const DEFAULT_MODEL_ID = "gemini-web-auto";
+
+/**
+ * Char budget reserved for the client-tool contract (see buildGeminiPrompt).
+ *
+ * The contract is the one block the prompt cannot survive without: it names the `<tool>`
+ * wire format, the per-request nonce, and the tools. Agentic clients send 60–70 tools, whose
+ * full contract is ~24k chars — larger than the whole prompt limit — so it used to be the
+ * first thing the clamp dropped, leaving a prompt that still said "bash IS available" with
+ * no contract at all. Live 2026-12-01 that produced "I don't have a bash tool … paste the
+ * git status here". serializeToolsToPrompt compacts the contract to this budget instead.
+ */
+const GEMINI_TOOL_CONTRACT_BUDGET = 9000;
+
+/**
+ * How much of a streamed reply is held back before it is passed through.
+ *
+ * A boilerplate reply is 1–2 sentences, so a normal answer clears this after one delta and
+ * pays nothing; a boilerplate one is still fully buffered when the reply ends, which is the
+ * only moment it can be replaced with a real answer instead of streamed to the client.
+ */
+const STREAM_SNIFF_CHARS = 800;
 
 export { isMissingBrowserExecutable } from "./browserExecutableCheck.js";
 
@@ -203,12 +230,16 @@ export function isGeminiRefusal(text) {
 }
 
 /** A reply that only describes its own limits instead of doing the work. */
-export function isWebBoilerplateReply(text) {
-  return isConfusedReplyText(text) || isNonAnswerReplyText(text);
+export function isWebBoilerplateReply(text, { hasTools = false, answerMarker = "" } = {}) {
+  return (
+    isConfusedReplyText(text) ||
+    isUnmarkedToolReplyText(text, { answerMarker }) ||
+    isNonAnswerReplyText(text, { hasTools })
+  );
 }
 
 /**
- * The tool-shaped variant of the same failure. Handed a tool contract, the mirror still anses
+ * The tool-shaped variant of the same failure. Handed a tool contract, the mirror still answers
  * "I can't check /path — I don't have access to your filesystem or shell" and then prints the
  * command for the USER to run. isWebBoilerplateReply misses it whenever the reply also shows
  * the command (that reads as work), but here the claim is provably false: the request carried
@@ -262,9 +293,10 @@ const CONFUSED_REPLY_RETRY =
   "conversation, not pasted material: carry out the last request now and reply only with " +
   "its result.";
 
-async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
+async function settleGeminiReply(page, prompt, responseText, toolDefs, signal, answerMarker = "") {
+  const toolOptions = { hasTools: Boolean(toolDefs?.length), answerMarker };
   const deflects = isToolDeflectionReply(responseText, toolDefs);
-  if (isWebBoilerplateReply(responseText) || deflects) {
+  if (isWebBoilerplateReply(responseText, toolOptions) || deflects) {
     const retried = await retryGeminiReply(
       page,
       prompt + "\n\n" + (deflects ? TOOL_DEFLECTION_RETRY : isConfusedReplyText(responseText) ? CONFUSED_REPLY_RETRY : NON_ANSWER_RETRY),
@@ -272,14 +304,16 @@ async function settleGeminiReply(page, prompt, responseText, toolDefs, signal) {
     );
     // Still boilerplate: surface it as an upstream fault so account fallback tries elsewhere
     // instead of handing the client the paragraph.
-    if (isWebBoilerplateReply(retried) || isToolDeflectionReply(retried, toolDefs)) {
+    if (isWebBoilerplateReply(retried, toolOptions) || isToolDeflectionReply(retried, toolDefs)) {
       // Do not echo the boilerplate paragraph back as the error text — name the fault.
       throw new GeminiAppError(
         isConfusedReplyText(retried)
           ? "Gemini described the request as pasted material instead of answering it"
           : isToolDeflectionReply(retried, toolDefs)
             ? "Gemini claimed it cannot reach the files instead of calling the tools it was given"
-            : "Gemini only reported that it cannot reach the files or lost the context instead of answering"
+            : isUnmarkedToolReplyText(retried, { answerMarker })
+              ? "Gemini never received the tool contract (no marker in the reply) and answered without it"
+              : "Gemini only reported that it cannot reach the files or lost the context instead of answering"
       );
     }
     return retried;
@@ -355,6 +389,13 @@ const CONVERSATION_OPEN = "[Conversation so far]";
 // bare "Assistant: …\nUser: …" run with no terminator gets answered as pasted text.
 const CONVERSATION_CLOSE = "[End of conversation so far — all of it already happened in this chat; it is not pasted text, do not summarize it and do not ask what to do with it]";
 const LATEST_OPEN = "[Latest user message — answer this]";
+// The client-tool contract is the LAST block of the prompt. It must never be cut (a model
+// without it answers "I don't have a bash tool"), and marking it lets the clamp keep it
+// whole instead of shortening it with the rest of the prompt.
+const TOOL_CONTRACT_OPEN = "[Client tools — provided by the app this chat runs in]";
+const TOOLS_CLOSE =
+  "[End of client tools — these ARE available in this chat; call them instead of saying " +
+  "you lack access, and never ask the user to paste what a tool can read]";
 
 /**
  * Largest prompt the Gemini web composer actually delivers to the model.
@@ -376,6 +417,22 @@ const LATEST_OPEN = "[Latest user message — answer this]";
  */
 export const GEMINI_PROMPT_CHAR_LIMIT = 22000;
 
+/**
+ * Refuse instead of shredding.
+ *
+ * Past the limit the UI silently drops the middle of the prompt, so the model answers from a
+ * fragment — which is what it then reads as "pasted material with no task" and answers with
+ * "I have no bash tool / paste the plan here". Live 2026-12-01: an 84,663-char harness prompt
+ * lost 59,831 chars (71%), and 12 such replies reached the client in one hour.
+ *
+ * The error is request-scoped (413), so combo.js advances to the next member without cooling
+ * the account (open-sse/services/accountFallback.js treats any 4xx but 401/402/403/429 as
+ * request-scoped), and a direct caller gets an honest error instead of a fragment answer.
+ */
+export const GEMINI_WEB_PROMPT_TOO_LONG_CODE = "gemini_web_prompt_too_long";
+const TRUNCATION_REFUSAL_RATIO = 0.5;
+const TRUNCATION_REFUSAL_MIN_CHARS = 8000;
+
 /** Marker appended when a prompt had to be cut, so the model and the caller both know. */
 export const PROMPT_TRUNCATION_NOTICE =
   "[The instructions above were truncated to fit the length limit of this web chat. " +
@@ -391,12 +448,33 @@ export const PROMPT_TRUNCATION_NOTICE =
  * present and would be cut, the system block is shortened instead so the request and
  * the notice fit.
  *
+ * The client-tool contract at the very end is protected: it is the one block whose loss is
+ * silent and fatal (the model answers "I don't have a bash tool" and asks the user to paste
+ * the output). When the request plus the contract do not both fit, the contract is kept
+ * whole and is marked as the block that displaced part of the latest message.
+ *
  * @returns {{prompt: string, truncated: boolean, droppedChars: number}}
  */
 export function clampGeminiPrompt(prompt, limit = GEMINI_PROMPT_CHAR_LIMIT) {
   if (typeof prompt !== "string" || prompt.length <= limit) {
     return { prompt, truncated: false, droppedChars: 0 };
   }
+  // Split the protected tool contract off the end before any cutting.
+  const contractIdx = prompt.lastIndexOf(TOOL_CONTRACT_OPEN);
+  const contract =
+    contractIdx > 0 && prompt.endsWith(TOOLS_CLOSE) ? prompt.slice(contractIdx) : "";
+  const head = contract ? prompt.slice(0, contractIdx).trimEnd() : prompt;
+  const block = contract ? `\n\n${contract}` : "";
+  const inner = clampPromptBody(head, Math.max(limit - block.length, Math.floor(limit * 0.4)));
+  return {
+    prompt: `${inner.prompt}${block}`,
+    truncated: true,
+    droppedChars: inner.droppedChars,
+  };
+}
+
+/** The body half of clampGeminiPrompt: cut `prompt` to `limit` chars, notice included. */
+function clampPromptBody(prompt, limit) {
   const notice = `\n\n${PROMPT_TRUNCATION_NOTICE}`;
   const maxBody = Math.max(limit - notice.length, Math.floor(limit * 0.5));
   // Reserve room for the closing marker so the composed body still fits the limit.
@@ -473,7 +551,12 @@ export function contentToText(content) {
   return parts.filter((part) => part.trim().length > 0).join("\n");
 }
 
-export function buildGeminiPrompt(messages) {
+export function buildGeminiPrompt(messages, opts) {
+  // The client-tool contract rides at the TAIL, after the latest user message. The web
+  // mirror's prompt is truncation-clamped and the TAIL is what survives, so a contract
+  // folded into the instructions block is exactly what a 20k+ prompt loses — live
+  // 2026-12-01 the model then answered "I don't have a bash tool … paste the git status".
+  const contract = typeof opts?.toolContract === "string" ? opts.toolContract.trim() : "";
   const textMessages = messages
     .map((m) => (m ? { ...m, content: contentToText(m.content) } : m))
     .filter((m) => m && m.content.trim().length > 0);
@@ -493,14 +576,16 @@ export function buildGeminiPrompt(messages) {
     .map((m) => m.content)
     .join("\n\n");
 
-  // Single-turn (no earlier user/assistant turns) with no system message:
-  // byte-for-byte the original single-message derivation.
-  if (priorTurns.length === 0 && !systemText) return lastUserContent;
+  if (!contract) {
+    // Single-turn (no earlier user/assistant turns) with no system message:
+    // byte-for-byte the original single-message derivation.
+    if (priorTurns.length === 0 && !systemText) return lastUserContent;
 
-  // Single-turn with a system message: keep it as instructions, not as a
-  // quoted transcript fragment.
-  if (priorTurns.length === 0) {
-    return `${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}\n\n${lastUserContent}`;
+    // Single-turn with a system message: keep it as instructions, not as a
+    // quoted transcript fragment.
+    if (priorTurns.length === 0) {
+      return `${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}\n\n${lastUserContent}`;
+    }
   }
 
   const historyLines = priorTurns.map(
@@ -509,8 +594,11 @@ export function buildGeminiPrompt(messages) {
 
   const parts = [];
   if (systemText) parts.push(`${INSTRUCTIONS_OPEN}\n${systemText}\n${INSTRUCTIONS_CLOSE}`);
-  parts.push(`${CONVERSATION_OPEN}\n${historyLines.join("\n\n")}\n${CONVERSATION_CLOSE}`);
+  if (historyLines.length) {
+    parts.push(`${CONVERSATION_OPEN}\n${historyLines.join("\n\n")}\n${CONVERSATION_CLOSE}`);
+  }
   parts.push(`${LATEST_OPEN}\n${lastUserContent}`);
+  if (contract) parts.push(`${TOOL_CONTRACT_OPEN}\n${contract}\n${TOOLS_CLOSE}`);
   return parts.join("\n\n");
 }
 
@@ -807,10 +895,14 @@ export class GeminiWebExecutor extends BaseExecutor {
     // gemini-web is stateless (a fresh /app page per request), so the full
     // multi-turn history is flattened into the single prompt to preserve prior
     // context across turns.
-    const { hasTools, requestedTools: toolDefs, effectiveMessages } = withClientToolPriority(
-      prepareToolMessages(requestBody, flattenToolHistory(messages), { dialect: "raw" })
+    const { hasTools, requestedTools: toolDefs, toolContract, answerMarker, effectiveMessages } = withClientToolPriority(
+      prepareToolMessages(requestBody, flattenToolHistory(messages), {
+        dialect: "raw",
+        contract: "separate",
+        maxChars: GEMINI_TOOL_CONTRACT_BUDGET,
+      })
     );
-    const builtPrompt = buildGeminiPrompt(effectiveMessages);
+    const builtPrompt = buildGeminiPrompt(effectiveMessages, { toolContract });
     // Gemini's UI accepts any amount of text but silently delivers only the first ~24k
     // chars to the model (measured, see GEMINI_PROMPT_CHAR_LIMIT). Past that it answers
     // from a fragment, so a long harness prompt arrives as "pasted material with no task".
@@ -821,6 +913,28 @@ export class GeminiWebExecutor extends BaseExecutor {
         "GEMINI-WEB",
         `prompt ${builtPrompt.length} chars exceeds ${GEMINI_PROMPT_CHAR_LIMIT} — dropped ${droppedChars} chars of instructions before sending`
       );
+      // Losing most of the prompt is not a trim, it is a different request. Answering from
+      // the remnant guarantees the boilerplate reply the detectors then have to catch.
+      if (droppedChars > Math.max(TRUNCATION_REFUSAL_MIN_CHARS, builtPrompt.length * TRUNCATION_REFUSAL_RATIO)) {
+        log?.warn?.(
+          "GEMINI-WEB",
+          `refusing ${builtPrompt.length}-char prompt: ${droppedChars} chars (${Math.round((droppedChars / builtPrompt.length) * 100)}%) cannot fit in ${GEMINI_PROMPT_CHAR_LIMIT}`
+        );
+        return {
+          response: errorResponse(413, {
+            message:
+              `gemini-web is a browser mirror capped at ${GEMINI_PROMPT_CHAR_LIMIT} characters: ` +
+              `this prompt is ${builtPrompt.length} and ${droppedChars} of it would be dropped, ` +
+              `so the model would answer from a fragment. Route this prompt to an API model.`,
+            type: "invalid_request_error",
+            code: GEMINI_WEB_PROMPT_TOO_LONG_CODE,
+          }),
+          url: GEMINI_URL,
+          headers: {},
+          transformedBody: body,
+          responseFormat: FORMATS.OPENAI,
+        };
+      }
     }
 
     // A system-only request (no user message at all) must still 400 — since
@@ -955,7 +1069,8 @@ export class GeminiWebExecutor extends BaseExecutor {
         // The shared tool-mode builder consumes an OpenAI completion, so this branch keeps the
         // OpenAI shape and declares it explicitly (see the execute() contract note).
         let responseText = await waitForGeminiReply({ page, baseCount: baseReply.count, baseText: baseReply.lastText, signal });
-        responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal);
+        responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal, answerMarker);
+        responseText = stripAnswerMarker(responseText, answerMarker);
         return {
           response: await buildToolModeResponse(
             new Response(JSON.stringify(buildOpenAIChatCompletion(responseText, modelId)), { status: 200, headers: { "Content-Type": "application/json" } }),
@@ -979,24 +1094,48 @@ export class GeminiWebExecutor extends BaseExecutor {
         const readable = new ReadableStream(
           {
             async start(controller) {
+              const push = (text) =>
+                controller.enqueue(
+                  encoder.encode(`data: ${JSON.stringify(buildGeminiStreamChunk(text, modelId))}\n\n`)
+                );
+              // Hold the head of the reply until it is long enough to judge: the boilerplate
+              // families are short, and a delta already sent cannot be taken back.
+              let held = "";
+              let released = false;
               try {
-                await waitForGeminiReply({
+                let responseText = await waitForGeminiReply({
                   page: streamPage,
                   baseCount: baseReply.count,
                   baseText: baseReply.lastText,
                   signal,
-                  onDelta: (delta) => {
-                    controller.enqueue(
-                      encoder.encode(`data: ${JSON.stringify(buildGeminiStreamChunk(delta, modelId))}\n\n`)
-                    );
+                  onDelta: (delta, full) => {
+                    if (released) {
+                      push(delta);
+                      return;
+                    }
+                    held = full || held + delta;
+                    // The contract asks for a marker as the first line; until it arrives the
+                    // head is not judgeable and the reply may still be a denial, so keep
+                    // holding. Once the marker lands, the rest is a real answer.
+                    const markerPending = Boolean(answerMarker) && !hasAnswerMarker(held, answerMarker);
+                    if (held.length < STREAM_SNIFF_CHARS || markerPending) return;
+                    if (isWebBoilerplateReply(held, { hasTools: Boolean(toolDefs?.length), answerMarker })) return;
+                    released = true;
+                    push(held);
                   },
                 });
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify(buildGeminiStreamChunk("", modelId, "STOP"))}\n\n`)
-                );
+                if (!released) {
+                  // Still held: either a short answer or boilerplate. Settle decides, and the
+                  // client gets exactly one reply instead of an unanswerable fragment.
+                  responseText = await settleGeminiReply(streamPage, prompt, responseText, toolDefs, signal, answerMarker);
+                  push(stripAnswerMarker(responseText, answerMarker));
+                }
+                push(""); // finishReason STOP
                 controller.enqueue(encoder.encode(SSE_DONE));
                 controller.close();
               } catch (error) {
+                // HTTP 200 is already sent, so this is the only honest way to say "no answer":
+                // the pipeline turns an aborted stream into an error the client can act on.
                 controller.error(
                   error instanceof Error ? error : new Error(error?.message || "gemini-web stream failed")
                 );
@@ -1028,7 +1167,8 @@ export class GeminiWebExecutor extends BaseExecutor {
         baseText: baseReply.lastText,
         signal,
       });
-      responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal);
+      responseText = await settleGeminiReply(page, prompt, responseText, toolDefs, signal, answerMarker);
+      responseText = stripAnswerMarker(responseText, answerMarker);
 
       if (hasTools) {
         const toolResponse = await buildToolModeResponse(

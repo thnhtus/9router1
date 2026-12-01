@@ -17,6 +17,18 @@ function currentModelIds() {
     return new Set((registry.models || []).map((m) => m.id));
 }
 
+// A DB stamped at an older version may predate a table this migration reads
+// (e.g. the legacy v1 fixture that only has _meta + apiKeys); the additive
+// schema sync runs after the migration chain, so guard every read.
+function tableExists(db, name) {
+    try {
+        db.get(`SELECT 1 FROM ${name} LIMIT 1`);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export default {
     version: 3,
     name: "gemini-web-model-ids",
@@ -26,9 +38,9 @@ export default {
 
         // 1. Drop phantom custom models for this provider (unknown ids only —
         //    a user-added alias that still resolves is left alone).
-        const rows = db.all(
-            `SELECT key, value FROM kv WHERE scope = 'customModels'`,
-        );
+        const rows = tableExists(db, "kv")
+            ? db.all(`SELECT key, value FROM kv WHERE scope = 'customModels'`)
+            : [];
         for (const row of rows) {
             const entry = parseJson(row.value);
             if (!entry || entry.providerAlias !== PROVIDER) continue;
@@ -39,10 +51,12 @@ export default {
         }
 
         // 2. Drop modelLock_* keys naming an id that is no longer advertised.
-        const conns = db.all(
-            `SELECT id, data FROM providerConnections WHERE provider = ?`,
-            [PROVIDER],
-        );
+        const conns = tableExists(db, "providerConnections")
+            ? db.all(
+                  `SELECT id, data FROM providerConnections WHERE provider = ?`,
+                  [PROVIDER],
+              )
+            : [];
         for (const conn of conns) {
             const data = parseJson(conn.data);
             if (!data) continue;

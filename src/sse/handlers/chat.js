@@ -589,8 +589,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         if (sessionId) scheduleSessionEval(sessionId, { ownerType: "agent", ownerId: memoryOwnerIdFromKey(apiKey) || apiKey });
       }
       // Web-mirror providers can answer a long system prompt with "it looks like you
-      // pasted…"; that reply is dropped and the next account is asked instead.
-      const confused = await settleConfusedReply({ result, provider, credentials, exclude: excludeConnectionIds, state: confusedState, log });
+      // pasted…"; that reply is dropped and the next account is asked instead. `hasTools`
+      // tightens it: when the request carried tools, a "I have no bash tool" reply is false
+      // on its face and is dropped even without the follow-up "paste it here" half.
+      const confused = await settleConfusedReply({
+        result,
+        provider,
+        credentials,
+        exclude: excludeConnectionIds,
+        state: confusedState,
+        log,
+        hasTools: Array.isArray(body?.tools) && body.tools.length > 0,
+      });
       if (confused.retry) continue;
       result.response = confused.response;
 

@@ -31,7 +31,7 @@ import {
 // const VISIBLE_MEDIA_KINDS = ["embedding", "image", "imageToText", "tts", "stt", "webSearch", "webFetch", "video", "music"];
 const VISIBLE_MEDIA_KINDS = ["embedding", "systemone"]; // only kinds with real traffic; image/video/tts/stt/web hidden
 // Combined entry: webSearch + webFetch share one page at /dashboard/media-providers/web (Hidden — no web search/fetch traffic)
-// const COMBINED_WEB_ITEM = { id: "web", label: "Web Fetch & Search", icon: "travel_explore", href: "/dashboard/media-providers/web" };
+const COMBINED_WEB_ITEM = { id: "web", label: "Web Fetch & Search", icon: "travel_explore", href: "/dashboard/media-providers/web" };
 
 // Unlayered `.material-symbols-outlined { font-size:24px }` in globals.css outranks Tailwind utilities, hence `!`.
 const ICON = "material-symbols-outlined text-[18px]! leading-none";
@@ -170,7 +170,7 @@ export default function Sidebar() {
   const mediaActive = pathname.startsWith("/dashboard/media-providers");
   const mediaItems = [
     ...MEDIA_PROVIDER_KINDS.filter((k) => VISIBLE_MEDIA_KINDS.includes(k.id)).map((k) => ({ ...k, href: `/dashboard/media-providers/${k.id}` })),
-    // COMBINED_WEB_ITEM, // Hidden — no web search/fetch traffic
+    COMBINED_WEB_ITEM,
   ];
 
   return (

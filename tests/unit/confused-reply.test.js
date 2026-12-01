@@ -4,6 +4,7 @@ import {
   isLeakedToolMarkupText,
   isNonAnswerReplyText,
   isRetryableWebReplyText,
+  isUnmarkedToolReplyText,
   inspectConfusedReply,
   settleConfusedReply,
   WEB_MIRROR_PROVIDERS,
@@ -396,5 +397,138 @@ describe("isNonAnswerReplyText", () => {
   it("is retried by the web-mirror guard", () => {
     expect(isRetryableWebReplyText(LIVE_NO_ACCESS_VI)).toBe(true);
     expect(isRetryableWebReplyText(LIVE_NO_CONTEXT_VI)).toBe(true);
+  });
+});
+
+// Live 2026-12-01: gemini-web answered an agentic task by naming the tool it lacked and
+// handing the command back to the user. 12 of these reached the client in one hour; none of
+// them matched a detector because the old patterns wanted a `truy cập|đọc|chạy` verb or a
+// follow-up "paste it here" half that these replies never include.
+describe("capability denial on a request that carried tools", () => {
+  const LIVE_NO_TERMINAL_VI =
+    "Mình không có công cụ thực thi lệnh terminal (bash) hay kết nối trực tiếp tới repository " +
+    "local của bạn trong môi trường này để tự chuyển nhánh và git pull.\n\n Bạn có thể chạy " +
+    "trực tiếp trong terminal của dự án:\n\n ```\ngit checkout develop && git pull origin develop\n``` ";
+
+  const LIVE_ONLY_BUILTIN_TOOLS_VI =
+    "Trong môi trường hiện tại, mình chỉ có các công cụ google:search, image_agent:fetch_images, " +
+    "retriever:expand_tools, và retriever:expand_skills — các tool read, bash, edit, write, " +
+    "symbol_search, v.v. được liệt kê trong đoạn [BEGIN SYSTEM INSTRUCTIONS ...] không có sẵn " +
+    "dưới dạng function declaration, nên mình không thể chạy lệnh hay đọc file trong repo.";
+
+  const LIVE_NO_BASH_EN =
+    "I still don't have a bash tool or any shell/filesystem tool declared in my environment—the";
+
+  it("flags the live Vietnamese 'no terminal tool, run it yourself' reply when tools were sent", () => {
+    expect(isNonAnswerReplyText(LIVE_NO_TERMINAL_VI, { hasTools: true })).toBe(true);
+    expect(isRetryableWebReplyText(LIVE_NO_TERMINAL_VI, { hasTools: true })).toBe(true);
+  });
+
+  it("does not flag it without tools: a plain chat reply may honestly lack a shell", () => {
+    // Same text, plain chat: the code fence counts as giving the user something to run.
+    expect(isNonAnswerReplyText(LIVE_NO_TERMINAL_VI)).toBe(false);
+  });
+
+  it("flags the model listing its own toolset as proof it cannot work", () => {
+    // The tool contract did not arrive: it enumerates google:search etc. and calls the rest
+    // "not available as function declarations". Only meaningful when tools WERE sent.
+    expect(isNonAnswerReplyText(LIVE_ONLY_BUILTIN_TOOLS_VI, { hasTools: true })).toBe(true);
+    expect(isRetryableWebReplyText(LIVE_ONLY_BUILTIN_TOOLS_VI, { hasTools: true })).toBe(true);
+  });
+
+  it("flags the English 'I still don't have a bash tool' shape when tools were sent", () => {
+    expect(isNonAnswerReplyText(LIVE_NO_BASH_EN, { hasTools: true })).toBe(true);
+  });
+
+  it("keeps a reply that reports work, even while naming a limit", () => {
+    expect(
+      isNonAnswerReplyText(
+        "Tôi không có quyền truy cập trực tiếp vào máy bạn, nhưng đã sửa xong open-sse/executors/gemini-web.js:880 và chạy lại 48 test đều pass.",
+        { hasTools: true }
+      )
+    ).toBe(false);
+    expect(
+      isNonAnswerReplyText(
+        "I don't have access to your local filesystem, but I ran the suite: 48 passed, 0 failed.",
+        { hasTools: true }
+      )
+    ).toBe(false);
+  });
+
+  it("keeps a long real answer that mentions its limits before answering", () => {
+    const long = `Tôi không có quyền truy cập vào hệ thống tệp, terminal (bash/read), hoặc các công cụ lập trình (pi) được liệt kê trong đoạn văn bản đầu tin nhắn. ${'Chi tiết migration plan A1–F1: mỗi bước đã có file đích và trạng thái riêng. '.repeat(30)}`;
+    expect(long.length).toBeGreaterThan(1200);
+    expect(isNonAnswerReplyText(long, { hasTools: true })).toBe(false);
+  });
+
+  it("drops the denial at the handler layer when the request carried tools", async () => {
+    const result = { response: jsonResponse({ choices: [{ message: { content: LIVE_NO_TERMINAL_VI } }] }) };
+    const exclude = new Set();
+    const state = { retries: 0 };
+    const out = await settleConfusedReply({
+      result,
+      provider: "gemini-web",
+      credentials: { connectionId: "c9", connectionName: "acc-9" },
+      exclude,
+      state,
+      hasTools: true,
+    });
+    expect(out.retry).toBe(true);
+    expect(exclude.has("c9")).toBe(true);
+
+    // Same reply on a tool-less request is passed through untouched.
+    const plain = await settleConfusedReply({
+      result: { response: jsonResponse({ choices: [{ message: { content: LIVE_NO_TERMINAL_VI } }] }) },
+      provider: "gemini-web",
+      credentials: { connectionId: "c9" },
+      state: { retries: 0 },
+    });
+    expect(plain.retry).toBe(false);
+  });
+});
+
+describe("unmarked tool reply (structural check)", () => {
+  const MARKER = "abc123";
+
+  it("flags a reply to a tool request that never acknowledges the contract", () => {
+    expect(isUnmarkedToolReplyText("Branch: master, 3 files modified.", { answerMarker: MARKER })).toBe(true);
+    // A fresh phrasing the phrase guards have never seen still trips the structural rule.
+    expect(
+      isUnmarkedToolReplyText(
+        "Sorry, in this window I can only read what you type — there is no command runner wired up here.",
+        { answerMarker: MARKER }
+      )
+    ).toBe(true);
+  });
+
+  it("accepts a reply that opens with the marker, however the UI rendered it", () => {
+    expect(isUnmarkedToolReplyText("#gweb-abc123\n\nBranch: master", { answerMarker: MARKER })).toBe(false);
+    expect(isUnmarkedToolReplyText("### #gweb-abc123\n\nBranch: master", { answerMarker: MARKER })).toBe(false);
+  });
+
+  it("accepts a reply that called a tool", () => {
+    expect(
+      isUnmarkedToolReplyText('<tool name="bash" nonce="abc123">\n<command>ls</command>\n</tool>', {
+        answerMarker: MARKER,
+      })
+    ).toBe(false);
+  });
+
+  it("never drops a long answer, which is content whatever its first line says", () => {
+    const long = "I could not verify the branch, so here is the review: ".repeat(120);
+    expect(long.length).toBeGreaterThan(4000);
+    expect(isUnmarkedToolReplyText(long, { answerMarker: MARKER })).toBe(false);
+  });
+
+  it("is inert when the executor has no marker in play", () => {
+    expect(isUnmarkedToolReplyText("Branch: master", { answerMarker: "" })).toBe(false);
+    expect(isRetryableWebReplyText("Branch: master", { answerMarker: "" })).toBe(false);
+  });
+});
+
+describe("flags the shell-denial phrasing family", () => {
+  it("catches a denial phrased as 'if I could call tools'", () => {
+    expect(isNonAnswerReplyText("If I could run tools I would check the repo for you.", { hasTools: true })).toBe(true);
+    expect(isNonAnswerReplyText("This chat cannot execute commands, so paste the output here.", { hasTools: true })).toBe(true);
   });
 });

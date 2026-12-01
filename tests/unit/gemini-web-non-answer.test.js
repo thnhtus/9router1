@@ -13,6 +13,12 @@ const LIVE_TOOL_DEFLECTIONS = [
   "I cannot check /Users/thanhtu1/persona/orca1 because I do not have access to your local filesystem or " +
     "shell environment (not verified). You can check modified files directly by running:\n\nBash\ngit status --short",
   "Tôi không có quyền truy cập vào file hệ thống nên không tự chạy được lệnh nào.",
+  // Live 2026-12-01, after the tool contract was stripped by the truncation clamp.
+  "I don't have a bash tool or any local filesystem/command execution tools available in this " +
+    "environment to check /Users/thanhtu1/persona/orca1 or run git status. If you paste the git " +
+    "status output here, I can tell you which files are modified.",
+  "There's no bash tool available in this conversation, so I can't check the repository. " +
+    "Could you paste the output of git status?",
 ];
 
 describe("isToolDeflectionReply", () => {
@@ -59,5 +65,34 @@ describe("isWebBoilerplateReply", () => {
     // stays a plain text reply (isToolDeflectionReply is the gated version).
     expect(isWebBoilerplateReply(LIVE_TOOL_DEFLECTIONS[0])).toBe(false);
     expect(isWebBoilerplateReply("Branch: master")).toBe(false);
+  });
+});
+
+describe("isWebBoilerplateReply with the answer marker", () => {
+  const marker = "abc123";
+
+  it("drops any reply to a tool request that skips the marker", () => {
+    // A phrasing nobody has written a regex for yet: the contract itself is the check.
+    expect(
+      isWebBoilerplateReply("Sure — but I have no way to reach a command runner from this window.", {
+        hasTools: true,
+        answerMarker: marker,
+      })
+    ).toBe(true);
+  });
+
+  it("keeps a reply that proves it received the contract", () => {
+    expect(
+      isWebBoilerplateReply("#gweb-abc123\n\nBranch: master, 3 files changed.", {
+        hasTools: true,
+        answerMarker: marker,
+      })
+    ).toBe(false);
+  });
+
+  it("stays inert when the executor has no marker in play", () => {
+    expect(isWebBoilerplateReply("Branch: master", { hasTools: true, answerMarker: "" })).toBe(false);
+    expect(isWebBoilerplateReply("Branch: master")).toBe(false);
+    expect(isWebBoilerplateReply("### Branch list\n- master", { hasTools: true, answerMarker: "" })).toBe(false);
   });
 });

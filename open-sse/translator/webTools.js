@@ -85,6 +85,57 @@ export function getToolNonce(tools) {
   return nonce;
 }
 
+/**
+ * Structural answer marker for the raw-field dialect.
+ *
+ * Every phrasing-based guard on a web mirror is a losing race: the model invents a new way
+ * to say "I have no shell" in every language and every week. So the contract asks for a
+ * sentinel as the FIRST token of every answer, and the executor checks for it instead of
+ * reading the reply: no marker + no <tool> envelope = the model never accepted the contract.
+ *
+ * The nonce lives at the markdown heading-tag position (`#gweb-<nonce>`), which renders as
+ * nothing in a code-literate chat UI, and never inside a code fence, so a reply that happens
+ * to show fresh contract text cannot satisfy it by quoting.
+ */
+export function toolAnswerMarker(nonce) {
+  return typeof nonce === "string" && nonce ? `#gweb-${nonce}` : "";
+}
+
+// Prefix run stays on ONE line: a renderer adds at most a heading sign, a bullet or bold.
+const MARKER_LINE_RE = /^[ \t]*(?:[#>*\-][ \t]*)*(?:\*\*)?[ \t]*#gweb-([a-z0-9]+)/i;
+const MARKER_ANYWHERE_RE = /(?:^|\n)[ \t]*(?:[#>*\-][ \t]*)*(?:\*\*)?[ \t]*#gweb-([a-z0-9]+)/i;
+
+/**
+ * Strip an accepted marker from the reply the client will see.
+ *
+ * Only a marker opening the reply (or a rendered variant of it: a leading Markdown heading,
+ * bold wrapper, or list bullet) is removed, plus a repeated one on the following line that a
+ * renderer split off. Anything later in the text is content and stays untouched.
+ */
+export function stripAnswerMarker(text, nonce) {
+  if (typeof text !== "string" || !text || !nonce) return text;
+  const head = text.slice(0, 400);
+  const match = MARKER_LINE_RE.exec(head);
+  if (!match || match[1].toLowerCase() !== String(nonce).toLowerCase()) return text;
+  let rest = head.slice(match[0].length) + text.slice(head.length);
+  // Undo the renderer decorations around the token only — never the reply's own styling.
+  rest = rest.replace(/^\*\*/, "");
+  rest = rest.replace(/^[ \t]*(?:\r?\n)?/, "");
+  rest = rest.replace(/^(?:[ \t]{0,3}#{1,6}[ \t]*)?/, "");
+  return rest.replace(/^\s+/, "");
+}
+
+/**
+ * True when the reply carries the marker for this nonce anywhere outside a code fence
+ * (a stream may split the head, so the check runs on whatever has arrived so far).
+ */
+export function hasAnswerMarker(text, nonce) {
+  if (typeof text !== "string" || !nonce) return false;
+  const unfenced = text.replace(/```[\s\S]*?```/g, "");
+  const match = MARKER_ANYWHERE_RE.exec(unfenced.slice(0, 200));
+  return Boolean(match) && match[1].toLowerCase() === String(nonce).toLowerCase();
+}
+
 function toRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value
@@ -484,8 +535,14 @@ export function serializeToolsToPrompt(tools, opts) {
       );
     }
     if (lines.length === 0) return "";
-    return [
+    // The contract rides at the TAIL of the prompt (prepareToolMessages appends it last),
+    // which is the only part a truncated web prompt keeps — so it must survive on its own.
+    // The parser accepts any declared field of the tool, so the per-tool "Invoke as" block is
+    // guidance, not protocol: drop it (keeping name/description/parameters) when the full
+    // contract would not fit, and drop the JSON schema too when even that is too long.
+    const head = [
       "The client application provides tools beyond your built-in ones. They are invoked via a plain-text protocol: the client parses your reply and executes the tool on the user machine. To invoke one, reply with exactly one block of this shape:",
+      `Begin every answer with this exact token on its own line: ${toolAnswerMarker(nonce)} — it proves you received this contract. Then write the answer (or the <tool> block) below it.`,
       `<tool name="<tool_name>" nonce="${nonce}">`,
       "<command>RAW TEXT, NO JSON, NO ESCAPING — quotes and newlines are fine</command>",
       "<timeout>600</timeout> (only if the tool declares it)",
@@ -493,8 +550,16 @@ export function serializeToolsToPrompt(tools, opts) {
       "Only emit the <tool> block when you actually want to call the tool; otherwise answer normally. Include the secret nonce exactly.",
       "",
       "Available tools:",
-      ...lines,
     ].join("\n");
+    const full = `${head}\n${lines.join("\n")}`;
+    const budget = Number(opts?.maxChars) > 0 ? Number(opts.maxChars) : Infinity;
+    if (full.length <= budget) return full;
+    const lean = `${head}\n${tools.map(compactLine).filter(Boolean).join("\n")}`;
+    if (lean.length <= budget) return lean;
+    // Last resort: the protocol block plus the tool names. A model that needs a field it
+    // cannot see still emits the block, and the parser accepts any declared field.
+    const namesOnly = tools.map((t) => t?.function?.name).filter(Boolean).join(", ");
+    return `${head}\n- ${namesOnly}`;
   }
 
   const lines = [];
@@ -707,11 +772,25 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
  *  injection heuristics distrust long instructions embedded in user content —
  *  so the full contract stays in the system block (trailing, see below) and the
  *  user turn only carries a short pointer back to it, naming the tools. */
-function buildToolReminder(toolPrompt) {
+/** Compact one-line tool entry: name, description, and the parameter NAMES only. */
+function compactLine(tool) {
+  const fn = tool?.function;
+  if (!fn?.name) return "";
+  const desc = typeof fn.description === "string" && fn.description ? `: ${fn.description}` : "";
+  const props = fn.parameters?.properties;
+  const params = props && typeof props === "object" ? Object.keys(props).join(", ") : "";
+  return `- ${fn.name}${desc}${params ? ` (raw fields: ${params})` : ""}`;
+}
+
+function buildToolReminder(toolPrompt, opts) {
   const names = (toolPrompt.match(/^- [^:\n]+/gm) || []).map((s) => s.slice(2).trim()).join(", ");
+  // With `contract: "separate"` the contract is not a system message but the tail of the
+  // prompt, so the reminder must not point the model at a system block it will never see.
+  const where = opts?.contract === "separate" ? "at the end of this message" : "in the system instructions";
   return (
-    "\n\n[Client protocol reminder: the client-tool contract in the system instructions " +
-    "is active in this conversation. These client tools ARE available via the <tool> " +
+    "\n\n[Client protocol reminder: the client-tool contract " +
+    where +
+    " is active in this conversation. These client tools ARE available via the <tool> " +
     "block protocol" +
     (names ? ": " + names : "") +
     ".]"
@@ -736,12 +815,11 @@ export function prepareToolMessages(bodyObj, messages, opts) {
   const requestedTools = bodyObj.tools;
   const hasTools = Array.isArray(requestedTools) && requestedTools.length > 0;
   if (!hasTools) return { hasTools: false, requestedTools, effectiveMessages: messages };
-
   const toolPrompt = serializeToolsToPrompt(requestedTools, opts);
   if (!toolPrompt) return { hasTools: true, requestedTools, effectiveMessages: messages };
 
   const effectiveMessages = [...messages];
-  const reminder = buildToolReminder(toolPrompt);
+  const reminder = buildToolReminder(toolPrompt, opts);
   for (let i = effectiveMessages.length - 1; i >= 0; i--) {
     const msg = effectiveMessages[i];
     if (msg?.role !== "user") continue;
@@ -754,6 +832,20 @@ export function prepareToolMessages(bodyObj, messages, opts) {
       };
     }
     break;
+  }
+  // `contract: "separate"` hands the contract back instead of injecting it as a system
+  // message, for a caller that can place it at the TAIL of its prompt (a web mirror whose
+  // prompt gets truncation-clamped: the tail survives, the head does not).
+  if (opts?.contract === "separate") {
+    return {
+      hasTools: true,
+      requestedTools,
+      effectiveMessages,
+      toolContract: toolPrompt,
+      // The raw dialect's contract asks for a marker token; the executor checks it to tell
+      // "did not receive the contract" apart from "answered in a phrasing I did not predict".
+      answerMarker: opts?.dialect === "raw" ? getToolNonce(requestedTools) : "",
+    };
   }
   effectiveMessages.push({ role: "system", content: toolPrompt });
   return { hasTools: true, requestedTools, effectiveMessages };
