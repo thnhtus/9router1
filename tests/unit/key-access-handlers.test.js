@@ -102,7 +102,12 @@ beforeEach(() => {
 const chat = (model, k) => handleChat(post("/v1/chat/completions", { model, stream: true, messages: [{ role: "user", content: "hi" }] }, k));
 
 describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handleChat)", () => {
-  beforeEach(() => mocks.getProviderCredentials.mockResolvedValue({ connectionId: "conn", connectionName: "mock" }));
+  beforeEach(async () => {
+    mocks.getProviderCredentials.mockResolvedValue({ connectionId: "conn", connectionName: "mock" });
+    // Health-aware combo ordering must not leak failure state between cases.
+    const { clearComboMemberHealth } = await import("open-sse/services/combo.js");
+    await clearComboMemberHealth("Main", ["openai/model-a", "openai/model-b"]);
+  });
 
   it("unrestricted key reaches the provider for the combo and models", async () => {
     for (const m of ["Main", "openai/model-b"]) {

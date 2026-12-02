@@ -25,6 +25,7 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { settleConfusedReply } from "open-sse/services/confusedReply.js";
+import { noticeTextFromBody, summarizeNotice } from "open-sse/services/responseNormalize.js";
 import { networkRouteKey, isRouteDown, markRouteDown } from "open-sse/services/accountFallback.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
@@ -352,6 +353,21 @@ async function beginChatAutoTrackIfEnabled({ request, body, modelStr, clientRawR
 
 
 /**
+ * Peek a JSON response body for a usage/allowance wall (a 2xx that is a notice
+ * instead of model output). Streams are left untouched — the client consumes them.
+ * Returns the raw notice text, or "" when the body is real output or not JSON.
+ */
+async function detectWallNotice(response) {
+  const contentType = response?.headers?.get?.("content-type") || "";
+  if (!contentType.includes("application/json")) return "";
+  try {
+    return noticeTextFromBody(await response.clone().json());
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Handle single model chat request
  */
 async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, { skipContinue = false } = {}) {
@@ -603,6 +619,26 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       });
       if (confused.retry) continue;
       result.response = confused.response;
+
+      // A 200-status body can still be a usage wall (quota / allowance / payment notice)
+      // rather than model output. That is an account-level failure: drop the account and
+      // ask the next one instead of handing the notice to the client as an answer.
+      const wallNotice = await detectWallNotice(result.response);
+      if (wallNotice) {
+        const wallSummary = summarizeNotice(wallNotice);
+        const connectionId = credentials.connectionId;
+        lastError = `[usage wall] ${wallSummary}`;
+        lastStatus = HTTP_STATUS.SERVICE_UNAVAILABLE;
+        lastHeaders = upstreamResponseHeaders(result.response?.headers);
+        if (connectionId === "noauth") {
+          log.warn("CHAT", `[${provider}/${model}] usage-wall notice on a no-auth provider: ${wallSummary}`);
+          return errorResponse(lastStatus, `[${provider}/${model}] ${lastError}`);
+        }
+        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} WALL NOTICE (${wallSummary}) → NEXT ACCOUNT`);
+        excludeConnectionIds.add(connectionId);
+        // The loop top returns lastError/lastStatus once no account is left to try.
+        continue;
+      }
 
       if (!skipContinue && chatSettings.autoContinueOnLength !== false) {
         const contOpts = {

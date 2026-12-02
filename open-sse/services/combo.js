@@ -5,6 +5,7 @@
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { ERROR_KIND } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
+import { noticeTextFromBody, summarizeNotice } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { startComboTrace } from "./comboTrace.js";
@@ -68,8 +69,9 @@ function raceSmartChoice(promise, onLate, waitMs = SMART_WAIT_MS) {
 }
 
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
-// them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
+// them untouched). For SSE, returns { outcome: "content"|"empty"|"notice", finishReason, response }
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
+// For outcome "notice" the text is the quota/allowance wall the provider answered with.
 async function peekComboResponse(result) {
   const ct = (result.headers.get("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
@@ -79,7 +81,7 @@ async function peekComboResponse(result) {
     statusText: result.statusText,
     headers: result.headers,
   });
-  return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
+  return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response, text: peeked.text };
 }
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
@@ -297,29 +299,48 @@ export async function hydrateComboFairness(comboName) {
     if (local && ((raw.seq || 0) <= local.seq || Object.keys(local.streaks || {}).length)) return; // our unsaved state is newer (incl. live streaks)
     // ponytail: streaks are per-process routing state and stay in memory — persisting them
     // polluted shared-DB consumers (tests, other sessions); fairness counts stay persisted.
-    comboFairness.set(comboName, { seq: raw.seq || 0, exploreSeq: raw.exploreSeq || 0, streaks: { ...(local?.streaks || {}) }, members: new Map(Object.entries(raw.members || {})) });
+    const members = Object.entries(raw.members || {}).map(([model, m]) => {
+      const { benchUntil, benchFails, ...rest } = m || {}; // bench is process-local routing state
+      return [model, rest];
+    });
+    comboFairness.set(comboName, { seq: raw.seq || 0, exploreSeq: raw.exploreSeq || 0, streaks: { ...(local?.streaks || {}) }, members: new Map(members) });
   } catch { /* fail open: in-memory state */ }
 }
 
 function persistFairness(comboName, s) {
-  fairnessKv.set(comboName, { seq: s.seq, exploreSeq: s.exploreSeq, members: Object.fromEntries(s.members) }).catch(() => {});
+  // benchUntil is process-local (like streaks): persisted, a bench from this instance/session
+  // would demote members in every other instance and leak across restarts for 30 minutes.
+  const members = Object.fromEntries([...s.members].map(([model, m]) => {
+    const { benchUntil, benchFails, ...rest } = m || {};
+    return [model, rest];
+  }));
+  fairnessKv.set(comboName, { seq: s.seq, exploreSeq: s.exploreSeq, members }).catch(() => {});
 }
 
 export function getComboFairness(comboName) {
   return comboFairness.get(comboName) || null;
 }
 
-/** Per-combo member health for the dashboard: { comboName: { model: { failStreak, removedAt } } }. */
+/** Per-combo member health for the dashboard: { comboName: { model: { failStreak, removedAt, benchUntil } } }. */
 export async function getComboHealthMap() {
   let persisted = {};
   try { persisted = await fairnessKv.getAll(); } catch { /* memory only */ }
   const out = {};
+  const now = Date.now();
   for (const name of new Set([...Object.keys(persisted), ...comboFairness.keys()])) {
     const members = { ...(persisted[name]?.members || {}), ...Object.fromEntries(comboFairness.get(name)?.members || []) };
     const health = {};
     for (const [model, m] of Object.entries(members)) {
-      if (!m?.failStreak && !m?.removedAt && !m?.lastError) continue;
-      health[model] = { failStreak: m.failStreak || 0, removedAt: m.removedAt || null, removedKind: m.lastDeadKind || null, lastError: m.lastError || null, lastErrorAt: m.lastErrorAt || null };
+      const benched = (m?.benchUntil || 0) > now;
+      if (!m?.failStreak && !m?.removedAt && !m?.lastError && !benched) continue;
+      health[model] = {
+        failStreak: m.failStreak || 0,
+        removedAt: m.removedAt || null,
+        removedKind: m.lastDeadKind || null,
+        lastError: m.lastError || null,
+        lastErrorAt: m.lastErrorAt || null,
+        benchUntil: m.benchUntil || null,
+      };
     }
     if (Object.keys(health).length) out[name] = health;
   }
@@ -336,21 +357,83 @@ function fairnessState(comboName) {
 // Request-scoped rejections (400 validation/context) don't count: the model is reachable.
 export const COMBO_DROP_FAILS = 5;
 
-/** Record a member result. `dead` = the model itself is gone (counts toward removal). */
+// Local bench window per failure kind. Auto-drop only covers "model gone" (404); every other
+// failure is recoverable, so instead of dropping the member we send it to the back of the
+// order for a while. This is the Jev-independent backup: even with the router paused the
+// combo stops paying the first attempt of every turn to a member that just failed.
+// Dead members (kind=model) are NOT benched: they must keep failing so the existing
+// count-to-COMBO_DROP_FAILS removal still triggers and the dashboard can show the drop.
+export const COMBO_BENCH_MS = {
+  // Only faults where re-trying the same member in this turn is wasted work but the model
+  // itself is likely fine soon. MODEL is handled by the drop counter; QUOTA/CREDENTIAL are
+  // account-level and already cooled down by accountFallback (a locked member fails fast).
+  [ERROR_KIND.TRANSIENT]: 15 * 1000,
+  [ERROR_KIND.NETWORK]: 15 * 1000,
+};
+export const COMBO_BENCH_DEFAULT_MS = 30 * 1000;
+// One recoverable failure is normal traffic; only a repeat means the member is unhealthy.
+export const COMBO_BENCH_MIN_FAILS = 2;
+
+/** Bench window for a failure kind; 0 = never bench (request-scoped faults are not the member's). */
+export function benchMsFor(errKind) {
+  const ms = COMBO_BENCH_MS[errKind];
+  return ms === undefined ? 0 : ms;
+}
+
+/**
+ * Record a member result. `dead` = the model itself is gone (counts toward removal).
+ * A recoverable failure (`failed`, not `dead`) with a known kind benches the member for a
+ * kind-specific window once it repeats (COMBO_BENCH_MIN_FAILS), so ordering demotes it
+ * without Jev having to notice. One blip must not skip a member: a single 5xx is normal.
+ */
 export function markComboMember(comboName, model, failed = false, dead = failed, dropFails = COMBO_DROP_FAILS, errKind = null, errText = null) {
   const s = fairnessState(comboName);
   const m = s.members.get(model) || {};
   m.lastSeq = s.seq;
   if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; }
-  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; }
+  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
   if (errText) {
     m.lastError = String(errText).slice(0, 500);
     m.lastErrorAt = new Date().toISOString();
+  }
+  if (failed && !dead) {
+    m.benchFails = (m.benchFails || 0) + 1;
+    const benchMs = m.benchFails >= COMBO_BENCH_MIN_FAILS ? benchMsFor(errKind) : 0;
+    if (benchMs > 0) m.benchUntil = Date.now() + benchMs;
   }
   if (dead) { m.failStreak = (m.failStreak || 0) + 1; if (errKind) m.lastDeadKind = errKind; }
   s.members.set(model, m);
   persistFairness(comboName, s);
   return dropFails > 0 && m.failStreak >= dropFails ? dropComboMember(comboName, model, m) : null;
+}
+
+/** Members currently benched (recently failed), with the remaining window in ms. */
+export function getComboBench(comboName, now = Date.now()) {
+  const s = comboFairness.get(comboName);
+  const out = {};
+  if (!s) return out;
+  for (const [model, m] of s.members) if ((m?.benchUntil || 0) > now) out[model] = m.benchUntil - now;
+  return out;
+}
+
+/**
+ * Jev-independent ordering: benched members go last (never removed, so they still serve
+ * when every healthy member fails). Healthy members keep the incoming order; `keepHead`
+ * (forced lane / session sticky) stays first.
+ */
+export function benchOrdered(models, comboName, keepHead = null, now = Date.now()) {
+  const s = comboFairness.get(comboName);
+  if (!Array.isArray(models) || models.length <= 1 || !s) return models;
+  const hard = keepHead && models.includes(keepHead) ? keepHead : null;
+  const ok = [];
+  const benched = [];
+  for (const m of models) {
+    if (m === hard) continue;
+    if ((s.members.get(m)?.benchUntil || 0) > now) benched.push(m);
+    else ok.push(m);
+  }
+  if (!benched.length) return models;
+  return [...(hard ? [hard] : []), ...ok, ...benched];
 }
 
 // Serialize drops per combo: read-modify-write of combo.models must not interleave
@@ -395,7 +478,7 @@ export async function clearComboMemberHealth(comboName, models = []) {
   let changed = false;
   for (const model of models) {
     const m = s.members.get(model);
-    if (m && (m.failStreak || m.removedAt || m.lastDeadKind)) { m.failStreak = 0; delete m.removedAt; delete m.lastDeadKind; changed = true; }
+    if (m && (m.failStreak || m.removedAt || m.lastDeadKind || m.benchUntil || m.benchFails)) { m.failStreak = 0; delete m.removedAt; delete m.lastDeadKind; delete m.benchUntil; delete m.benchFails; changed = true; }
   }
   if (changed) persistFairness(comboName, s);
 }
@@ -765,9 +848,18 @@ export async function handleComboChat({
   // forced/sticky model stays first so lane overrides and prompt cache hold.
   // Per-turn: Jev's pick becomes the soft head (stays first unless stale exploration).
   if (health) await hydrateComboFairness(comboName); // failStreak must survive restarts
+  const head = forceModel && models.includes(forceModel) ? forceModel : activeStickyModel;
   if (fair) {
-    const head = forceModel && models.includes(forceModel) ? forceModel : activeStickyModel;
     rotatedModels = fairnessOrdered(rotatedModels, comboName, head, jevPick);
+  } else if (health) {
+    // Backup path: fairness only runs with shuffle on, so without it a member that just
+    // failed (e.g. Jev is paused and nothing reorders) keeps leading every turn and burns
+    // the first attempt each time. Bench it to the back instead — no Jev needed.
+    const before = rotatedModels;
+    rotatedModels = benchOrdered(rotatedModels, comboName, head || jevPick);
+    if (rotatedModels[0] !== before[0]) {
+      log.info("COMBO", `backup health order (no shuffle/Jev): benched members moved back → ${rotatedModels[0]}`);
+    }
   }
 
   // A model may answer at most HEAD_STREAK_MAX turns in a row; then reshuffle and move the
@@ -843,26 +935,44 @@ export async function handleComboChat({
           // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
           // JSON check still applies on a non-final seat.
           const isLastModel = i === rotatedModels.length - 1;
-          if (!isLastModel) {
-            const contentType = result.headers?.get?.("content-type") || "";
-            if (contentType.includes("application/json")) {
-              try {
-                const peekBody = await result.clone().json();
-                if (isZeroContentResponse(peekBody)) {
-                  log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
-                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-                    clearStickyComboSession(comboName, sessionId);
-                  }
-                  lastError = "Zero usable content";
-                  lastStatus = 200;
-                  if (health) markComboMember(comboName, modelStr, true, false, dropFails);
-                  trace.failed(i, 200, lastError);
-                  continue;
+          const contentType = result.headers?.get?.("content-type") || "";
+          // A 2xx JSON body can still be a quota/allowance wall instead of model output
+          // (e.g. Synap402). Check that first, on EVERY seat including the last: the wall
+          // must never be delivered as an answer.
+          let wallText = "";
+          if (contentType.includes("application/json")) {
+            try {
+              const peekBody = await result.clone().json();
+              const noticeText = noticeTextFromBody(peekBody);
+              if (noticeText) {
+                wallText = summarizeNotice(noticeText);
+              } else if (!isLastModel && isZeroContentResponse(peekBody)) {
+                log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
+                if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+                  clearStickyComboSession(comboName, sessionId);
                 }
-              } catch {
-                // Ignore JSON parse errors
+                lastError = "Zero usable content";
+                lastStatus = 200;
+                if (health) markComboMember(comboName, modelStr, true, false, dropFails);
+                trace.failed(i, 200, lastError);
+                continue;
               }
+            } catch {
+              // Ignore JSON parse errors
             }
+          }
+
+          if (wallText) {
+            if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+              clearStickyComboSession(comboName, sessionId);
+            }
+            log.warn("COMBO", `Model ${modelStr} returned a quota notice, falling back to next model`, { notice: wallText });
+            lastError = `Quota/allowance wall: ${wallText}`;
+            if (!lastStatus) lastStatus = 429;
+            lastKind = ERROR_KIND.QUOTA;
+            if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
+            trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
+            continue;
           }
 
           log.info("COMBO", `Model ${modelStr} succeeded`);
@@ -870,6 +980,23 @@ export async function handleComboChat({
           trace.answered(i);
           if (comboStrategy === "smart") recordComboAnswer(comboName, sessionId, modelStr);
           return continueJsonOnLength(result, { body, models: rotatedModels, from: i, handleSingleModel, log });
+        }
+
+        if (peeked.outcome === "notice") {
+          // Provider answered 200 with a quota / allowance wall streamed as content.
+          // Cancel the wall body so it is never delivered, then fail over.
+          peeked.response.body?.cancel?.().catch(() => {});
+          if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+            clearStickyComboSession(comboName, sessionId);
+          }
+          const wallText = summarizeNotice(peeked.text);
+          log.warn("COMBO", `Model ${modelStr} streamed a quota notice, falling back to next model`, { notice: wallText });
+          lastError = `Quota/allowance wall: ${wallText}`;
+          if (!lastStatus) lastStatus = 429;
+          lastKind = ERROR_KIND.QUOTA;
+          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
+          trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
+          continue;
         }
 
         if (peeked.outcome === "content") {
@@ -988,7 +1115,9 @@ export async function handleComboChat({
       // member would otherwise be evicted even though rotating through another
       // account or waiting a reset is enough to recover.
       const isDropWorthy = !requestScoped && shouldFallback && kind === ERROR_KIND.MODEL;
-      if (health) markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, isDropWorthy ? kind : null, errorText);
+      // kind always rides along (even when the member isn't drop-worthy): the bench window
+      // differs per failure class — a network blip cools off in 30s, quota/auth for minutes.
+      if (health) markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, requestScoped ? null : kind, errorText);
       trace.failed(i, result.status, errorText, kind);
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
@@ -1226,7 +1355,9 @@ const isDeadStatus = (code, text = "") => code === 404 && checkFallbackError(404
 const markPanel = (comboName, model, ok, code, dropFails, text = "") => {
   if (!comboName) return;
   const dead = !ok && isDeadStatus(code, text);
-  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : null, ok ? null : text);
+  // Bench (not drop) on the rotatable classes so a flapping panel model stops leading.
+  const kind = ok ? null : checkFallbackError(code, text).kind || null;
+  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : kind, ok ? null : text);
 };
 const errText = async (res) => {
   try { const j = await res?.clone?.().json?.(); return j?.error?.message || j?.message || ""; } catch { return ""; }

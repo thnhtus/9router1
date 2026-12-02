@@ -22,6 +22,7 @@ import { toOpenAIFinish } from "../translator/concerns/finishReason.js";
 import { FORMATS } from "../translator/formats.js";
 import { EMPTY_PEEK_DEADLINE_MS } from "../config/runtimeConfig.js";
 import { parseSSELine } from "../utils/streamHelpers.js";
+import { isNoticeOrQuotaResponse } from "./responseNormalize.js";
 
 // OpenAI chat content test. A chunk counts as content only if it carries
 // assistant output the caller can consume:
@@ -125,15 +126,27 @@ export function inspectSSELine(line) {
 // Scan the COMPLETE lines of a decoded SSE buffer and update the running decision.
 // The trailing fragment (a line still being received) is not parsed — it is returned in
 // `state.pending` for the caller to prepend to the next chunk. `sawContent` latches true.
-export function scanSSEBuffer(text, state = { sawContent: false, finishReason: null }) {
+// Delta text is accumulated into `state.text` (bounded) for notice/quota wall detection.
+export function scanSSEBuffer(text, state = { sawContent: false, finishReason: null, text: "" }) {
   const lines = text.split("\n");
   state.pending = lines.pop();
   for (const line of lines) {
     const info = inspectSSELine(line);
     if (info.content) state.sawContent = true;
     if (info.finishReason) state.finishReason = info.finishReason;
+    const deltaText = extractDeltaText(line);
+    if (deltaText) state.text = (state.text + deltaText).slice(-NOTICE_SCAN_LIMIT);
   }
   return state;
+}
+
+// Combined decision: a notice/quota wall wins over content; otherwise the original
+// content/empty rule applies.
+const NOTICE_SCAN_LIMIT = 4000;
+
+function decisionOutcome(state) {
+  if (isNoticeOrQuotaResponse(state.text || "")) return "notice";
+  return contentOutcome(state);
 }
 
 // True when a finished, content-less stream should NOT be retried because the emptiness
@@ -150,6 +163,25 @@ function contentOutcome(state) {
   return state.sawContent && !isNoRetryFinish(state.finishReason) ? "content" : "empty";
 }
 
+// Extract assistant text from an SSE line for notice detection.
+function extractDeltaText(line) {
+  try {
+    const parsed = parseSSELine(line.trimStart());
+    if (!parsed || parsed.done || typeof parsed.type === "string") return "";
+    let text = "";
+    for (const choice of parsed.choices || []) {
+      const d = choice.delta || choice.message || {};
+      if (typeof d.content === "string") text += d.content;
+      else if (Array.isArray(d.content)) {
+        for (const part of d.content) if (part.type === "text" && typeof part.text === "string") text += part.text;
+      }
+    }
+    return text;
+  } catch {
+    return "";
+  }
+}
+
 // Peek a streaming Response body: read frames until the first content frame (→ "content"),
 // the stream ends (→ "empty"), or the deadline elapses (→ "content", fail-open: never hold a
 // possibly-valid slow stream). Returns the decision, the buffered head bytes, the live reader,
@@ -159,7 +191,7 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const headChunks = [];
-  const state = { sawContent: false, finishReason: null };
+  const state = { sawContent: false, finishReason: null, text: "" };
   let textBuf = "";
 
   // Clamp: 0 / NaN / negative would otherwise disable the timeout and let a stalled-but-open
@@ -196,8 +228,13 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
     textBuf += decoder.decode(value, { stream: true });
     scanSSEBuffer(textBuf, state);
     textBuf = state.pending; // only the not-yet-complete line carries over
+    // A quota / allowance / entitlement wall is NOT real model output — treat it as its own
+    // outcome so the combo fails over instead of delivering the notice as an answer.
+    if (isNoticeOrQuotaResponse(state.text || "")) {
+      return settle({ outcome: "notice", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
+    }
     if (state.sawContent && state.finishReason) {
-      return settle({ outcome: contentOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      return settle({ outcome: decisionOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
     }
     if (state.sawContent) {
       return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
