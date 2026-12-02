@@ -103,6 +103,23 @@ describe("criterion 4 — RSA decrypt works", () => {
     );
   });
 
+  it("rejects plaintext that is not a printable-ASCII token", () => {
+    // PKCS#1 v1.5 unpadding is not integrity-checked: even with the correct
+    // key, a payload whose decrypted text is not token-shaped must fail rather
+    // than be stored as a garbage credential.
+    const auth = createZedNativeAuthData({}, { nativeAppPort: 1 });
+    const der = Buffer.from(String(auth.publicKey), "base64url");
+    const key = crypto.createPublicKey({ key: der, format: "der", type: "pkcs1" });
+    for (const bad of ["not-\uFFFDvalid-utf8", "t\xF3ken", "has space", "tab\ttoken", ""]) {
+      const encrypted = crypto
+        .publicEncrypt({ key, padding: crypto.constants.RSA_PKCS1_PADDING }, Buffer.from(bad, "utf8"))
+        .toString("base64url");
+      expect(() => decryptZedAccessToken(encrypted, auth.privateKeyVerifier)).toThrow(
+        /Failed to decrypt Zed access token/,
+      );
+    }
+  });
+
   it("parser keeps strict validation (no weakened acceptance)", () => {
     expect(() => parseZedCallbackPayload("")).toThrow();
     expect(() => parseZedCallbackPayload("http://127.0.0.1:1/")).toThrow(

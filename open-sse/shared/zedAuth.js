@@ -137,40 +137,58 @@ export function parseZedCallbackPayload(input) {
   return { userId: String(userId), encryptedAccessToken: String(encryptedAccessToken) };
 }
 
+/**
+ * A real Zed access token is printable ASCII with no whitespace or control
+ * bytes. Anything else is the output of a successful-looking wrong-key
+ * decrypt, never a credential.
+ */
+const ZED_TOKEN_PATTERN = /^[\x21-\x7E]+$/;
+
 /** Decrypt the RSA-encrypted access token using the stored private key. */
 export function decryptZedAccessToken(encryptedAccessToken, privateKeyVerifier) {
   const privateKey = decodeZedPrivateKeyVerifier(privateKeyVerifier);
   const encrypted = Buffer.from(String(encryptedAccessToken), "base64url");
-  const fail = (oaepError) => {
-    const message = oaepError instanceof Error ? oaepError.message : String(oaepError);
+  const fail = (error) => {
+    const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to decrypt Zed access token: ${message}`);
   };
+  const tokenOrNull = (buf) => {
+    const text = buf.toString("utf8");
+    return ZED_TOKEN_PATTERN.test(text) ? text : null;
+  };
+
+  let oaepError = null;
   try {
-    return crypto
-      .privateDecrypt(
+    const token = tokenOrNull(
+      crypto.privateDecrypt(
         { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
         encrypted,
-      )
-      .toString("utf8");
-  } catch (oaepError) {
-    try {
-      const text = crypto
-        .privateDecrypt(
-          { key: privateKey, padding: crypto.constants.RSA_PKCS1_PADDING },
-          encrypted,
-        )
-        .toString("utf8");
-      // PKCS#1 v1.5 unpadding is not integrity-checked: a wrong-key decrypt
-      // can "succeed" with garbage bytes instead of throwing. Replacement
-      // characters prove the output is not the real UTF-8 token — fail loudly
-      // rather than storing garbage as a credential.
-      if (text.includes("�")) fail(oaepError);
-      return text;
-    } catch (err) {
-      if (err.message.startsWith("Failed to decrypt Zed access token")) throw err;
-      fail(oaepError);
-    }
+      ),
+    );
+    if (token) return token;
+    oaepError = new Error("decrypted token is not printable ASCII");
+  } catch (error) {
+    oaepError = error;
   }
+
+  // Fallback for peers that encrypt with PKCS#1 v1.5. Its unpadding is not
+  // integrity-checked, so a wrong-key decrypt can "succeed" with garbage
+  // bytes: earlier this only rejected bytes that were not valid UTF-8, which
+  // let garbage through as a credential (a wrong-key callback completed the
+  // login instead of erroring — flaky by luck). The printable-ASCII check
+  // above rejects those regardless of how the bytes decode.
+  try {
+    const token = tokenOrNull(
+      crypto.privateDecrypt(
+        { key: privateKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+        encrypted,
+      ),
+    );
+    if (token) return token;
+  } catch {
+    // The OAEP failure explains the real cause; report that one.
+  }
+  fail(oaepError);
 }
 
 export function buildZedUserAuthHeader(credentials) {

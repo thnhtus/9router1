@@ -117,6 +117,17 @@ export async function getProviderConnectionById(id) {
 // MAX(priority)+1, which sorts after every existing row, so the order is
 // identical with or without the rewrite. Skipping it there is what makes
 // import O(1) per key instead of O(pool) — see createProviderConnection.
+// updatedAt orders ties in reorderInTx, and a plain Date.now() has millisecond
+// resolution: two writes in the same millisecond tie, the stable sort keeps the
+// old DB order, and an explicit "move to priority 1" can silently lose. Bump
+// past the last stamp so updatedAt is strictly increasing within this process.
+let lastStampMs = 0;
+function nextTimestamp() {
+  const ms = Date.now();
+  lastStampMs = ms > lastStampMs ? ms : lastStampMs + 1;
+  return new Date(lastStampMs).toISOString();
+}
+
 function reorderInTx(db, providerId) {
   const list = db.all(`SELECT * FROM providerConnections WHERE provider = ?`, [providerId]).map(rowToConn);
   list.sort((a, b) => {
@@ -134,7 +145,7 @@ function reorderInTx(db, providerId) {
 
 export async function createProviderConnection(data) {
   const db = await getAdapter();
-  const now = new Date().toISOString();
+  const now = nextTimestamp();
   let result;
 
   db.transaction(() => {
@@ -278,7 +289,7 @@ export async function updateProviderConnection(id, data) {
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
     const normalized = resetHealthStateOnActivation(existing, data);
-    const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+    const merged = { ...existing, ...normalized, updatedAt: nextTimestamp() };
     upsert(db, merged);
     if (data.priority !== undefined) reorderInTx(db, existing.provider);
     result = merged;
