@@ -25,7 +25,7 @@ const nextConfig = {
   // plugins by dynamic require, neither of which survives bundling.
   // wreq-js resolves its rust native binding by relative require paths from its own
   // package dir — bundling breaks those paths ("Failed to load native module").
-  serverExternalPackages: ["better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@aws-sdk/credential-providers", "wreq-js", "@langchain/langgraph", "@langchain/langgraph-checkpoint-sqlite", "@langchain/core", "zod"],
+  serverExternalPackages: ["better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@aws-sdk/credential-providers", "wreq-js", "@langchain/langgraph", "@langchain/langgraph-checkpoint-sqlite", "@langchain/core", "zod", "@modelcontextprotocol/sdk"],
   turbopack: {
     root: tracingRoot
   },
@@ -94,6 +94,14 @@ const nextConfig = {
       {
         source: "/v1beta",
         destination: "/api/v1beta"
+      },
+      {
+        source: "/mcp/:profile",
+        destination: "/api/mcp-gateway/:profile"
+      },
+      {
+        source: "/mcp",
+        destination: "/api/mcp-gateway/default"
       },
       {
         source: "/v1/:path*",

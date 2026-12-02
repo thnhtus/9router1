@@ -55,6 +55,7 @@ const navItems = [
   // { href: "/dashboard/pxpipe", label: "PXPIPE", icon: "image" },
   { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
   { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
+  { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
   // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
   // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
   // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden

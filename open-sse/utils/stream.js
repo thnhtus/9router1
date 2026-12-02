@@ -10,6 +10,7 @@ import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatInco
 import { dbg, isDebugEnabled } from "./debugLog.js";
 import { collectMcpCalls } from "./mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
+import { createFinalAnswerStripper } from "../services/responseNormalize.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -135,6 +136,19 @@ export function createSSEStream(options = {}) {
   let completionFlushTimer = null;
   const mcpSeen = new Set();
   const mcpCalls = new Map();
+  // Strip <final_answer> envelopes even when tags are split across SSE chunks.
+  const faStripper = createFinalAnswerStripper();
+  const stripText = (value) => (typeof value === "string" ? faStripper.push(value) : value);
+  const flushFaTail = () => {
+    const tail = faStripper.flush();
+    if (!tail) return [];
+    if (mode === STREAM_MODE.PASSTHROUGH) {
+      const item = { choices: [{ delta: { content: tail } }] };
+      return [{ item, output: `data: ${JSON.stringify(item)}\n\n` }];
+    }
+    const item = { choices: [{ delta: { content: tail }, finish_reason: null }] };
+    return [{ item, output: formatSSE(item, sourceFormat) }];
+  };
 
   // Lane quirk: upstream streams thinking under the OpenRouter aliases
   // (`reasoning` / `reasoning_details[]`) instead of reasoning_content — OpenCode
@@ -310,6 +324,20 @@ export function createSSEStream(options = {}) {
                 }
               }
 
+              // Strip <final_answer> envelope fragments from OpenAI-shaped passthrough.
+              if (parsed?.choices) {
+                for (const choice of parsed.choices) {
+                  if (choice?.delta && typeof choice.delta.content === "string") {
+                    const stripped = stripText(choice.delta.content);
+                    if (stripped !== choice.delta.content) { choice.delta.content = stripped; fieldsInjected = true; }
+                  }
+                  if (choice?.message && typeof choice.message.content === "string") {
+                    const stripped = stripText(choice.message.content);
+                    if (stripped !== choice.message.content) { choice.message.content = stripped; fieldsInjected = true; }
+                  }
+                }
+              }
+
               if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
                 continue;
               }
@@ -418,6 +446,21 @@ export function createSSEStream(options = {}) {
           streamDoneSent = true;
           if (keepsOpenAIResponsesFormat) openAIResponsesDoneSent = true;
           continue;
+        }
+
+        // Strip <final_answer> envelope fragments from upstream text before
+        // accumulation and translation, so neither raw XML nor the envelope is stored.
+        if (typeof parsed.delta?.text === "string") parsed.delta.text = stripText(parsed.delta.text);
+        if (parsed.choices) {
+          for (const choice of parsed.choices) {
+            if (typeof choice?.delta?.content === "string") choice.delta.content = stripText(choice.delta.content);
+            if (typeof choice?.message?.content === "string") choice.message.content = stripText(choice.message.content);
+          }
+        }
+        if (parsed.candidates?.[0]?.content?.parts) {
+          for (const part of parsed.candidates[0].content.parts) {
+            if (typeof part?.text === "string" && part.thought !== true) part.text = stripText(part.text);
+          }
         }
 
         // Claude format - content
@@ -551,6 +594,10 @@ export function createSSEStream(options = {}) {
           // Without it they can hang until timeout and trigger failover.
           // Gemini-family clients (Antigravity, Vertex, Gemini) reject this sentinel with 400 syntax errors.
           const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex";
+          for (const tail of flushFaTail()) {
+            reqLogger?.appendConvertedChunk?.(tail.output);
+            controller.enqueue(sharedEncoder.encode(tail.output));
+          }
           if (!streamDoneSent && !isGeminiFamily) {
             const doneOutput = "data: [DONE]\n\n";
             reqLogger?.appendConvertedChunk?.(doneOutput);
@@ -595,6 +642,11 @@ export function createSSEStream(options = {}) {
               }
             }
           }
+        }
+
+        for (const tail of flushFaTail()) {
+          reqLogger?.appendConvertedChunk?.(tail.output);
+          controller.enqueue(sharedEncoder.encode(tail.output));
         }
 
         const flushed = translateResponse(targetFormat, sourceFormat, null, state);

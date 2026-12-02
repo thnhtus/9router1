@@ -25,7 +25,8 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { settleConfusedReply } from "open-sse/services/confusedReply.js";
-import { noticeTextFromBody, summarizeNotice } from "open-sse/services/responseNormalize.js";
+import { noticeTextFromBody, summarizeNotice, noticeResetMs } from "open-sse/services/responseNormalize.js";
+import { peekStreamForContent, reconstructStream } from "open-sse/services/emptyFailover.js";
 import { networkRouteKey, isRouteDown, markRouteDown } from "open-sse/services/accountFallback.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
@@ -352,19 +353,52 @@ async function beginChatAutoTrackIfEnabled({ request, body, modelStr, clientRawR
 }
 
 
+// A wall notice is short prose (the Synap402 block is ~350 chars, quota walls are typically
+// under ~1200 chars). Peek holds the commit until the accumulated text reaches this many chars
+// or the stream finishes — long enough to judge a notice, short enough to not hold genuine output.
+const WALL_PEEK_MIN_CHARS = 200;
+
 /**
- * Peek a JSON response body for a usage/allowance wall (a 2xx that is a notice
- * instead of model output). Streams are left untouched — the client consumes them.
- * Returns the raw notice text, or "" when the body is real output or not JSON.
+ * Peek a 2xx response for a usage/allowance wall (a notice instead of model output).
+ *
+ * JSON bodies are inspected in place (clone + parse). SSE streams are peeked to their first
+ * frames: a stream that starts with a wall is cancelled and reported as a notice; a stream with
+ * real output is returned rebuilt from the buffered head, so the client still receives every
+ * byte and framing.
+ *
+ * @returns {Promise<{notice: string, response: Response}>} notice text ("" when the body is real output)
  */
 async function detectWallNotice(response) {
   const contentType = response?.headers?.get?.("content-type") || "";
-  if (!contentType.includes("application/json")) return "";
-  try {
-    return noticeTextFromBody(await response.clone().json());
-  } catch {
-    return "";
+
+  if (contentType.includes("application/json")) {
+    try {
+      const notice = noticeTextFromBody(await response.clone().json());
+      return { notice, response };
+    } catch {
+      return { notice: "", response };
+    }
   }
+
+  // Streams: only inspect bodies we can hand back. `bodyUsed` means someone already read it.
+  if (!contentType.includes("text/event-stream") || !response?.body || response.bodyUsed) {
+    return { notice: "", response };
+  }
+
+  const peeked = await peekStreamForContent(response.body, { minNoticeChars: WALL_PEEK_MIN_CHARS });
+  if (peeked.outcome === "notice" && peeked.text) {
+    try { peeked.reader?.cancel?.(); } catch { /* already closed */ }
+    return { notice: peeked.text, response };
+  }
+  const replayBody = reconstructStream(peeked.head, peeked.reader, peeked.pendingRead);
+  return {
+    notice: "",
+    response: new Response(replayBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+  };
 }
 
 /**
@@ -621,21 +655,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       result.response = confused.response;
 
       // A 200-status body can still be a usage wall (quota / allowance / payment notice)
-      // rather than model output. That is an account-level failure: drop the account and
-      // ask the next one instead of handing the notice to the client as an answer.
-      const wallNotice = await detectWallNotice(result.response);
-      if (wallNotice) {
-        const wallSummary = summarizeNotice(wallNotice);
+      // rather than model output — streaming or not. That is an account-level failure: drop the
+      // account and ask the next one instead of handing the notice to the client as an answer.
+      const wall = await detectWallNotice(result.response);
+      result.response = wall.response;
+      if (wall.notice) {
+        const wallSummary = summarizeNotice(wall.notice);
         const connectionId = credentials.connectionId;
         lastError = `[usage wall] ${wallSummary}`;
         lastStatus = HTTP_STATUS.SERVICE_UNAVAILABLE;
-        lastHeaders = upstreamResponseHeaders(result.response?.headers);
+        lastHeaders = upstreamResponseHeaders(wall.response?.headers);
         if (connectionId === "noauth") {
           log.warn("CHAT", `[${provider}/${model}] usage-wall notice on a no-auth provider: ${wallSummary}`);
           return errorResponse(lastStatus, `[${provider}/${model}] ${lastError}`);
         }
         log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} WALL NOTICE (${wallSummary}) → NEXT ACCOUNT`);
         excludeConnectionIds.add(connectionId);
+        // Persist the cooldown the notice itself names (e.g. "resets at 00:00 UTC") so the NEXT
+        // request skips this account until then; falls back to the standard 429 backoff.
+        markAccountUnavailable(connectionId, 429, wallSummary, provider, model, noticeResetMs(wall.notice)).catch(() => {});
         // The loop top returns lastError/lastStatus once no account is left to try.
         continue;
       }

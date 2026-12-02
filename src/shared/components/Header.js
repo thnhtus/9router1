@@ -127,6 +127,13 @@ const getPageInfo = (pathname) => {
       icon: "terminal",
       breadcrumbs: [],
     };
+  if (pathname.includes("/mcp-hub"))
+    return {
+      title: "MCP Hub",
+      description: "Centralized MCP Gateway — aggregate stdio & remote MCP servers across all harnesses",
+      icon: "cable",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/proxy-pools"))
     return {
       title: "Proxy Pools",

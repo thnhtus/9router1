@@ -37,6 +37,9 @@ const PUBLIC_API_PATHS = [
 // Keep root-level rewrites here too: middleware runs before Next.js rewrites.
 const PUBLIC_PREFIXES = ["/v1", "/v1beta", "/api/v1", "/api/v1beta", "/codex", "/responses"];
 
+// MCP Hub runtime gateway prefixes (handled by dedicated local-first / API-key gate).
+const MCP_GATEWAY_PREFIXES = ["/mcp", "/api/mcp-gateway"];
+
 // Always require JWT token regardless of requireLogin setting
 const ALWAYS_PROTECTED = [
   "/api/shutdown",
@@ -68,6 +71,7 @@ const PROTECTED_API_PATHS = [
   "/api/tags",
   "/api/cli-tools",
   "/api/mcp",
+  "/api/mcp-hub",
   "/api/translator",
   "/api/tunnel",
 ];
@@ -79,6 +83,7 @@ const LOCAL_ONLY_PATHS = [
   "/api/cli-tools/antigravity-mitm",
   "/api/knowledge-graph",
   "/api/mcp/",
+  "/api/mcp-hub",
   "/api/tunnel/tailscale-install",
   "/api/tunnel/tailscale-enable",
   "/api/tunnel/tailscale-disable",
@@ -145,6 +150,10 @@ function isPublicLlmApi(pathname) {
   return PUBLIC_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
 
+function isMcpGatewayPath(pathname) {
+  return MCP_GATEWAY_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+}
+
 function extractApiKey(request) {
   const authHeader = request.headers.get("Authorization");
   if (authHeader?.startsWith("Bearer ")) return authHeader.slice(7);
@@ -165,6 +174,30 @@ async function canAccessPublicLlmApi(request) {
   if (isLocalRequest(request)) return true;
   if (await hasValidCliToken(request)) return true;
   return await hasValidApiKey(request);
+}
+
+/**
+ * MCP Gateway security gate:
+ * - Localhost requests (verified via loopback TCP peer + no proxy + loopback Origin) are allowed
+ *   by default, unless settings.mcpHubRequireApiKeyLocal === true.
+ * - Remote requests are blocked (403) unless settings.mcpHubAllowRemote === true AND a valid
+ *   9Router API key (or CLI token) is presented.
+ */
+async function canAccessMcpGateway(request) {
+  if (await hasValidCliToken(request)) return { allowed: true };
+  const settings = await loadSettings();
+  if (isLocalRequest(request)) {
+    if (settings?.mcpHubRequireApiKeyLocal === true) {
+      if (await hasValidApiKey(request)) return { allowed: true };
+      return { allowed: false, status: 401, error: "API key required for local MCP Hub access" };
+    }
+    return { allowed: true };
+  }
+  if (settings?.mcpHubAllowRemote !== true) {
+    return { allowed: false, status: 403, error: "MCP Hub remote access is disabled (localhost only)" };
+  }
+  if (await hasValidApiKey(request)) return { allowed: true };
+  return { allowed: false, status: 401, error: "Valid API key required for remote MCP Hub access" };
 }
 
 async function canAccessLocalOnlyRoute(request) {
@@ -206,13 +239,22 @@ export { isAuthenticated };
 export const __test__ = {
   isLocalRequest,
   isPublicLlmApi,
+  isMcpGatewayPath,
   extractApiKey,
   canAccessPublicLlmApi,
+  canAccessMcpGateway,
   canAccessLocalOnlyRoute,
 };
 
 export async function proxy(request) {
   const { pathname } = request.nextUrl;
+
+  // MCP Hub runtime gateway gate (/mcp, /mcp/:profile, /api/mcp-gateway/*)
+  if (isMcpGatewayPath(pathname)) {
+    const verdict = await canAccessMcpGateway(request);
+    if (verdict.allowed) return NextResponse.next();
+    return NextResponse.json({ error: verdict.error }, { status: verdict.status });
+  }
 
   // Local-only gate for spawn-capable / host-secret routes.
   if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {

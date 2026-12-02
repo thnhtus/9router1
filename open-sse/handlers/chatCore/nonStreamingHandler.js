@@ -15,6 +15,7 @@ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { collectMcpCalls } from "../../utils/mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { normalizeFinalAnswer } from "../../services/responseNormalize.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -100,6 +101,48 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
 /**
  * Translate non-streaming response body from provider format → OpenAI format.
  */
+/**
+ * Strip `<final_answer>…</final_answer>` envelopes from a non-streaming body.
+ * Envelopes come from harness-style prompts, so the raw XML is never what a client
+ * should see. Works on the three shapes we can return: OpenAI chat.completion,
+ * Claude message, and Responses.
+ */
+function normalizeTextValue(value) {
+  if (typeof value === "string") return normalizeFinalAnswer(value);
+  if (Array.isArray(value)) {
+    return value.map((part) => (
+      part && typeof part === "object" && typeof part.text === "string"
+        ? { ...part, text: normalizeFinalAnswer(part.text) }
+        : part
+    ));
+  }
+  return value;
+}
+
+function normalizeResponseFinalAnswer(body) {
+  if (!body || typeof body !== "object") return body;
+  for (const choice of body.choices || []) {
+    const message = choice?.message;
+    if (message && typeof message === "object") {
+      if (message.content !== undefined) {
+        const next = normalizeTextValue(message.content);
+        if (next !== message.content) choice.message = { ...message, content: next };
+      }
+    }
+  }
+  if (Array.isArray(body.content)) {
+    const next = normalizeTextValue(body.content);
+    if (next !== body.content) body.content = next;
+  }
+  for (const item of body.output || []) {
+    if (Array.isArray(item?.content)) {
+      const next = normalizeTextValue(item.content);
+      if (next !== item.content) item.content = next;
+    }
+  }
+  return body;
+}
+
 export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null) {
   if (targetFormat === sourceFormat) return responseBody;
   // Provider responded in OpenAI Chat Completions shape but the client speaks
@@ -302,9 +345,13 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
-  const translatedResponse = needsTranslation(targetFormat, sourceFormat)
+  let translatedResponse = needsTranslation(targetFormat, sourceFormat)
     ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames)
     : responseBody;
+
+  // Normalize <final_answer> envelopes so clients never see raw XML tags.
+  translatedResponse = normalizeResponseFinalAnswer(translatedResponse);
+
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
   // Responses-format translation produces a `object:"response"` body with no
   // `choices`; skip the Chat-Completions-specific post-processing below for it.

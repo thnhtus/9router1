@@ -81,6 +81,19 @@ export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,
 } from "./repos/requestDetailsRepo.js";
 
+// MCP Hub servers & profiles
+export {
+  listMcpServers, getMcpServerById, getMcpServerBySlug,
+  createMcpServer, updateMcpServer, updateMcpServerRuntimeState,
+  deleteMcpServer, ensureBuiltinMemoryServer,
+} from "./repos/mcpServersRepo.js";
+
+export {
+  listMcpProfiles, getMcpProfileById, getMcpProfileBySlug,
+  ensureDefaultMcpProfile, createMcpProfile, updateMcpProfile,
+  deleteMcpProfile, removeServerFromAllProfiles,
+} from "./repos/mcpProfilesRepo.js";
+
 // Export/import full DB
 export async function exportDb() {
   const db = await getAdapter();
@@ -93,6 +106,9 @@ export async function exportDb() {
     proxyPools: db.all(`SELECT * FROM proxyPools`).map((r) => ({ ...parseJson(r.data, {}), id: r.id, isActive: r.isActive === 1, testStatus: r.testStatus, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     apiKeys: db.all(`SELECT * FROM apiKeys`).map((r) => ({ id: r.id, key: r.key, name: r.name, machineId: r.machineId, isActive: r.isActive === 1, createdAt: r.createdAt, access: keyAccessFromColumns(r.accessRestricted, r.accessAllow) })),
     combos: db.all(`SELECT * FROM combos`).map((r) => ({ id: r.id, name: r.name, kind: r.kind, models: parseJson(r.models, []), createdAt: r.createdAt, updatedAt: r.updatedAt })),
+    // Intentionally omit secretsEncrypted from DB exports so credentials never leak into backups
+    mcpServers: db.all(`SELECT id, slug, name, transport, enabled, config, toolFilter, options, createdAt, updatedAt FROM mcpServers`).map((r) => ({ id: r.id, slug: r.slug, name: r.name, transport: r.transport, enabled: r.enabled === 1, config: parseJson(r.config, {}), toolFilter: parseJson(r.toolFilter, {}), options: parseJson(r.options, {}), createdAt: r.createdAt, updatedAt: r.updatedAt })),
+    mcpProfiles: db.all(`SELECT * FROM mcpProfiles`).map((r) => ({ id: r.id, slug: r.slug, name: r.name, description: r.description || "", serverRules: parseJson(r.serverRules, []), isDefault: r.isDefault === 1, createdAt: r.createdAt, updatedAt: r.updatedAt })),
     modelAliases: {},
     customModels: [],
     mitmAlias: {},

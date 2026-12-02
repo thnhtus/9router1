@@ -179,3 +179,36 @@ export function summarizeNotice(text, max = 400) {
   if (!flat) return "provider returned a quota notice instead of an answer";
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
+
+/**
+ * Reset time named by a wall notice, in epoch ms, or null when the text carries none.
+ * A wall says when the allowance comes back ("resets at 00:00 UTC (2026-12-03T00:00:00.000Z)"),
+ * and honouring it means the account is skipped until then instead of being retried after the
+ * generic 2s quota backoff and hitting the same wall again.
+ */
+export function noticeResetMs(text, now = Date.now()) {
+  const flat = String(text || "");
+  if (!flat) return null;
+
+  // Absolute ISO timestamp anywhere in the notice.
+  const iso = flat.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z?/);
+  if (iso) {
+    const ts = Date.parse(iso[0].endsWith("Z") ? iso[0] : `${iso[0]}Z`);
+    if (Number.isFinite(ts) && ts > now) return ts;
+  }
+
+  // "resets at HH:MM UTC" with no date: the next occurrence of that wall-clock time.
+  const hhmm = flat.match(/(?:resets?|reset|renews?|available)\s+(?:at|on)?\s*(\d{1,2}):(\d{2})\s*UTC/i);
+  if (hhmm) {
+    const hours = Number(hhmm[1]);
+    const minutes = Number(hhmm[2]);
+    if (hours < 24 && minutes < 60) {
+      const d = new Date(now);
+      d.setUTCHours(hours, minutes, 0, 0);
+      let ts = d.getTime();
+      if (ts <= now) ts += 24 * 60 * 60 * 1000;
+      return ts;
+    }
+  }
+  return null;
+}

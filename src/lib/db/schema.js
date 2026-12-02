@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -377,6 +377,43 @@ export const TABLES = {
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_aa_trigger ON agentAutomations(triggerType, enabled DESC)",
       "CREATE INDEX IF NOT EXISTS idx_aa_name ON agentAutomations(name)",
+    ],
+  },
+  mcpServers: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      slug: "TEXT UNIQUE NOT NULL",
+      name: "TEXT NOT NULL",
+      transport: "TEXT NOT NULL", // stdio | http | sse | builtin
+      enabled: "INTEGER NOT NULL DEFAULT 1",
+      config: "TEXT NOT NULL DEFAULT '{}'",
+      secretsEncrypted: "TEXT",
+      toolFilter: "TEXT NOT NULL DEFAULT '{}'",
+      options: "TEXT NOT NULL DEFAULT '{}'",
+      cachedTools: "TEXT NOT NULL DEFAULT '[]'",
+      lastError: "TEXT",
+      lastConnectedAt: "TEXT",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_mcps_enabled ON mcpServers(enabled)",
+      "CREATE INDEX IF NOT EXISTS idx_mcps_transport ON mcpServers(transport)",
+    ],
+  },
+  mcpProfiles: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      slug: "TEXT UNIQUE NOT NULL",
+      name: "TEXT NOT NULL",
+      description: "TEXT",
+      serverRules: "TEXT NOT NULL DEFAULT '[]'",
+      isDefault: "INTEGER NOT NULL DEFAULT 0",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_mcpp_default ON mcpProfiles(isDefault)",
     ],
   },
 };

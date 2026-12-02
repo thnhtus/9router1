@@ -144,6 +144,12 @@ export function scanSSEBuffer(text, state = { sawContent: false, finishReason: n
 // content/empty rule applies.
 const NOTICE_SCAN_LIMIT = 4000;
 
+// Cheap pre-filter for "could this leading text still turn into a wall notice?". A wall almost
+// always names itself in its first frames ("[Synap402 notice", "free allowance", "quota
+// exceeded", "rate limit", "resets at", "not sent"). Text that carries none of these tokens is
+// committed immediately, so an ordinary answer pays NO extra latency.
+const NOTICE_HINTS = /synap|notice|allowance|quota|rate\s*limit|too\s*many\s*requests|insufficient|credit|balance|resets?\s*at|not\s+sent|upgrade|plan\b|exhaust|limit\s+(?:hit|reached)/i;
+
 function decisionOutcome(state) {
   if (isNoticeOrQuotaResponse(state.text || "")) return "notice";
   return contentOutcome(state);
@@ -163,11 +169,23 @@ function contentOutcome(state) {
   return state.sawContent && !isNoRetryFinish(state.finishReason) ? "content" : "empty";
 }
 
-// Extract assistant text from an SSE line for notice detection.
+// Extract assistant text from an SSE line for notice detection. The peek reads the
+// CLIENT-format stream, so it has to understand every format a client can speak: a wall
+// is a plain text reply in OpenAI deltas, Claude content_block deltas or Responses
+// output-text events alike.
 function extractDeltaText(line) {
   try {
     const parsed = parseSSELine(line.trimStart());
-    if (!parsed || parsed.done || typeof parsed.type === "string") return "";
+    if (!parsed || parsed.done) return "";
+    if (typeof parsed.type === "string") {
+      // Claude Messages: {type:"content_block_delta", delta:{type:"text_delta", text}}
+      if (typeof parsed.delta?.text === "string") return parsed.delta.text;
+      // OpenAI Responses: {type:"response.output_text.delta", delta:"..."}
+      if (typeof parsed.delta === "string") return parsed.delta;
+      // Responses output_text.done carries the whole text in `text`.
+      if (typeof parsed.text === "string") return parsed.text;
+      return "";
+    }
     let text = "";
     for (const choice of parsed.choices || []) {
       const d = choice.delta || choice.message || {};
@@ -187,7 +205,7 @@ function extractDeltaText(line) {
 // possibly-valid slow stream). Returns the decision, the buffered head bytes, the live reader,
 // and — if the deadline fired mid-read — the still-pending read() (`pendingRead`) so the caller
 // can resume from it WITHOUT abandoning the chunk it will deliver.
-export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS } = {}) {
+export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS, minNoticeChars = 0, noticeGraceMs = 800 } = {}) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const headChunks = [];
@@ -199,14 +217,29 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
   const validDeadline = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : EMPTY_PEEK_DEADLINE_MS;
   let timer = null;
   const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve("__deadline__"), validDeadline); });
-  const settle = (ret) => { if (timer) { clearTimeout(timer); timer = null; } return ret; };
+
+  // Grace window: once leading text LOOKS like a wall, keep reading a little longer to see the
+  // rest of the notice (a wall arrives as several frames). Bounded so a suspicious-looking real
+  // answer is never held more than `noticeGraceMs`.
+  const validGrace = Number.isFinite(noticeGraceMs) && noticeGraceMs > 0 ? noticeGraceMs : 0;
+  let graceTimer = null;
+  let grace = null;
+  const startGrace = () => {
+    if (grace || !validGrace) return;
+    grace = new Promise((resolve) => { graceTimer = setTimeout(() => resolve("__grace__"), validGrace); });
+  };
+  const settle = (ret) => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    return ret;
+  };
 
   let pendingRead = null;
   while (true) {
     if (!pendingRead) pendingRead = reader.read();
     let res;
     try {
-      res = await Promise.race([pendingRead, deadline]);
+      res = await Promise.race(grace ? [pendingRead, deadline, grace] : [pendingRead, deadline]);
     } catch (err) {
       // Upstream errored mid-peek. Body is locked to this reader; hand it back so the caller
       // can reconstruct (the replay will surface the same error). The failed read is consumed.
@@ -216,13 +249,18 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
     if (res === "__deadline__") {
       // Fail-open: commit whatever we have. Hand the STILL-PENDING read to the caller so its
       // chunk is replayed, not dropped (fixes the content-dropping deadline race).
-      return settle({ outcome: "content", timedOut: true, head: headChunks, reader, pendingRead, finishReason: state.finishReason });
+      return settle({ outcome: "content", timedOut: true, head: headChunks, reader, pendingRead, finishReason: state.finishReason, text: state.text });
+    }
+    if (res === "__grace__") {
+      // Suspicious-looking leading text that never resolved into a runnable notice: commit it
+      // (fail-open) with the in-flight read handed back, same as the deadline path.
+      return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead, finishReason: state.finishReason, text: state.text });
     }
     const { done, value } = res;
     pendingRead = null;
     if (done) {
       if (textBuf) scanSSEBuffer(textBuf + "\n", state); // final line without a trailing newline
-      return settle({ outcome: contentOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      return settle({ outcome: decisionOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
     }
     headChunks.push(value);
     textBuf += decoder.decode(value, { stream: true });
@@ -234,10 +272,21 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
       return settle({ outcome: "notice", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
     }
     if (state.sawContent && state.finishReason) {
-      return settle({ outcome: decisionOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      return settle({ outcome: decisionOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
     }
     if (state.sawContent) {
-      return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+      const text = state.text || "";
+      // Ordinary answers name no quota vocabulary at all → commit on the first content frame,
+      // exactly as before this wall check existed (no added time-to-first-byte).
+      const suspicious = NOTICE_HINTS.test(text);
+      // A caller can also require a minimum amount of text before committing.
+      const longEnough = minNoticeChars > 0 ? text.length >= minNoticeChars : false;
+      if (!suspicious || longEnough) {
+        return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text });
+      }
+      // Looks like a wall so far: hold for the rest of the notice under the grace window.
+      startGrace();
+      continue;
     }
   }
 }
