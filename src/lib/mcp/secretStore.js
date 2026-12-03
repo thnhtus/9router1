@@ -137,6 +137,19 @@ export function maskSecretsForClient(secrets) {
   return { env, headers };
 }
 
+/** Scrub secrets out of MCP tool results so delegated tokens never echo back to a client. */
+export function redactToolResult(result, secrets) {
+  if (!result || typeof result !== "object" || !Array.isArray(result.content)) return result;
+  return {
+    ...result,
+    content: result.content.map((item) =>
+      item && item.type === "text" && typeof item.text === "string"
+        ? { ...item, text: redactSecretsInText(item.text, secrets) }
+        : item
+    ),
+  };
+}
+
 export function redactSecretsInText(text, secrets) {
   if (typeof text !== "string" || !text) return text || "";
   const normalized = normalizeSecretsObject(secrets);

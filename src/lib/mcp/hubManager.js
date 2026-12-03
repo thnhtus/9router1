@@ -16,19 +16,38 @@ import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { UpstreamMcpClient } from "./upstreamClient.js";
 import { resolveProfileServers, aggregateProfileTools } from "./toolNaming.js";
 import { filterToolResult } from "./outputFilter.js";
+import {
+  GET_API_TOOL,
+  RUN_CODE_TOOL,
+  buildProfileApi,
+  handleCodeModeCall,
+  invalidateApiCache,
+  isReservedToolName,
+  visibleTools,
+} from "./codeMode/index.js";
+import { normalizeCodeModeConfig } from "./codeMode/limits.js";
+import { redactSecretsInText, redactToolResult } from "./secretStore.js";
+import {
+  applyDelegatedCredential,
+  credentialCacheKey,
+  delegatedRedactionValues,
+  normalizeDelegatedAuth,
+} from "./delegatedAuth.js";
 
 const G_KEY = "__9routerMcpHub";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const IDLE_SWEEP_INTERVAL_MS = 30000;
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2h idle session expiry
 const MAX_STDIO_PROCS = Math.max(Number(process.env.MCP_HUB_MAX_STDIO_PROCS) || 20, 1);
+// Delegated tokens belong to one client; their upstream connections are disposable.
+const EPHEMERAL_CLIENT_TTL_MS = Math.max(Number(process.env.MCP_HUB_DELEGATED_TTL_MS) || 10 * 60 * 1000, 60 * 1000);
 
 function getState() {
   if (!globalThis[G_KEY]) {
     globalThis[G_KEY] = {
       bootstrapped: false,
-      clients: new Map(),         // serverId -> UpstreamMcpClient
-      connectPromises: new Map(), // serverId -> Promise<UpstreamMcpClient>
+      clients: new Map(),         // serverId | serverId#credentialHash -> UpstreamMcpClient
+      connectPromises: new Map(), // client key -> Promise<UpstreamMcpClient>
       sessions: new Map(),        // sessionId -> { id, profileSlug, createdAt, lastSeenAt, sseSend }
       sweepTimer: null,
     };
@@ -51,7 +70,14 @@ function ensureSweeperStarted() {
         }
       }
     }
-    // 2. Evict stale downstream sessions without an active SSE stream
+    // 2. Drop delegated-credential connections once their client goes quiet
+    for (const [key, entry] of state.clients.entries()) {
+      if (entry.ephemeral && entry.status !== "starting" && now - entry.lastUsedAt > EPHEMERAL_CLIENT_TTL_MS) {
+        entry.close().catch(() => {});
+        state.clients.delete(key);
+      }
+    }
+    // 3. Evict stale downstream sessions without an active SSE stream
     for (const [sid, sess] of state.sessions.entries()) {
       if (!sess.sseSend && now - sess.lastSeenAt > SESSION_TTL_MS) {
         state.sessions.delete(sid);
@@ -114,25 +140,42 @@ export function getServerLogs(serverId) {
 /**
  * Single-flight connect to an upstream MCP server.
  */
-export async function ensureConnected(serverId) {
+export async function ensureConnected(serverId, { credential = null } = {}) {
   const state = getState();
-  const existing = state.clients.get(serverId);
+
+  // A delegated token only ever reaches servers that opted in; otherwise we use the shared
+  // connection and the token stays unused.
+  let record = null;
+  let key = serverId;
+  if (credential?.token) {
+    record = await getMcpServerById(serverId, { includeSecrets: true });
+    if (!record) throw new Error(`MCP server not found: ${serverId}`);
+    if (normalizeDelegatedAuth(record.options).enabled) {
+      key = credentialCacheKey(serverId, credential);
+    }
+  }
+
+  const existing = state.clients.get(key);
   if (existing && existing.status === "connected") {
     existing.lastUsedAt = Date.now();
     return existing;
   }
-  if (state.connectPromises.has(serverId)) {
-    return state.connectPromises.get(serverId);
+  if (state.connectPromises.has(key)) {
+    return state.connectPromises.get(key);
   }
 
   const p = (async () => {
-    const record = await getMcpServerById(serverId, { includeSecrets: true });
-    if (!record) throw new Error(`MCP server not found: ${serverId}`);
-    if (record.config?.directOAuth) {
-      throw new Error(`"${record.name}" is configured as Direct OAuth and authenticates directly in each harness (not through 9Router Hub)`);
+    const base = record || await getMcpServerById(serverId, { includeSecrets: true });
+    if (!base) throw new Error(`MCP server not found: ${serverId}`);
+    if (base.config?.directOAuth) {
+      throw new Error(`"${base.name}" is configured as Direct OAuth and authenticates directly in each harness (not through 9Router Hub)`);
     }
 
-    if (record.transport === "stdio" && countRunningStdio() >= MAX_STDIO_PROCS) {
+    const withCredential = credential?.token ? applyDelegatedCredential(base, credential) : null;
+    const effectiveRecord = withCredential || base;
+    const ephemeral = Boolean(withCredential);
+
+    if (effectiveRecord.transport === "stdio" && countRunningStdio() >= MAX_STDIO_PROCS) {
       throw new Error(`Maximum concurrent stdio MCP servers (${MAX_STDIO_PROCS}) reached`);
     }
 
@@ -141,37 +184,46 @@ export async function ensureConnected(serverId) {
       await existing.close().catch(() => {});
     }
 
-    const client = new UpstreamMcpClient(record, {
+    const client = new UpstreamMcpClient(effectiveRecord, {
       onClose: () => {
         // Keep entry in map so stderrLog and status='stopped' remain inspectable
       },
       onError: (msg) => {
-        updateMcpServerRuntimeState(serverId, { lastError: msg }).catch(() => {});
+        // Ephemeral failures must not overwrite the shared server's last error.
+        if (!ephemeral) updateMcpServerRuntimeState(serverId, { lastError: msg }).catch(() => {});
       },
     });
-    state.clients.set(serverId, client);
+    client.ephemeral = ephemeral;
+    client.lastUsedAt = Date.now();
+    state.clients.set(key, client);
 
     try {
       const tools = await client.connect();
-      await updateMcpServerRuntimeState(serverId, {
-        cachedTools: tools,
-        lastError: null,
-        lastConnectedAt: new Date().toISOString(),
-      }).catch(() => {});
+      if (!ephemeral) {
+        await updateMcpServerRuntimeState(serverId, {
+          cachedTools: tools,
+          lastError: null,
+          lastConnectedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
       return client;
     } catch (err) {
-      await updateMcpServerRuntimeState(serverId, {
-        lastError: err.message,
-      }).catch(() => {});
+      if (!ephemeral) {
+        await updateMcpServerRuntimeState(serverId, {
+          lastError: err.message,
+        }).catch(() => {});
+      } else {
+        state.clients.delete(key);
+      }
       throw err;
     }
   })();
 
-  state.connectPromises.set(serverId, p);
+  state.connectPromises.set(key, p);
   try {
     return await p;
   } finally {
-    state.connectPromises.delete(serverId);
+    state.connectPromises.delete(key);
   }
 }
 
@@ -187,10 +239,11 @@ export async function startServer(serverId) {
 
 export async function stopServer(serverId) {
   const state = getState();
-  const entry = state.clients.get(serverId);
-  if (entry) {
-    await entry.close();
-    state.clients.delete(serverId);
+  for (const [key, entry] of state.clients.entries()) {
+    if (key === serverId || key.startsWith(`${serverId}#`)) {
+      await entry.close().catch(() => {});
+      state.clients.delete(key);
+    }
   }
   notifyToolsChanged();
   return { status: "stopped" };
@@ -201,6 +254,22 @@ export async function restartServer(serverId) {
   return startServer(serverId);
 }
 
+function profileSecrets(routeMap, credential = null) {
+  const values = delegatedRedactionValues(credential);
+  const seen = new Set();
+  for (const route of routeMap.values()) {
+    if (!route?.server || seen.has(route.server.id)) continue;
+    seen.add(route.server.id);
+    const secrets = route.server.secrets;
+    if (!secrets || typeof secrets !== "object") continue;
+    for (const v of Object.values(secrets)) {
+      if (typeof v === "string" && v.length >= 8) values.push(v);
+    }
+  }
+  // Secret helpers expect the { env, headers } shape.
+  return { env: {}, headers: Object.fromEntries(values.map((v, i) => [`s${i}`, v])) };
+}
+
 export async function refreshServerTools(serverId) {
   const client = await ensureConnected(serverId);
   const tools = await client.refreshTools();
@@ -209,24 +278,36 @@ export async function refreshServerTools(serverId) {
     lastError: null,
     lastConnectedAt: new Date().toISOString(),
   }).catch(() => {});
+  invalidateApiCache();
   notifyToolsChanged();
   return { tools, status: client.status };
 }
 
 // ─── Downstream Sessions & SSE Notifications ─────────────────────────────────
 
-export function createSession(profileSlug) {
+export function createSession(profileSlug, clientInfo = null, { credential = null } = {}) {
   const state = getState();
   const id = crypto.randomUUID();
   const now = Date.now();
   const sess = {
     id,
     profileSlug: profileSlug || "default",
+    clientName: clientInfo?.name ? String(clientInfo.name).slice(0, 120) : null,
     createdAt: now,
     lastSeenAt: now,
     sseSend: null,
+    // Memory only, never persisted: some upstream MCP servers require per-user delegated tokens.
+    delegatedCredential: credential || null,
   };
   state.sessions.set(id, sess);
+  return sess;
+}
+
+export function setSessionDelegatedCredential(sessionId, credential) {
+  const sess = getSession(sessionId);
+  if (!sess) return null;
+  sess.delegatedCredential = credential || null;
+  sess.lastSeenAt = Date.now();
   return sess;
 }
 
@@ -254,6 +335,7 @@ export function deleteSession(sessionId) {
 }
 
 export function notifyToolsChanged(profileSlugs = null) {
+  invalidateApiCache();
   const state = getState();
   const filterSet = Array.isArray(profileSlugs) && profileSlugs.length > 0
     ? new Set(profileSlugs)
@@ -276,7 +358,7 @@ export function notifyToolsChanged(profileSlugs = null) {
 
 // ─── Profile Aggregation & JSON-RPC Dispatch ─────────────────────────────────
 
-export async function getProfileAggregatedTools(profileSlug, { connectMissing = true } = {}) {
+export async function getProfileAggregatedTools(profileSlug, { connectMissing = true, credential = null } = {}) {
   await ensureBootstrapped();
   const profile = await getMcpProfileBySlug(profileSlug);
   if (!profile) return { profile: null, tools: [], routeMap: new Map(), errors: [] };
@@ -289,7 +371,7 @@ export async function getProfileAggregatedTools(profileSlug, { connectMissing = 
     resolved.map(async ({ server, profileToolFilter }) => {
       if (connectMissing) {
         try {
-          const client = await ensureConnected(server.id);
+          const client = await ensureConnected(server.id, { credential });
           return { server, profileToolFilter, tools: client.tools };
         } catch (err) {
           errors.push({ serverId: server.id, slug: server.slug, error: err.message });
@@ -304,6 +386,10 @@ export async function getProfileAggregatedTools(profileSlug, { connectMissing = 
   );
 
   const { tools, routeMap } = aggregateProfileTools(entries);
+  // Reserved Code Mode names must never be shadowed by an upstream tool.
+  for (const name of [...routeMap.keys()]) {
+    if (isReservedToolName(name)) routeMap.delete(name);
+  }
   return { profile, tools, routeMap, errors };
 }
 
@@ -321,7 +407,7 @@ function jsonRpcError(id, code, message, data) {
  * Process a single JSON-RPC 2.0 request/notification for a profile.
  * Returns { status, payload, newSessionId? }.
  */
-export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null } = {}) {
+export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null, credential = null } = {}) {
   await ensureBootstrapped();
 
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
@@ -346,7 +432,12 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null 
     const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
       ? requestedVersion
       : SUPPORTED_PROTOCOL_VERSIONS[0];
-    const sess = sessionId && getSession(sessionId) ? getSession(sessionId) : createSession(profile.slug);
+    let sess = sessionId ? getSession(sessionId) : null;
+    if (sess) {
+      if (credential) setSessionDelegatedCredential(sess.id, credential);
+    } else {
+      sess = createSession(profile.slug, params?.clientInfo, { credential });
+    }
 
     return {
       status: 200,
@@ -364,23 +455,25 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null 
     };
   }
 
-  if (sessionId) {
-    const sess = getSession(sessionId);
-    if (!sess) {
-      return {
-        status: 404,
-        payload: jsonRpcError(id, -32000, "MCP session expired or unknown; please re-initialize"),
-      };
-    }
+  let sess = sessionId ? getSession(sessionId) : null;
+  if (sessionId && !sess) {
+    return {
+      status: 404,
+      payload: jsonRpcError(id, -32000, "MCP session expired or unknown; please re-initialize"),
+    };
   }
+  if (sess && credential) setSessionDelegatedCredential(sess.id, credential);
+  const activeCredential = credential || sess?.delegatedCredential || null;
 
   if (method === "ping") {
     return { status: 200, payload: jsonRpcResult(id, {}) };
   }
 
   if (method === "tools/list") {
-    const { tools } = await getProfileAggregatedTools(profile.slug, { connectMissing: true });
-    return { status: 200, payload: jsonRpcResult(id, { tools }) };
+    const { tools } = await getProfileAggregatedTools(profile.slug, { connectMissing: true, credential: activeCredential });
+    const cfg = normalizeCodeModeConfig(profile.codeMode);
+    if (!cfg.enabled) return { status: 200, payload: jsonRpcResult(id, { tools }) };
+    return { status: 200, payload: jsonRpcResult(id, { tools: visibleTools(tools, cfg) }) };
   }
 
   if (method === "tools/call") {
@@ -390,7 +483,55 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null 
       return { status: 200, payload: jsonRpcError(id, -32602, "Invalid params: tool name required") };
     }
 
-    const { routeMap } = await getProfileAggregatedTools(profile.slug, { connectMissing: true });
+    const aggregated = await getProfileAggregatedTools(profile.slug, { connectMissing: true, credential: activeCredential });
+    const { routeMap, tools: profileTools } = aggregated;
+    const cfg = normalizeCodeModeConfig(profile.codeMode);
+
+    if (isReservedToolName(toolName)) {
+      const getApi = ({ server } = {}) => buildProfileApi(profile, profileTools, routeMap, { server });
+      const callToolExposed = async (exposed, callArgs) => {
+        if (isReservedToolName(exposed)) {
+          const e = new Error(`reserved tool name: ${exposed}`);
+          e.code = "TOOL_NOT_ALLOWED";
+          throw e;
+        }
+        const route = routeMap.get(exposed);
+        if (!route) {
+          const e = new Error(`tool not allowed in profile "${profile.slug}": ${exposed}`);
+          e.code = "TOOL_NOT_ALLOWED";
+          throw e;
+        }
+        const client = await ensureConnected(route.server.id, { credential: activeCredential });
+        const raw = await client.callTool(route.originalName, callArgs && typeof callArgs === "object" ? callArgs : {});
+        bumpMcpCalls(new Map([[`${route.server.slug}\n${route.originalName}`, 1]]));
+        return filterToolResult(raw, {
+          enabled: route.server.options?.smartFilterOutput !== false,
+          maxOutputChars: route.server.options?.maxOutputChars || 50000,
+        });
+      };
+      const payload = await handleCodeModeCall({
+        profile,
+        toolName,
+        args,
+        getApi,
+        callTool: callToolExposed,
+        sessionId,
+        clientName: sess?.clientName || null,
+        redact: (text) => redactSecretsInText(text, profileSecrets(routeMap, activeCredential)),
+      });
+      return { status: 200, payload: jsonRpcResult(id, payload) };
+    }
+
+    if (cfg.enabled && cfg.expose === "code_only") {
+      return {
+        status: 200,
+        payload: jsonRpcResult(id, {
+          content: [{ type: "text", text: `Profile "${profile.slug}" exposes Code Mode only. Use ${GET_API_TOOL} then ${RUN_CODE_TOOL}.` }],
+          isError: true,
+        }),
+      };
+    }
+
     const target = routeMap.get(toolName);
     if (!target) {
       return {
@@ -403,22 +544,26 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null 
     }
 
     try {
-      const client = await ensureConnected(target.server.id);
+      const client = await ensureConnected(target.server.id, { credential: activeCredential });
       const rawResult = await client.callTool(target.originalName, args);
-      const filtered = filterToolResult(rawResult, {
-        enabled: target.server.options?.smartFilterOutput !== false,
-        maxOutputChars: target.server.options?.maxOutputChars || 50000,
-      });
+      const filtered = redactToolResult(
+        filterToolResult(rawResult, {
+          enabled: target.server.options?.smartFilterOutput !== false,
+          maxOutputChars: target.server.options?.maxOutputChars || 50000,
+        }),
+        profileSecrets(routeMap, activeCredential)
+      );
 
       // Record call metric into existing mcpCallHourly table (fire-and-forget)
       bumpMcpCalls(new Map([[`${target.server.slug}\n${target.originalName}`, 1]]));
 
       return { status: 200, payload: jsonRpcResult(id, filtered) };
     } catch (err) {
+      const text = redactSecretsInText(`Upstream "${target.server.slug}" error: ${err.message}`, profileSecrets(routeMap, activeCredential));
       return {
         status: 200,
         payload: jsonRpcResult(id, {
-          content: [{ type: "text", text: `Upstream "${target.server.slug}" error: ${err.message}` }],
+          content: [{ type: "text", text }],
           isError: true,
         }),
       };

@@ -47,6 +47,7 @@ export async function POST(request) {
       name: body.name || slug,
       description: body.description || "",
       serverRules: body.serverRules || [],
+      codeMode: body.codeMode,
     });
     notifyToolsChanged([created.slug]);
     return NextResponse.json({ profile: created }, { status: 201 });

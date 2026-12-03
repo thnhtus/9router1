@@ -51,12 +51,20 @@ export function normalizeServerOptions(options) {
   const callTimeoutMs = Math.min(Math.max(Number(o.callTimeoutMs) || 60000, 1000), 300000);
   const idleTimeoutSec = Math.min(Math.max(Number(o.idleTimeoutSec) || 0, 0), 86400);
   const maxOutputChars = Math.min(Math.max(Number(o.maxOutputChars) || 50000, 2000), 500000);
+  const da = o.delegatedAuth && typeof o.delegatedAuth === "object" ? o.delegatedAuth : {};
+  const header = typeof da.header === "string" && /^[A-Za-z0-9-]{1,64}$/.test(da.header.trim())
+    ? da.header.trim()
+    : "Authorization";
+  const scheme = typeof da.scheme === "string" && /^[A-Za-z]{1,32}$/.test(da.scheme.trim())
+    ? da.scheme.trim()
+    : "Bearer";
   return {
     autoStart: Boolean(o.autoStart),
     idleTimeoutSec,
     callTimeoutMs,
     smartFilterOutput: o.smartFilterOutput !== false,
     maxOutputChars,
+    delegatedAuth: { enabled: da.enabled === true, header, scheme },
   };
 }
 

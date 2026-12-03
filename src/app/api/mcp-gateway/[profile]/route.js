@@ -12,6 +12,7 @@ import {
   ensureBootstrapped,
 } from "@/lib/mcp/hubManager.js";
 import { getMcpProfileBySlug } from "@/lib/db/repos/mcpProfilesRepo.js";
+import { readDelegatedCredential } from "@/lib/mcp/delegatedAuth.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,6 +22,8 @@ const SSE_HEARTBEAT_MS = 25000;
 export async function POST(request, { params }) {
   const { profile: profileSlug = "default" } = await params;
   const sessionId = request.headers.get("mcp-session-id") || null;
+  // Per-user delegated token (Microsoft/Graph-style servers). Kept in memory only.
+  const credential = readDelegatedCredential(request.headers);
 
   let body;
   try {
@@ -43,7 +46,7 @@ export async function POST(request, { params }) {
     const results = [];
     let newSessionId = null;
     for (const item of body) {
-      const res = await handleJsonRpcMessage(profileSlug, item, { sessionId: newSessionId || sessionId });
+      const res = await handleJsonRpcMessage(profileSlug, item, { sessionId: newSessionId || sessionId, credential });
       if (res.newSessionId) newSessionId = res.newSessionId;
       if (res.payload !== null) results.push(res.payload);
     }
@@ -56,7 +59,7 @@ export async function POST(request, { params }) {
   }
 
   // Single JSON-RPC message
-  const res = await handleJsonRpcMessage(profileSlug, body, { sessionId });
+  const res = await handleJsonRpcMessage(profileSlug, body, { sessionId, credential });
   const headers = {};
   if (res.newSessionId) headers["Mcp-Session-Id"] = res.newSessionId;
 

@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { validateSlug, normalizeToolFilter } from "./mcpServersRepo.js";
+import { normalizeCodeModeConfig } from "../../mcp/codeMode/limits.js";
 
 const TABLE = "mcpProfiles";
 const now = () => new Date().toISOString();
@@ -27,6 +28,13 @@ function normalizeServerRules(rules) {
   return out;
 }
 
+function assertCodeModeShape(value) {
+  if (value === undefined) return;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid codeMode config: must be an object");
+  }
+}
+
 function rowToProfile(row) {
   if (!row) return null;
   return {
@@ -35,6 +43,7 @@ function rowToProfile(row) {
     name: row.name,
     description: row.description || "",
     serverRules: normalizeServerRules(parseJson(row.serverRules, [])),
+    codeMode: normalizeCodeModeConfig(parseJson(row.codeMode, {})),
     isDefault: Boolean(row.isDefault),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -91,10 +100,11 @@ export async function createMcpProfile(data) {
   const id = uuidv4();
   const ts = now();
   const rules = normalizeServerRules(data.serverRules);
+  assertCodeModeShape(data.codeMode);
   db.run(
-    `INSERT INTO ${TABLE}(id, slug, name, description, serverRules, isDefault, createdAt, updatedAt)
-     VALUES(?, ?, ?, ?, ?, 0, ?, ?)`,
-    [id, slug, name, String(data.description || "").trim(), stringifyJson(rules), ts, ts]
+    `INSERT INTO ${TABLE}(id, slug, name, description, serverRules, codeMode, isDefault, createdAt, updatedAt)
+     VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    [id, slug, name, String(data.description || "").trim(), stringifyJson(rules), stringifyJson(normalizeCodeModeConfig(data.codeMode)), ts, ts]
   );
   return getMcpProfileById(id);
 }
@@ -122,9 +132,14 @@ export async function updateMcpProfile(id, data) {
     ? normalizeServerRules(data.serverRules)
     : normalizeServerRules(parseJson(existing.serverRules, []));
 
+  assertCodeModeShape(data.codeMode);
+  const nextCodeMode = data.codeMode !== undefined
+    ? normalizeCodeModeConfig(data.codeMode)
+    : normalizeCodeModeConfig(parseJson(existing.codeMode, {}));
+
   db.run(
-    `UPDATE ${TABLE} SET slug = ?, name = ?, description = ?, serverRules = ?, updatedAt = ? WHERE id = ?`,
-    [nextSlug, nextName, nextDesc, stringifyJson(nextRules), now(), id]
+    `UPDATE ${TABLE} SET slug = ?, name = ?, description = ?, serverRules = ?, codeMode = ?, updatedAt = ? WHERE id = ?`,
+    [nextSlug, nextName, nextDesc, stringifyJson(nextRules), stringifyJson(nextCodeMode), now(), id]
   );
   return getMcpProfileById(id);
 }

@@ -51,6 +51,9 @@ export default function ServerModal({
   const [idleTimeoutSec, setIdleTimeoutSec] = useState(() => Number(server?.options?.idleTimeoutSec || 0));
   const [callTimeoutMs, setCallTimeoutMs] = useState(() => Number(server?.options?.callTimeoutMs || 60000));
   const [smartFilterOutput, setSmartFilterOutput] = useState(() => (server ? server.options?.smartFilterOutput !== false : true));
+  const [delegatedAuth, setDelegatedAuth] = useState(() => Boolean(server?.options?.delegatedAuth?.enabled));
+  const [delegatedHeader, setDelegatedHeader] = useState(() => server?.options?.delegatedAuth?.header || "Authorization");
+  const [delegatedScheme, setDelegatedScheme] = useState(() => server?.options?.delegatedAuth?.scheme || "Bearer");
   const [connectNow, setConnectNow] = useState(() => !isEdit);
 
   const [secretRows, setSecretRows] = useState(() => {
@@ -143,6 +146,11 @@ export default function ServerModal({
           idleTimeoutSec: Number(idleTimeoutSec) || 0,
           callTimeoutMs: Number(callTimeoutMs) || 60000,
           smartFilterOutput,
+          delegatedAuth: {
+            enabled: delegatedAuth,
+            header: delegatedHeader.trim() || "Authorization",
+            scheme: delegatedScheme.trim() || "Bearer",
+          },
         },
         ...(hasSecretChanges ? { secrets: { [secretBucket]: secretMap } } : {}),
         ...(!isEdit ? { connectNow } : {}),
@@ -369,6 +377,25 @@ export default function ServerModal({
             description="Trim accessibility noise and truncate oversized tool responses (>50k chars)."
             size="sm"
           />
+          <Toggle
+            checked={delegatedAuth}
+            onChange={setDelegatedAuth}
+            label="Forward the client's delegated token"
+            description="Only enable for servers that need a per-user token (Microsoft Teams, mailbox settings, Graph). Clients send x-9r-upstream-auth; the hub keeps it in memory and never stores it."
+            size="sm"
+          />
+          {delegatedAuth && (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-foreground">Upstream header</label>
+                <Input value={delegatedHeader} onChange={(e) => setDelegatedHeader(e.target.value)} placeholder="Authorization" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-foreground">Scheme</label>
+                <Input value={delegatedScheme} onChange={(e) => setDelegatedScheme(e.target.value)} placeholder="Bearer" />
+              </div>
+            </div>
+          )}
           <Toggle checked={enabled} onChange={setEnabled} label="Enabled" size="sm" />
           {!isEdit && (
             <Toggle

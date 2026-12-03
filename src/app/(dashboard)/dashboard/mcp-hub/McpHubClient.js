@@ -8,6 +8,8 @@ import ImportJsonModal from "./components/ImportJsonModal";
 import AiAddServerModal from "./components/AiAddServerModal";
 import ServerDetailDrawer from "./components/ServerDetailDrawer";
 import ProfileModal from "./components/ProfileModal";
+import CodeModeModal from "./components/CodeModeModal";
+import CodeModeRunsPanel from "./components/CodeModeRunsPanel";
 import HarnessSnippets from "./components/HarnessSnippets";
 
 // Single-hue tonal ladder (primary blue) for the tool-budget breakdown bar — no rainbow hues.
@@ -90,6 +92,7 @@ export default function McpHubClient() {
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [detailTarget, setDetailTarget] = useState(null); // { serverId, tab: 'overview'|'tools'|'logs' }
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [codeModeProfile, setCodeModeProfile] = useState(null);
   const [editingProfile, setEditingProfile] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
 
@@ -598,6 +601,7 @@ export default function McpHubClient() {
             { id: "servers", label: "Servers", count: metrics.totalServers },
             { id: "profiles", label: "Profiles", count: profiles.length },
             { id: "connect", label: "Connect harnesses", count: null },
+            { id: "code-runs", label: "Code Mode runs", count: status?.codeMode?.runs24h || null },
           ].map((t) => {
             const active = tab === t.id;
             return (
@@ -1091,6 +1095,23 @@ export default function McpHubClient() {
                     </div>
                   </div>
 
+                  {/* Code Mode status */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      p.codeMode?.enabled
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500"
+                        : "border-border bg-muted/40 text-muted-foreground"
+                    }`}>
+                      <span className={`size-1.5 rounded-full ${p.codeMode?.enabled ? "bg-emerald-500" : "bg-muted-foreground/40"}`} />
+                      Code Mode {p.codeMode?.enabled ? "on" : "off"}
+                    </span>
+                    {p.codeMode?.enabled && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        {p.codeMode.expose} · {p.codeMode.sandbox}
+                      </span>
+                    )}
+                  </div>
+
                   {/* Server chips */}
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {includedServers.length === 0 ? (
@@ -1109,6 +1130,13 @@ export default function McpHubClient() {
                 </div>
 
                 <div className="mt-5 flex items-center justify-end gap-2 border-t border-border/70 pt-3">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setCodeModeProfile(p)}
+                  >
+                    Code Mode
+                  </Button>
                   <Button
                     size="sm"
                     variant="outline"
@@ -1130,11 +1158,20 @@ export default function McpHubClient() {
             );
           })}
         </section>
+      ) : tab === "code-runs" ? (
+        <CodeModeRunsPanel profiles={profiles} />
       ) : (
         <HarnessSnippets profiles={profiles} />
       )}
 
       {/* Modals */}
+      <CodeModeModal
+        key={`cm-${codeModeProfile?.id || "none"}`}
+        isOpen={!!codeModeProfile}
+        onClose={() => setCodeModeProfile(null)}
+        profile={codeModeProfile}
+        onSaved={() => loadAll({ silent: true })}
+      />
       <ServerModal
         key={`srv-${editingServer?.id || "new"}-${serverModalOpen ? "1" : "0"}`}
         isOpen={serverModalOpen}
