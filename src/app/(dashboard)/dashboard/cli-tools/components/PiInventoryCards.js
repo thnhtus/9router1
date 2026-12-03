@@ -206,6 +206,14 @@ export default function PiInventoryCards() {
 
   return (
     <>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-4 py-2.5 text-xs">
+        <span className="text-foreground">
+          Want centralized skill deduplication, GitHub installs, and profile-based sync across all harnesses?
+        </span>
+        <a href="/dashboard/skills" className="font-medium text-primary hover:underline">
+          Open Skills Hub →
+        </a>
+      </div>
       <Card padding="md" title="Pi skill auto-inject" subtitle="Adds the best-matching local SKILL.md to each request. Smart combos: Jev picks the skill." icon="auto_awesome">
         <div className="flex flex-col gap-4 text-sm">
           <div className="flex items-center justify-between gap-4">

@@ -72,21 +72,24 @@ export function recentFailures(comboName) {
   return out;
 }
 
-function cacheKey(body, models, skillOn) {
-  return createHash("sha256").update(JSON.stringify([extractPromptState(body), models, skillOn])).digest("hex");
+function cacheKey(body, models, skillOn, skillProfileSlug = "default", catalogVersion = "") {
+  return createHash("sha256")
+    .update(JSON.stringify([extractPromptState(body), models, skillOn, skillProfileSlug, catalogVersion]))
+    .digest("hex");
 }
 
 // Injects the Jev-picked skill into the request; runs on cache hits too so the skill survives TTL reuse.
 // Only a skill name from the live catalog is loaded; anything else is ignored.
 async function applySkill(opts, route) {
   if (!opts?.skillAutoInject || !opts.request) return;
-  const { skills } = await getSkillCatalog();
+  const profileSlug = opts.skillProfileSlug || "default";
+  const { skills } = await getSkillCatalog({ profileSlug });
   const picked = route?.skill && skills.some((s) => s.name === route.skill) ? route.skill : null;
   if (!picked) {
     recordSkillPick({ source: "jev", skills: [] }).catch(() => {});
     return;
   }
-  const prompt = await buildSkillPrompt([picked], { maxChars: opts.skillMaxChars || 8000 });
+  const prompt = await buildSkillPrompt([picked], { maxChars: opts.skillMaxChars || 8000, profileSlug });
   if (prompt) setSkillPrompt(opts.request, prompt);
   recordSkillPick({ source: "jev", skills: prompt ? [picked] : [] }).catch(() => {});
 }
@@ -115,7 +118,11 @@ export function isTrivialPrompt(state) {
 
 export async function resolveSmartChoice(opts) {
   if (!Array.isArray(opts?.models) || opts.models.length <= 1) return null;
-  const key = cacheKey(opts.body, opts.models, !!opts.skillAutoInject);
+  const skillProfileSlug = opts.skillProfileSlug || "default";
+  const catalogVersion = opts.skillAutoInject
+    ? (await getSkillCatalog({ profileSlug: skillProfileSlug }).catch(() => ({ version: "" }))).version
+    : "";
+  const key = cacheKey(opts.body, opts.models, !!opts.skillAutoInject, skillProfileSlug, catalogVersion);
   const hit = routeCache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
     await applySkill(opts, hit.route);
@@ -173,6 +180,7 @@ async function evaluate({
   comboName = null,
   request = null,
   skillAutoInject = false,
+  skillProfileSlug = "default",
 }, trace) {
   const targetModel = (typeof routerModel === "string" && routerModel.trim())
     ? routerModel.trim()
@@ -237,7 +245,7 @@ async function evaluate({
     // Option 4: Jev also picks the skill in the same call (no extra round trip).
     // Skipped when the client already ships its own <available_skills> catalog.
     if (skillAutoInject && request && !hasClientSkillCatalog(body)) {
-      const { skills } = await getSkillCatalog();
+      const { skills } = await getSkillCatalog({ profileSlug: skillProfileSlug });
       if (skills.length) {
         // Choice questions need `criteria` (keys are the allowed answers). Cap
         // the catalog so the payload stays small; `none` is always offered.

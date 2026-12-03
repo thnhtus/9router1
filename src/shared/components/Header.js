@@ -150,8 +150,8 @@ const getPageInfo = (pathname) => {
     };
   if (pathname.includes("/skills"))
     return {
-      title: "Agent Skills",
-      description: "Copy a link and paste to your AI to use 9Router — no install needed",
+      title: "Skills Hub",
+      description: "Centralized agent skills registry, context profiles, and harness sync",
       icon: "extension",
       breadcrumbs: [],
     };

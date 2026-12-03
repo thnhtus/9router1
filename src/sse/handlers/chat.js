@@ -206,12 +206,13 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
         const query = lastUserText(body).slice(0, 2000);
         if (query) {
           const topK = Number(settings.skillMaxSkills) || 2;
+          const skillProfileSlug = settings.skillAutoInjectProfile || "default";
           const pick = settings.skillPickMode === "embedding"
-            ? await pickSkillsEmbedding(query, { topK, threshold: Number(settings.skillMinConfidence) || 0.3 })
-            : await pickSkillsLLM({ query, request, apiKey, topK });
+            ? await pickSkillsEmbedding(query, { topK, threshold: Number(settings.skillMinConfidence) || 0.3, profileSlug: skillProfileSlug })
+            : await pickSkillsLLM({ query, request, apiKey, topK, profileSlug: skillProfileSlug });
           let injected = [];
           if (pick.names.length) {
-            const prompt = await buildSkillPrompt(pick.names, { maxChars: Number(settings.skillMaxChars) || 8000 });
+            const prompt = await buildSkillPrompt(pick.names, { maxChars: Number(settings.skillMaxChars) || 8000, profileSlug: skillProfileSlug });
             if (prompt) {
               setSkillPrompt(request, prompt);
               injected = pick.names;
@@ -303,6 +304,7 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
             log,
             request,
             skillAutoInject: !!settings.skillAutoInject,
+            skillProfileSlug: settings.skillAutoInjectProfile || "default",
             skillMaxChars: Number(settings.skillMaxChars) || 8000,
           })
         : null,
@@ -482,6 +484,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               log,
               request,
               skillAutoInject: !!chatSettings.skillAutoInject,
+              skillProfileSlug: chatSettings.skillAutoInjectProfile || "default",
               skillMaxChars: Number(chatSettings.skillMaxChars) || 8000,
             })
           : null,

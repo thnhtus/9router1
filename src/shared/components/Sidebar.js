@@ -56,6 +56,7 @@ const navItems = [
   { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
   { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
   { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
+  { href: "/dashboard/skills", label: "Skills Hub", icon: "extension" },
   // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
   // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
   // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden
@@ -70,7 +71,6 @@ const debugItems = [
 
 const systemItems = [
   // { href: "/dashboard/proxy-pools", label: "Proxy Pools", icon: "lan" }, // Hidden — unused
-  { href: "/dashboard/skills", label: "Skills", icon: "extension" },
   { href: "/dashboard/memory", label: "Agent Memory", icon: "memory" },
 ];
 

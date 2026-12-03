@@ -72,6 +72,7 @@ const PROTECTED_API_PATHS = [
   "/api/cli-tools",
   "/api/mcp",
   "/api/mcp-hub",
+  "/api/skills-hub",
   "/api/translator",
   "/api/tunnel",
 ];
@@ -84,6 +85,7 @@ const LOCAL_ONLY_PATHS = [
   "/api/knowledge-graph",
   "/api/mcp/",
   "/api/mcp-hub",
+  "/api/skills-hub",
   "/api/tunnel/tailscale-install",
   "/api/tunnel/tailscale-enable",
   "/api/tunnel/tailscale-disable",

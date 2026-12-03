@@ -1,6 +1,9 @@
 // Built-in in-process MCP adapters exposed directly through MCP Hub without network/stdio overhead.
 
 import { listMemories, getMemoryById, memoryStatus } from "@/lib/db/repos/agentMemoriesRepo.js";
+import { listHubSkills, getHubSkillBySlug } from "@/lib/db/repos/skillsHubRepo.js";
+import { getSkillProfileBySlug, resolveProfileSkills } from "@/lib/db/repos/skillProfilesRepo.js";
+import { readSkillResourceFile } from "@/lib/skillsHub/store.js";
 
 const ownerScope = (extra = {}) => ({
   ownerType: "agent",
@@ -85,6 +88,108 @@ async function callMemoryTool(name, a = {}) {
   return fail(`unknown tool: ${name}`);
 }
 
+const SKILLS_TOOLS = [
+  {
+    name: "list_skills",
+    description: "List enabled skills from 9Router Skills Hub (optionally filtered by profile or category).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        profile: { type: "string", description: "Skill profile slug (default: 'default')" },
+        category: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "search_skills",
+    description: "Search skills in 9Router Skills Hub by keyword across name, slug, description, tags, and category.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        profile: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "read_skill",
+    description: "Read SKILL.md or a bundled resource file from 9Router Skills Hub by skill slug.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string" },
+        file: { type: "string", description: "Relative file path inside the skill folder (default: SKILL.md)" },
+      },
+      required: ["slug"],
+    },
+  },
+];
+
+async function resolveAdapterSkills(profileSlug = "default") {
+  const all = await listHubSkills({ enabledOnly: true });
+  const slug = String(profileSlug || "default").trim().toLowerCase() || "default";
+  const profile = await getSkillProfileBySlug(slug);
+  if (!profile && slug !== "default") {
+    throw new Error(`Unknown skill profile: ${slug}`);
+  }
+  return resolveProfileSkills(profile, all);
+}
+
+function clampSkillLimit(val, def = 50) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return def;
+  return Math.min(Math.round(n), 200);
+}
+
+function summarizeSkill(s) {
+  return {
+    slug: s.slug,
+    name: s.name,
+    description: s.description,
+    category: s.category,
+    tags: s.tags,
+    resources: s.resources,
+  };
+}
+
+async function callSkillsTool(name, a = {}) {
+  if (name === "list_skills") {
+    const resolved = await resolveAdapterSkills(a.profile);
+    const cat = typeof a.category === "string" && a.category.trim() ? a.category.trim().toLowerCase() : null;
+    const filtered = cat ? resolved.filter((s) => String(s.category || "").toLowerCase() === cat) : resolved;
+    return ok(filtered.slice(0, clampSkillLimit(a.limit)).map(summarizeSkill));
+  }
+  if (name === "search_skills") {
+    const q = String(a.query || "").trim().toLowerCase();
+    if (!q) return fail("query is required");
+    const resolved = await resolveAdapterSkills(a.profile);
+    const matches = resolved.filter((s) => {
+      const hay = [s.slug, s.name, s.description, s.category, ...(s.tags || [])].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+    return ok(matches.slice(0, clampSkillLimit(a.limit)).map(summarizeSkill));
+  }
+  if (name === "read_skill") {
+    const slug = String(a.slug || "").trim().toLowerCase();
+    if (!slug) return fail("slug is required");
+    const skill = await getHubSkillBySlug(slug);
+    if (!skill || !skill.enabled) return fail(`skill not found or disabled: ${slug}`);
+    const file = typeof a.file === "string" && a.file.trim() ? a.file.trim() : "SKILL.md";
+    const res = await readSkillResourceFile(skill.slug, file, { maxBytes: 32_768 });
+    return ok({
+      slug: skill.slug,
+      name: skill.name,
+      file: res.file,
+      truncated: res.truncated,
+      content: res.content,
+    });
+  }
+  return fail(`unknown tool: ${name}`);
+}
+
 const ADAPTERS = {
   "9router-memory": {
     id: "9router-memory",
@@ -94,6 +199,20 @@ const ADAPTERS = {
     },
     async callTool(name, args) {
       return callMemoryTool(name, args);
+    },
+  },
+  "9router-skills": {
+    id: "9router-skills",
+    name: "9Router Skills",
+    async listTools() {
+      return SKILLS_TOOLS;
+    },
+    async callTool(name, args) {
+      try {
+        return await callSkillsTool(name, args);
+      } catch (err) {
+        return fail(err.message);
+      }
     },
   },
 };

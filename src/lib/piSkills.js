@@ -3,6 +3,7 @@
 // the injected prompt text.
 
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
@@ -10,7 +11,7 @@ import { createHash } from "node:crypto";
 const SKILL_ROOTS = [".pi/agent/skills", ".claude/skills", ".agents/skills"];
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
 
-let catalogCache = null; // { version, skills: [{ name, description, path, category }] }
+const catalogCache = new Map(); // profileSlug -> { version, skills: [{ name, description, path, category }] }
 
 // Coarse buckets for the dashboard (skills carry no category metadata, so this is
 // prefix + keyword matching on the name, falling back to the description).
@@ -71,44 +72,81 @@ export function mcpCategory(name = "", target = "") {
 }
 
 export function clearSkillCatalog() {
-  catalogCache = null;
+  catalogCache.clear();
 }
 
-export async function getSkillCatalog() {
-  if (catalogCache) return catalogCache;
-  const skills = [];
-  for (const rel of SKILL_ROOTS) {
-    const root = path.join(os.homedir(), rel);
-    let entries = [];
-    try {
-      entries = await fs.readdir(root);
-    } catch {
-      continue;
-    }
-    for (const name of entries.sort()) {
-      const full = path.join(root, name);
-      const st = await fs.stat(full).catch(() => null);
-      if (!st?.isDirectory()) continue;
-      let raw = "";
+async function loadHubCatalogSkills(profileSlug = "default") {
+  try {
+    const [{ listHubSkills }, { getSkillProfileBySlug, resolveProfileSkills }, { getSkillsStoreDir }] = await Promise.all([
+      import("@/lib/db/repos/skillsHubRepo.js"),
+      import("@/lib/db/repos/skillProfilesRepo.js"),
+      import("@/lib/skillsHub/store.js"),
+    ]);
+    const allHubSkills = await listHubSkills();
+    if (!Array.isArray(allHubSkills) || allHubSkills.length === 0) return null;
+
+    const slug = String(profileSlug || "default").trim().toLowerCase() || "default";
+    const profile = (await getSkillProfileBySlug(slug)) || (await getSkillProfileBySlug("default"));
+    const resolved = resolveProfileSkills(profile, allHubSkills);
+    const storeDir = getSkillsStoreDir();
+    const mapped = resolved
+      .map((s) => ({
+        name: s.slug,
+        description: String(s.description || "").slice(0, 200),
+        path: path.join(storeDir, s.slug),
+        category: s.category || skillCategory(s.slug, s.description || ""),
+        source: "hub",
+      }))
+      .filter((s) => fsSync.existsSync(path.join(s.path, "SKILL.md")));
+
+    return mapped.length > 0 ? mapped : null;
+  } catch {
+    // Fallback to legacy SKILL_ROOTS when DB isn't initialized (e.g. isolated unit tests)
+    return null;
+  }
+}
+
+export async function getSkillCatalog({ profileSlug = "default" } = {}) {
+  const key = String(profileSlug || "default").trim().toLowerCase() || "default";
+  if (catalogCache.has(key)) return catalogCache.get(key);
+
+  let skills = await loadHubCatalogSkills(key);
+  if (!skills) {
+    skills = [];
+    for (const rel of SKILL_ROOTS) {
+      const root = path.join(os.homedir(), rel);
+      let entries = [];
       try {
-        raw = await fs.readFile(path.join(full, "SKILL.md"), "utf-8");
+        entries = await fs.readdir(root);
       } catch {
-        raw = "";
+        continue;
       }
-      skills.push({
-        name,
-        description: frontmatterDescription(raw).slice(0, 200),
-        path: full,
-        category: skillCategory(name, frontmatterDescription(raw)),
-      });
+      for (const name of entries.sort()) {
+        const full = path.join(root, name);
+        const st = await fs.stat(full).catch(() => null);
+        if (!st?.isDirectory()) continue;
+        let raw = "";
+        try {
+          raw = await fs.readFile(path.join(full, "SKILL.md"), "utf-8");
+        } catch {
+          raw = "";
+        }
+        skills.push({
+          name,
+          description: frontmatterDescription(raw).slice(0, 200),
+          path: full,
+          category: skillCategory(name, frontmatterDescription(raw)),
+        });
+      }
     }
   }
   const version = createHash("sha256")
-    .update(skills.map((s) => s.name + s.description + s.category).join("\n"))
+    .update(key + "\n" + skills.map((s) => s.name + s.description + s.category).join("\n"))
     .digest("hex")
     .slice(0, 12);
-  catalogCache = { version, skills };
-  return catalogCache;
+  const entry = { version, skills };
+  catalogCache.set(key, entry);
+  return entry;
 }
 
 export function frontmatterDescription(raw) {
@@ -119,8 +157,8 @@ export function frontmatterDescription(raw) {
   return d.replace(/^["']|["']$/g, "").trim();
 }
 
-export async function loadSkillContent(name, maxBytes = 6000) {
-  const { skills } = await getSkillCatalog();
+export async function loadSkillContent(name, maxBytes = 6000, { profileSlug = "default" } = {}) {
+  const { skills } = await getSkillCatalog({ profileSlug });
   const s = skills.find((x) => x.name === name);
   if (!s) return null;
   let raw = "";
@@ -158,12 +196,12 @@ export function deleteSkillPrompt(request) {
   skillPrompts.delete(request);
 }
 
-export async function buildSkillPrompt(names, { maxChars = 8000 } = {}) {
+export async function buildSkillPrompt(names, { maxChars = 8000, profileSlug = "default" } = {}) {
   if (!names?.length) return "";
   const parts = [];
   let total = 0;
   for (const name of names) {
-    const content = await loadSkillContent(name);
+    const content = await loadSkillContent(name, 6000, { profileSlug });
     if (!content) continue;
     const block = `## ${name}\n\n${content}`;
     if (total + block.length > maxChars) break;
@@ -174,8 +212,8 @@ export async function buildSkillPrompt(names, { maxChars = 8000 } = {}) {
   return `Relevant skills for this task:\n\n${parts.join("\n\n---\n\n")}`;
 }
 
-export async function pickSkillsEmbedding(query, { topK = 2, threshold = 0.3 } = {}) {
-  const { version, skills } = await getSkillCatalog();
+export async function pickSkillsEmbedding(query, { topK = 2, threshold = 0.3, profileSlug = "default" } = {}) {
+  const { version, skills } = await getSkillCatalog({ profileSlug });
   if (!skills.length) return { names: [], confidence: 0, source: "embedding", catalogVersion: version };
   const { embedText } = await import("@/lib/memory/embed.js");
   const q = await embedText(query);
@@ -188,8 +226,8 @@ export async function pickSkillsEmbedding(query, { topK = 2, threshold = 0.3 } =
   return { names: picked.map((x) => x.name), confidence: picked[0]?.score || 0, source: "embedding", catalogVersion: version };
 }
 
-export async function pickSkillsLLM({ query, request, apiKey, topK = 2 }) {
-  const { version, skills } = await getSkillCatalog();
+export async function pickSkillsLLM({ query, request, apiKey, topK = 2, profileSlug = "default" }) {
+  const { version, skills } = await getSkillCatalog({ profileSlug });
   if (!skills.length) return { names: [], confidence: 0, source: "llm", catalogVersion: version };
   const catalogText = skills.map((s) => `- ${s.name}: ${s.description || "(no description)"}`).join("\n");
   const system = `You are a skill selector. Pick up to ${topK} most relevant skill names for the task. Reply ONLY with a JSON array of exact skill names, e.g. ["skill-a"]. No other text.\n\nCatalog:\n${catalogText}`;

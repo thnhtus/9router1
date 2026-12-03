@@ -416,6 +416,47 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_mcpp_default ON mcpProfiles(isDefault)",
     ],
   },
+  skillsHub: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      slug: "TEXT UNIQUE NOT NULL",
+      name: "TEXT NOT NULL",
+      description: "TEXT NOT NULL DEFAULT ''",
+      category: "TEXT NOT NULL DEFAULT 'Other'",
+      sourceType: "TEXT NOT NULL DEFAULT 'local'", // local | github | url | builtin | ai
+      sourceRef: "TEXT",
+      enabled: "INTEGER NOT NULL DEFAULT 1",
+      tags: "TEXT NOT NULL DEFAULT '[]'",
+      autoScore: "INTEGER NOT NULL DEFAULT 0",
+      autoGrade: "TEXT NOT NULL DEFAULT 'C'",
+      userRating: "INTEGER",
+      signals: "TEXT NOT NULL DEFAULT '[]'",
+      resources: "TEXT NOT NULL DEFAULT '[]'",
+      contentHash: "TEXT",
+      charCount: "INTEGER NOT NULL DEFAULT 0",
+      installedAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_sh_enabled ON skillsHub(enabled)",
+      "CREATE INDEX IF NOT EXISTS idx_sh_category ON skillsHub(category)",
+    ],
+  },
+  skillProfiles: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      slug: "TEXT UNIQUE NOT NULL",
+      name: "TEXT NOT NULL",
+      description: "TEXT",
+      skillRules: "TEXT NOT NULL DEFAULT '[]'", // [{ skillId, enabled }]
+      isDefault: "INTEGER NOT NULL DEFAULT 0",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_sp_default ON skillProfiles(isDefault)",
+    ],
+  },
 };
 
 export function buildCreateTableSql(name, def) {
