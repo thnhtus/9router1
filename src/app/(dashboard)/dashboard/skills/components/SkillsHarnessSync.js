@@ -31,7 +31,6 @@ export default function SkillsHarnessSync({
   const [mcpBusy, setMcpBusy] = useState(false);
 
   const loadHarnesses = useCallback(async () => {
-    setLoading(true);
     try {
       const res = await fetch("/api/skills-hub/harnesses", { cache: "no-store" });
       const data = await res.json();
@@ -45,7 +44,8 @@ export default function SkillsHarnessSync({
   }, []);
 
   useEffect(() => {
-    loadHarnesses();
+    // async loader: setState runs after the await, not synchronously
+    loadHarnesses(); // eslint-disable-line react-hooks/set-state-in-effect
     fetch("/api/settings", { cache: "no-store" })
       .then((r) => r.json())
       .then((d) => {
@@ -214,9 +214,14 @@ export default function SkillsHarnessSync({
                       ) : (
                         <Badge size="sm">Not detected</Badge>
                       )}
-                      {h.isSharedRoot && (
-                        <Badge variant="warning" size="sm" title="AGY, Codex, and Pi also scan ~/.agents/skills natively. Excluded from Sync All.">
-                          Opt-in only (overlap risk)
+                      {h.isCanonicalStore && (
+                        <Badge variant="success" size="sm" title="This IS the canonical store — every harness links back here.">
+                          Canonical store
+                        </Badge>
+                      )}
+                      {h.isSharedRoot && !h.isCanonicalStore && (
+                        <Badge variant="warning" size="sm" title="Other harnesses may also read this folder natively.">
+                          Shared root
                         </Badge>
                       )}
                       {h.brokenLinks?.length > 0 && (
@@ -228,9 +233,11 @@ export default function SkillsHarnessSync({
                     <div className="text-[11px] text-muted-foreground flex items-center gap-3 flex-wrap">
                       <span>Hub symlinks: <strong className="text-foreground tabular-nums">{h.managedCount}</strong></span>
                       <span>Local unmanaged: <strong className="text-foreground tabular-nums">{h.unmanagedCount}</strong></span>
-                      {h.isSharedRoot && (
-                        <span>Excluded from Sync All because AGY/Codex/Pi also read ~/.agents/skills natively.</span>
-                      )}
+                      {h.isCanonicalStore ? (
+                        <span>Canonical store: skills live here, other harnesses symlink into it.</span>
+                      ) : h.isSharedRoot ? (
+                        <span>Shared root — also scanned natively by other harnesses.</span>
+                      ) : null}
                     </div>
                   </div>
 

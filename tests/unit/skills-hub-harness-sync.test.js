@@ -76,9 +76,10 @@ describe("Skills Hub harness symlink sync engine", () => {
     expect(piRes.conflicts).toEqual([{ slug: "alpha", reason: "unmanaged_exists" }]);
     expect(fs.lstatSync(path.join(tmpHome, ".pi", "agent", "skills", "alpha")).isSymbolicLink()).toBe(false);
 
-    // agents-shared remained unsynced
+    // agents-shared is the canonical store itself: never a sync target, always "synced"
     const sharedStatus = res1.harnesses.find((h) => h.id === "agents-shared");
-    expect(sharedStatus.synced).toBe(false);
+    expect(sharedStatus.synced).toBe(true);
+    expect(sharedStatus.isCanonicalStore).toBe(true);
 
     // Re-running sync is idempotent
     const res2 = syncSkillHarnesses({

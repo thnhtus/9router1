@@ -122,6 +122,7 @@ export async function getSkillCatalog({ profileSlug = "default" } = {}) {
         continue;
       }
       for (const name of entries.sort()) {
+        if (name.startsWith(".")) continue; // hidden/backup dirs (e.g. .bak-skills-hub) are not skills
         const full = path.join(root, name);
         const st = await fs.stat(full).catch(() => null);
         if (!st?.isDirectory()) continue;
@@ -129,7 +130,7 @@ export async function getSkillCatalog({ profileSlug = "default" } = {}) {
         try {
           raw = await fs.readFile(path.join(full, "SKILL.md"), "utf-8");
         } catch {
-          raw = "";
+          continue; // no SKILL.md -> not a skill
         }
         skills.push({
           name,

@@ -1,9 +1,12 @@
-// Canonical filesystem store for Skills Hub (<DATA_DIR>/skills/<slug>/).
+// Canonical filesystem store for Skills Hub (~/.agents/skills/<slug>/).
+// Uses the agentskills.io cross-client convention so Claude Code, Codex, Pi,
+// AGY, Cursor and Hermes all discover the same folder natively.
 // Strictly enforces path and symlink confinement, computes structural scores,
 // and reconciles disk state with SQLite metadata.
 
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { parseYAML } from "confbox";
@@ -22,8 +25,24 @@ import { removeSkillFromAllProfiles } from "@/lib/db/repos/skillProfilesRepo.js"
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
 const SKIP_ENTRIES = new Set([".git", "node_modules", ".DS_Store"]);
 
+/**
+ * Shared cross-client skills root (~/.agents/skills). This is the single store
+ * every supported harness reads natively, per the agentskills.io convention.
+ */
+export function getSharedSkillsDir(homeDir) {
+  return path.join(homeDir || os.homedir(), ".agents", "skills");
+}
+
+/**
+ * Legacy per-data-dir store (<DATA_DIR>/skills) kept only for migration of
+ * existing installs. Never used as the active store anymore.
+ */
+export function getLegacySkillsStoreDir() {
+  return path.resolve(path.join(getDataDir(), "skills"));
+}
+
 export function getSkillsStoreDir() {
-  const dir = path.resolve(process.env.SKILLS_HUB_DIR || path.join(getDataDir(), "skills"));
+  const dir = path.resolve(process.env.SKILLS_HUB_DIR || getSharedSkillsDir());
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

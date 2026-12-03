@@ -3,6 +3,7 @@ import { listMcpServers } from "@/lib/db/repos/mcpServersRepo.js";
 import { ensureDefaultSkillProfile, listSkillProfiles } from "@/lib/db/repos/skillProfilesRepo.js";
 import { getSkillsStoreDir, reconcileStoreWithDb } from "@/lib/skillsHub/store.js";
 import { inspectAllSkillHarnesses } from "@/lib/skillsHub/harnessSync.js";
+import { summarizeUnimportedLocalSkills } from "@/lib/skillsHub/importer.js";
 import { findDuplicateSkills } from "@/shared/utils/skillDuplicates.js";
 import { skillPickStats } from "@/lib/skillPickStats.js";
 
@@ -12,11 +13,12 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     await ensureDefaultSkillProfile();
-    const [skills, profiles, mcpServers, pickStats24h] = await Promise.all([
+    const [skills, profiles, mcpServers, pickStats24h, unimportedLocal] = await Promise.all([
       reconcileStoreWithDb(),
       listSkillProfiles(),
       listMcpServers().catch(() => []),
       skillPickStats(24).catch(() => ({ hours: 24, bySource: [], topSkills: [], flows: [], categories: [] })),
+      summarizeUnimportedLocalSkills().catch(() => ({ totalItems: 0, uniqueSlugs: 0, byHarness: [], sampleSlugs: [] })),
     ]);
 
     const harnesses = inspectAllSkillHarnesses();
@@ -67,6 +69,7 @@ export async function GET() {
       },
       duplicatesCount: dup.closePairs.length,
       pickStats24h,
+      unimportedLocal,
       mcpAdapter: {
         installed: Boolean(skillsMcp),
         enabled: Boolean(skillsMcp?.enabled),

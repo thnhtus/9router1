@@ -41,6 +41,73 @@ function isInsideDir(baseDir, targetPath) {
 
 // ─── 1. Local Harness Scan & Dedupe Import ───────────────────────────────────
 
+async function collectHarnessEntries(def, resolvedStore) {
+  // The canonical store is not a harness: scanning it would report every stored
+  // skill as "unimported/unmanaged", so skip it entirely.
+  if (path.resolve(def.skillsDir) === path.resolve(resolvedStore)) return [];
+
+  let entries = [];
+  try {
+    entries = await fsp.readdir(def.skillsDir);
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (const name of entries.sort()) {
+    if (name.startsWith(".")) continue;
+    const entryPath = path.join(def.skillsDir, name);
+    const lst = safeLstat(entryPath);
+    if (!lst) continue;
+
+    if (lst.isSymbolicLink()) {
+      const real = await fsp.realpath(entryPath).catch(() => null);
+      // Ignore broken links or symlinks already pointing into Skills Hub canonical store
+      if (!real || isInsideDir(resolvedStore, real)) continue;
+    }
+
+    const st = await fsp.stat(entryPath).catch(() => null);
+    if (!st?.isDirectory()) continue;
+
+    const slug = normalizeSkillSlug(name);
+    if (!slug) continue;
+    out.push({ name, slug, entryPath, mtimeMs: st.mtimeMs || 0 });
+  }
+  return out;
+}
+
+/**
+ * Lightweight count of local harness skills not yet imported into Skills Hub
+ * (avoids reading SKILL.md or running scoreSkill so /status stays fast).
+ */
+export async function summarizeUnimportedLocalSkills({ homeDir, storeDir } = {}) {
+  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const defs = getSkillHarnessDefinitions(homeDir);
+  const hubSkills = await listHubSkills();
+  const hubSlugSet = new Set(hubSkills.map((s) => s.slug));
+
+  const byHarness = [];
+  const uniqueSlugSet = new Set();
+  let totalItems = 0;
+
+  for (const def of defs) {
+    const entries = await collectHarnessEntries(def, resolvedStore);
+    const unimported = entries.filter((e) => !hubSlugSet.has(e.slug));
+    if (unimported.length > 0) {
+      byHarness.push({ id: def.id, name: def.name, count: unimported.length });
+      totalItems += unimported.length;
+      for (const u of unimported) uniqueSlugSet.add(u.slug);
+    }
+  }
+
+  return {
+    totalItems,
+    uniqueSlugs: uniqueSlugSet.size,
+    byHarness,
+    sampleSlugs: [...uniqueSlugSet].sort().slice(0, 8),
+  };
+}
+
 export async function scanLocalHarnessSkills({ homeDir, storeDir } = {}) {
   const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
   const defs = getSkillHarnessDefinitions(homeDir);
@@ -51,35 +118,9 @@ export async function scanLocalHarnessSkills({ homeDir, storeDir } = {}) {
   const items = [];
 
   for (const def of defs) {
-    let entries = [];
-    try {
-      entries = await fsp.readdir(def.skillsDir);
-    } catch {
-      scannedRoots.push({ harnessId: def.id, harnessName: def.name, skillsDir: def.skillsDir, count: 0 });
-      continue;
-    }
-
-    let count = 0;
-    for (const name of entries.sort()) {
-      if (name.startsWith(".")) continue;
-      const entryPath = path.join(def.skillsDir, name);
-      const lst = safeLstat(entryPath);
-      if (!lst) continue;
-
-      if (lst.isSymbolicLink()) {
-        const real = await fsp.realpath(entryPath).catch(() => null);
-        // Ignore broken links or symlinks already pointing into Skills Hub canonical store
-        if (!real || isInsideDir(resolvedStore, real)) continue;
-      }
-
-      const st = await fsp.stat(entryPath).catch(() => null);
-      if (!st?.isDirectory()) continue;
-
-      const slug = normalizeSkillSlug(name);
-      if (!slug) continue;
-
+    const entries = await collectHarnessEntries(def, resolvedStore);
+    for (const { name, slug, entryPath, mtimeMs } of entries) {
       const inspected = await inspectSkillDir(entryPath, slug);
-      count++;
       items.push({
         key: `${def.id}:${name}`,
         harnessId: def.id,
@@ -89,7 +130,7 @@ export async function scanLocalHarnessSkills({ homeDir, storeDir } = {}) {
         slug,
         sourcePath: entryPath,
         inHub: hubBySlug.has(slug),
-        mtimeMs: st.mtimeMs || 0,
+        mtimeMs,
         ...inspected,
       });
     }
@@ -98,7 +139,7 @@ export async function scanLocalHarnessSkills({ homeDir, storeDir } = {}) {
       harnessId: def.id,
       harnessName: def.name,
       skillsDir: def.skillsDir,
-      count,
+      count: entries.length,
     });
   }
 

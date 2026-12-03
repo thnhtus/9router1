@@ -1,4 +1,6 @@
 // Local harness discovery & manifest-tracked symlink sync engine for Skills Hub.
+// The canonical store is the shared ~/.agents/skills root (agentskills.io
+// convention), so every harness either reads it natively or links to it.
 // Operates strictly on fixed, known user-home skill directories.
 // Never uses fs.existsSync() to test symlink presence (broken symlinks return false and cause EEXIST).
 
@@ -17,6 +19,11 @@ function getHomeDir(overrideHome) {
 
 function getStoreDir(overrideStore) {
   return path.resolve(overrideStore || getSkillsStoreDir());
+}
+
+/** True when this harness directory IS the canonical store (no linking needed). */
+function isCanonicalStoreDir(def, storeDir) {
+  return path.resolve(def.skillsDir) === path.resolve(storeDir);
 }
 
 export function getSkillHarnessDefinitions(overrideHome) {
@@ -85,6 +92,7 @@ export function getSkillHarnessDefinitions(overrideHome) {
       skillsDir: path.join(home, ".agents", "skills"),
       displayPath: "~/.agents/skills",
       isSharedRoot: true,
+      isCanonicalStore: true,
     },
   ];
 }
@@ -171,6 +179,7 @@ export function inspectSkillHarness(def, storeDir) {
   const managedSlugs = [];
   const unmanagedSlugs = [];
   const brokenLinks = [];
+  const isCanonical = isCanonicalStoreDir(def, storeDir) || Boolean(def.isCanonicalStore);
 
   let entries = [];
   try {
@@ -184,6 +193,17 @@ export function inspectSkillHarness(def, storeDir) {
     const entryPath = path.join(def.skillsDir, name);
     const lst = safeLstat(entryPath);
     if (!lst) continue;
+
+    if (isCanonical) {
+      // Every skill dir in the canonical store is, by definition, a Hub skill.
+      if (lst.isSymbolicLink()) {
+        if (!fs.existsSync(entryPath)) brokenLinks.push(name);
+        managedSlugs.push(name);
+      } else if (lst.isDirectory()) {
+        managedSlugs.push(name);
+      }
+      continue;
+    }
 
     if (lst.isSymbolicLink()) {
       const broken = !fs.existsSync(entryPath);
@@ -202,10 +222,11 @@ export function inspectSkillHarness(def, storeDir) {
     id: def.id,
     name: def.name,
     isSharedRoot: Boolean(def.isSharedRoot),
+    isCanonicalStore: isCanonical,
     installed,
     skillsDir: def.skillsDir,
     displayPath: def.displayPath,
-    synced: Boolean(manifest) || managedSlugs.length > 0,
+    synced: isCanonical || Boolean(manifest) || managedSlugs.length > 0,
     profileSlug: manifest?.profileSlug || null,
     syncedAt: manifest?.syncedAt || null,
     managedCount: managedSlugs.length,
@@ -250,9 +271,19 @@ export function syncSkillHarnesses({
   if (Array.isArray(harnessIds) && harnessIds.length > 0) {
     targetDefs = harnessIds.map((id) => byId.get(id)).filter(Boolean);
   } else {
-    // Sync All intentionally skips shared ~/.agents/skills to avoid double-loading in AGY/Codex/Pi.
-    targetDefs = defs.filter((d) => !d.isSharedRoot && d.detectPaths.some((p) => fs.existsSync(p)));
+    // Sync All targets every installed harness except the canonical store itself.
+    // agents-shared (~/.agents/skills) is where the skills already live, so it is
+    // never a link target even when storeDir is overridden for tests.
+    targetDefs = defs.filter(
+      (d) =>
+        !d.isCanonicalStore &&
+        !isCanonicalStoreDir(d, resolvedStore) &&
+        d.detectPaths.some((p) => fs.existsSync(p)),
+    );
   }
+  // The canonical store always holds the skills; it must never be a sync target
+  // (linking a dir onto itself would shadow or delete the real content).
+  targetDefs = targetDefs.filter((d) => !isCanonicalStoreDir(d, resolvedStore));
 
   const desiredSkills = [];
   const desiredSlugSet = new Set();

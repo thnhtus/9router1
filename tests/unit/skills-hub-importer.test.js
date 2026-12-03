@@ -13,6 +13,7 @@ process.env.DATA_DIR = dataDir;
 process.env.SKILLS_HUB_DIR = storeDir;
 
 const {
+  summarizeUnimportedLocalSkills,
   scanLocalHarnessSkills,
   importLocalSkills,
   parseSkillSourceUrl,
@@ -51,7 +52,12 @@ describe("Skills Hub importer & AI draft parser", () => {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   });
 
-  it("scans local harnesses, detects duplicates, and picks best copy on import", async () => {
+  it("summarizes unimported local skills, detects duplicates, picks best copy on import, and clears count", async () => {
+    const before = await summarizeUnimportedLocalSkills({ homeDir, storeDir });
+    expect(before.uniqueSlugs).toBe(1);
+    expect(before.totalItems).toBe(2);
+    expect(before.byHarness.map((h) => h.id)).toEqual(["claude-code", "pi"]);
+
     const scan = await scanLocalHarnessSkills({ homeDir, storeDir });
     expect(scan.items).toHaveLength(2);
     expect(scan.duplicates.sameName).toHaveLength(1);
@@ -62,6 +68,10 @@ describe("Skills Hub importer & AI draft parser", () => {
     expect(imported.imported[0].fromHarness).toBe("claude-code");
     expect(imported.imported[0].dedupedCount).toBe(1);
     expect(fs.existsSync(path.join(storeDir, "dup-skill", "scripts", "run.sh"))).toBe(true);
+
+    const after = await summarizeUnimportedLocalSkills({ homeDir, storeDir });
+    expect(after.uniqueSlugs).toBe(0);
+    expect(after.totalItems).toBe(0);
   });
 
   it("blocks SSRF targets (loopback and cloud metadata) via real fetchPublic", async () => {

@@ -28,6 +28,7 @@ const GRADE_STYLE = {
 
 function CopyButton({ value, label = "Copy link" }) {
   const { copied, copy } = useCopyToClipboard(2000);
+
   return (
     <Button
       size="sm"
@@ -51,7 +52,10 @@ export default function SkillsHubClient() {
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState(null);
   const [quickSyncing, setQuickSyncing] = useState(false);
+  const [quickImporting, setQuickImporting] = useState(false);
+  const [dismissedDiscovery, setDismissedDiscovery] = useState(false);
   const [quickBanner, setQuickBanner] = useState(null);
+  const unimported = status?.unimportedLocal;
 
   // Filters
   const [search, setSearch] = useState("");
@@ -103,7 +107,7 @@ export default function SkillsHubClient() {
   }, [fetchAll]);
 
   useEffect(() => {
-    loadAll();
+    loadAll(); // eslint-disable-line react-hooks/set-state-in-effect -- async loader, state settles after await
   }, [loadAll]);
 
   const categories = useMemo(() => {
@@ -184,6 +188,32 @@ export default function SkillsHubClient() {
     }
   };
 
+  const handleQuickImportLocal = async () => {
+    setQuickImporting(true);
+    setQuickBanner(null);
+    setError("");
+    try {
+      const res = await fetch("/api/skills-hub/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "import-local", conflictPolicy: "keep-best" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Import failed");
+      const importedCount = data.result?.imported?.length || 0;
+      const skippedCount = data.result?.skipped?.length || 0;
+      setQuickBanner({
+        ok: true,
+        text: `Imported ${importedCount} local skill(s) (deduped, ${skippedCount} skipped).`,
+      });
+      await loadAll({ silent: true });
+    } catch (err) {
+      setQuickBanner({ ok: false, text: err.message });
+    } finally {
+      setQuickImporting(false);
+    }
+  };
+
   const handleQuickSyncAll = async () => {
     setQuickSyncing(true);
     setQuickBanner(null);
@@ -238,7 +268,7 @@ export default function SkillsHubClient() {
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-muted-foreground">Canonical store:</span>
             <code className="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground">
-              {status?.storeDir || "~/.9router/skills"}
+              {status?.storeDir || "~/.agents/skills"}
             </code>
             <Button size="sm" variant="outline" icon="download" onClick={() => setImportOpen(true)}>
               Import Local / URL
@@ -328,6 +358,7 @@ export default function SkillsHubClient() {
               {categoryShares.items.map((item, idx) => {
                 const pct = (item.chars / categoryShares.total) * 100;
                 const tone = BUDGET_TONES[Math.min(idx, BUDGET_TONES.length - 1)];
+
                 return (
                   <button
                     key={item.category}
@@ -343,6 +374,7 @@ export default function SkillsHubClient() {
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
               {categoryShares.items.slice(0, 7).map((item, idx) => {
                 const tone = BUDGET_TONES[Math.min(idx, BUDGET_TONES.length - 1)];
+
                 return (
                   <button
                     key={item.category}
@@ -371,6 +403,7 @@ export default function SkillsHubClient() {
             { id: "builtin", label: "9Router Built-in", count: SKILLS.length },
           ].map((t) => {
             const active = tab === t.id;
+
             return (
               <button
                 key={t.id}
@@ -429,6 +462,35 @@ export default function SkillsHubClient() {
         </Card>
       ) : tab === "skills" ? (
         <div className="space-y-4">
+          {skills.length > 0 && unimported?.uniqueSlugs > 0 && !dismissedDiscovery && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="font-medium text-foreground">
+                  {unimported.uniqueSlugs} unimported local skill(s) detected
+                </span>
+                <span className="text-muted-foreground">
+                  in {unimported.byHarness.map((h) => `${h.name} (${h.count})`).join(", ")}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button size="sm" icon="download" loading={quickImporting} onClick={handleQuickImportLocal}>
+                  Import New (Dedupe)
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
+                  Review
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedDiscovery(true)}
+                  aria-label="Dismiss discovery banner"
+                  className="px-1.5 text-muted-foreground hover:text-foreground"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
             <div className="lg:col-span-2">
               <Input
@@ -487,12 +549,34 @@ export default function SkillsHubClient() {
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {skills.length === 0
-                    ? "Import existing skills from your local harnesses, install from GitHub, or install 9Router built-ins."
+                    ? unimported?.uniqueSlugs > 0
+                      ? `Found ${unimported.uniqueSlugs} local skill(s) across ${unimported.byHarness.map((h) => `${h.name} (${h.count})`).join(", ")}.`
+                      : "Import existing skills from your local harnesses, install from GitHub, or install 9Router built-ins."
                     : "Try clearing filters or search keywords."}
                 </p>
+                {skills.length === 0 && unimported?.uniqueSlugs > 0 && (
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    {unimported.byHarness.map((h) => (
+                      <Badge key={h.id} size="sm">{h.name}: {h.count}</Badge>
+                    ))}
+                  </div>
+                )}
                 {skills.length === 0 && (
-                  <div className="flex justify-center gap-2">
-                    <Button size="sm" icon="download" onClick={() => setImportOpen(true)}>Import Local Skills</Button>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    {unimported?.uniqueSlugs > 0 ? (
+                      <>
+                        <Button size="sm" icon="download" loading={quickImporting} onClick={handleQuickImportLocal}>
+                          Import All Local Skills (Dedupe)
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
+                          Review &amp; Select
+                        </Button>
+                      </>
+                    ) : (
+                      <Button size="sm" icon="download" onClick={() => setImportOpen(true)}>
+                        Import Local Skills
+                      </Button>
+                    )}
                     <Button size="sm" variant="outline" icon="auto_awesome" onClick={() => setAiOpen(true)}>Create with AI</Button>
                   </div>
                 )}
@@ -610,6 +694,7 @@ export default function SkillsHubClient() {
             {SKILLS.map((skill) => {
               const url = getSkillRawUrl(skill.id);
               const isInstalled = existingSlugSet.has(skill.id);
+
               return (
                 <div
                   key={skill.id}
