@@ -1,30 +1,43 @@
-import { describe, it, expect, beforeEach, mock } from "bun:test";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 
-const nextResponse = Symbol("next");
-const jsonResponse = mock((body, init) => ({ status: init?.status || 200, body }));
-const getSettings = mock();
-const validateApiKey = mock();
-const getConsistentMachineId = mock();
-const verifyDashboardAuthToken = mock();
+const {
+  nextResponse,
+  jsonResponse,
+  getSettings,
+  validateApiKey,
+  getConsistentMachineId,
+  verifyDashboardAuthToken,
+} = vi.hoisted(() => {
+  const nextResponse = Symbol("next");
+  return {
+    nextResponse,
+    // ponytail: jsonResponse kept for parity with the original bun mock, even though no case asserts on it.
+    jsonResponse: vi.fn((body, init) => ({ status: init?.status || 200, body })),
+    getSettings: vi.fn(),
+    validateApiKey: vi.fn(),
+    getConsistentMachineId: vi.fn(),
+    verifyDashboardAuthToken: vi.fn(),
+  };
+});
 
-mock.module("next/server", () => ({
+vi.mock("next/server", () => ({
   NextResponse: {
-    next: mock(() => nextResponse),
+    next: vi.fn(() => nextResponse),
     json: jsonResponse,
-    redirect: mock((url) => ({ status: 307, url })),
+    redirect: vi.fn((url) => ({ status: 307, url })),
   },
 }));
 
-mock.module("@/lib/localDb", () => ({
+vi.mock("@/lib/localDb", () => ({
   getSettings,
   validateApiKey,
 }));
 
-mock.module("@/shared/utils/machineId", () => ({
+vi.mock("@/shared/utils/machineId", () => ({
   getConsistentMachineId,
 }));
 
-mock.module("@/lib/auth/dashboardSession", () => ({
+vi.mock("@/lib/auth/dashboardSession", () => ({
   verifyDashboardAuthToken,
 }));
 
@@ -41,7 +54,7 @@ function localReq(pathname, headers = {}) {
       host: "127.0.0.1:20128",
       ...headers,
     }),
-    cookies: { get: mock(() => undefined) },
+    cookies: { get: vi.fn(() => undefined) },
     url: `http://localhost${pathname}`,
   };
 }
