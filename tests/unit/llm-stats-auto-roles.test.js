@@ -151,4 +151,68 @@ describe("pickWorkerFor / pickPlanner", () => {
     const roles = { "gh/reasoner": ["reasoning"], "gh/coder": ["coding", "cheap-fast"] };
     expect(pickPlanner(["gh/coder", "gh/reasoner"], catalog.models, roles, { fresh: true })).toBe("gh/reasoner");
   });
+
+  it("never picks a premium worker for a low-difficulty subtask while a cheap one fits", () => {
+    const prem = MODEL("gh/premium", { code: 99 }, 10);   // premium tier, best rank
+    const cheap = MODEL("gh/cheap", { code: 60 }, 0.1);   // cheap tier, still strong
+    const catalog = freshCatalog(catalogWithTop(prem, "code").concat([cheap]));
+    const roles = { "gh/premium": ["coding"], "gh/cheap": ["coding", "cheap-fast"] };
+    const res = pickWorkerFor({ need: "coding", level: 2, workers: ["gh/premium", "gh/cheap"], catalog, roles, load: {} });
+    expect(res.worker).toBe("gh/cheap");
+    expect(res.tier).toBe("cheap");
+  });
+
+  it("treats the level as a tier ceiling: L2 excludes premium, L4 lets it win on rank", () => {
+    const prem = MODEL("gh/premium", { code: 99 }, 10);          // top 1%, premium
+    const cheap = MODEL("gh/cheap", { code: 3 }, 0.1);           // ~top 88%, cheap
+    const catalog = freshCatalog(catalogWithTop(prem, "code").concat([cheap]));
+    const roles = { "gh/premium": ["coding"], "gh/cheap": ["coding", "cheap-fast"] };
+    // L2: premium is not an allowed tier, so the cheap worker is the only candidate.
+    expect(pickWorkerFor({ need: "coding", level: 2, workers: ["gh/premium", "gh/cheap"], catalog, roles, load: {} }).worker).toBe("gh/cheap");
+    // L4: premium is eligible and sits alone inside FIT_SPREAD, so rank — not price — decides.
+    expect(pickWorkerFor({ need: "coding", level: 4, workers: ["gh/premium", "gh/cheap"], catalog, roles, load: {} }).worker).toBe("gh/premium");
+  });
+
+  it("spreads equal-fit workers by load, then returns no opinion on a stale catalog", () => {
+    const a = MODEL("t/a", { code: 90 }, 0.1);
+    const b = MODEL("t/b", { code: 90 }, 0.1);
+    const catalog = freshCatalog(catalogWithTop(a, "code", 30).concat([b]));
+    const roles = { "t/a": ["coding"], "t/b": ["coding"] };
+    expect(pickWorkerFor({ need: "coding", level: 3, workers: ["t/a", "t/b"], catalog, roles, load: {} }).worker).toBe("t/a");
+    expect(pickWorkerFor({ need: "coding", level: 3, workers: ["t/a", "t/b"], catalog, roles, load: { "t/a": 2 } }).worker).toBe("t/b");
+    const stale = { models: catalog.models, fetchedAt: new Date(Date.now() - 40 * 86400000).toISOString() };
+    expect(pickWorkerFor({ need: "coding", level: 3, workers: ["t/a", "t/b"], catalog: stale, roles })).toBeNull();
+  });
+
+  it("reports planner-kept, ranking-driven and overruled per the contract", () => {
+    const a = MODEL("k/a", { code: 90 }, 0.1);
+    const b = MODEL("k/b", { code: 10 }, 0.1);
+    const catalog = freshCatalog(catalogWithTop(a, "code", 30).concat([b]));
+    const roles = { "k/a": ["coding"], "k/b": ["coding"] };
+    const base = { need: "coding", level: 3, workers: ["k/b", "k/a"], catalog, roles };
+    expect(pickWorkerFor(base).resolution).toBe("ranking-driven");            // no proposal
+    const kept = pickWorkerFor({ ...base, proposed: "k/a" });                  // planner agrees with ranking
+    expect(kept.worker).toBe("k/a");
+    expect(kept.resolution).toBe("planner-kept");
+    const overruled = pickWorkerFor({ ...base, proposed: "k/b" });             // planner overruled
+    expect(overruled.worker).toBe("k/a");
+    expect(overruled.resolution).toBe("overruled");
+    expect(overruled.reason).toMatch(/^need=coding → k\/a \(label=coding, top \d+%, tier=cheap\) over k\/b$/);
+  });
+
+  it("never reports a suppressed label in an assignment record", async () => {
+    const a = MODEL("s/a", { code: 90 }, 0.1);
+    const b = MODEL("s/b", { code: 10 }, 0.1);
+    const catalog = freshCatalog(catalogWithTop(a, "code", 30).concat([b]));
+    const db = await getAdapter();
+    db.run("kv", ["llmStats", "rolesAuto", JSON.stringify({ "s/a": ["coding", "cheap-fast"], "s/b": ["coding"] })]);
+    db.run("kv", ["llmStats", "autoLabelOff", JSON.stringify({ "s/a": ["coding"] })]);
+    // effectiveRoles is what the caller injects, so suppression has to happen upstream of assignment.
+    const roles = await effectiveRoles(["s/a", "s/b"]);
+    expect(roles["s/a"]).not.toContain("coding");
+    const res = pickWorkerFor({ need: "coding", level: 3, workers: ["s/a", "s/b"], catalog, roles });
+    expect(res.worker).toBe("s/b");          // the suppressed worker is not matched by capability
+    expect(res.label).toBe("coding");        // and the label reported belongs to the chosen worker
+  });
+
 });

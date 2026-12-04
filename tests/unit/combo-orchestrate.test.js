@@ -174,3 +174,48 @@ describe("orchestrate: profiles, failover, budget", () => {
     expect(handleSingleModel.mock.calls[0][1]).toBe("p/brain");
   });
 });
+
+describe("orchestrate: injected ranking", () => {
+  it("keeps today's planner order when no assign is injected", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      const last = body.messages.at(-1).content;
+      if (model === "p/brain" && last.includes("PLANNER")) return okResponse(plan);
+      if (model === "p/brain") return okResponse("FINAL");
+      return okResponse(`res-${last.slice(-4)}`);
+    });
+    await handleOrchestrateChat({ body: { messages: [{ role: "user", content: "Q" }] }, models: ["p/w1", "p/w2"], handleSingleModel, log, plannerModel: "p/brain" });
+    expect(calls).toEqual(["p/brain", "p/w1", "p/w2", "p/w1", "p/brain"]);
+  });
+
+  it("overrules the planner's worker when assign resolves a different one, and passes need through", async () => {
+    const calls = [];
+    const seen = [];
+    const assign = vi.fn(({ need, proposed, load }) => {
+      seen.push({ need, proposed, load: { ...load } });
+      return { worker: "p/w2", label: "coding", rankTop: 3, tier: "cheap", proposed, resolution: "overruled", reason: "need=coding → p/w2 over " + proposed };
+    });
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      const last = body.messages.at(-1).content;
+      if (model === "p/brain" && last.includes("PLANNER")) {
+        return okResponse(JSON.stringify({ subtasks: [
+          { title: "A", worker: "p/w1", need: "coding", instruction: "do a" },
+          { title: "B", worker: "p/w1", instruction: "do b" },
+        ] }));
+      }
+      if (model === "p/brain") return okResponse("FINAL");
+      return okResponse(`res-${last.slice(-4)}`);
+    });
+    const res = await handleOrchestrateChat({
+      body: { messages: [{ role: "user", content: "Q" }] }, models: ["p/w1", "p/w2"], handleSingleModel, log,
+      plannerModel: "p/brain", assign,
+    });
+    expect(calls).toEqual(["p/brain", "p/w2", "p/w2", "p/brain"]); // both subtasks overruled onto p/w2
+    expect(seen.map((s) => s.need)).toEqual(["coding", null]);      // parsePlan sanitizes absent need to null
+    expect(seen[1].load["p/w2"]).toBe(1);                           // load map increments across subtasks
+    expect(assign).toHaveBeenCalledTimes(2);
+    expect(await (await res.json()).choices[0].message.content).toBe("FINAL");
+  });
+});

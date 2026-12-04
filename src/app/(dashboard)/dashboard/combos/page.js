@@ -57,6 +57,21 @@ const STRATEGY_OPTIONS = [
   { value: "orchestrate", label: "Orchestrate - planner + workers" },
 ];
 
+// Mirrors ORCHESTRATE_DEFAULTS in open-sse/services/combo.js:1501 (placeholders = "server default").
+const ORCHESTRATE_DEFAULTS = { maxSubtasks: 6, plannerTimeoutMs: 60000, workerTimeoutMs: 120000, maxTokens: 0, reviewRounds: 0 };
+const ORCH_TUNING_FIELDS = [
+  { key: "maxSubtasks", label: "Max subtasks", min: 1, max: 12, step: 1, hint: "L1-L2 runs 1, L4 doubles it" },
+  { key: "plannerTimeoutMs", label: "Planner timeout (ms)", min: 5000, max: 600000, step: 1000, hint: "planning call" },
+  { key: "workerTimeoutMs", label: "Worker timeout (ms)", min: 5000, max: 1200000, step: 1000, hint: "one subtask" },
+  { key: "maxTokens", label: "Max tokens", min: 0, max: 0, step: 500, hint: "0 = unlimited" },
+];
+
+// The auto planner is resolved per request from ranking (pickPlanner); this is the closest
+// client-side estimate: a reasoning-labelled worker, else the first one (T030, FR-027).
+function estimateAutoPlanner(models = [], autoRoles = {}) {
+  return models.find((m) => (autoRoles[m] || []).includes("reasoning")) || models[0] || null;
+}
+
 function getPolicyBadgeLabel(strategy = {}) {
   const policy = strategy.smartPolicy || (strategy.sessionSticky === false ? "per-turn" : "smart");
   if (policy === "strict") return "Strict Lock";
@@ -86,6 +101,7 @@ export default function CombosPage() {
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [roleInfo, setRoleInfo] = useState({ roles: {}, fresh: true });
   const { copied, copy } = useCopyToClipboard();
 
 
@@ -205,6 +221,13 @@ export default function CombosPage() {
         setActiveProviders((providersData.connections || []).filter((c) => c.isActive !== false));
       }
       setComboStrategies(settingsData.comboStrategies || {});
+      // Effective automatic labels per model: drives the "Auto — <model>" planner hint (T030).
+      fetch("/api/llm-stats").then((r) => (r.ok ? r.json() : null)).then((d) => {
+        if (!d) return;
+        const roles = {};
+        for (const m of d.models || []) roles[m.id] = (m.labelsAuto || "").split(",").map((x) => x.trim()).filter(Boolean);
+        setRoleInfo({ roles, fresh: d.catalogFresh !== false });
+      }).catch(() => {});
       const rawAdapter = settingsData.capacityAdapter || {};
       const normalized = {};
       for (const cap of CAPACITY_ADAPTER_CAPS) {
@@ -593,6 +616,8 @@ export default function CombosPage() {
                   strategy={comboStrategies[combo.name] || {}}
                   health={comboHealth[combo.name] || {}}
                   onSetStrategy={(patch) => handleSetComboStrategy(combo.name, patch)}
+                  autoRoles={roleInfo.roles}
+                  autoFresh={roleInfo.fresh}
                   selected={selectedIds.includes(combo.id)}
                   onToggleSelect={() => toggleSelect(combo.id)}
                 />
@@ -686,16 +711,28 @@ function getRouterModelStatus(routerModel, activeProviders) {
   return { ready: false, label: "Not configured", providerId };
 }
 
-function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], copied, onCopy, onEdit, onDelete, onRestore, strategy = {}, health = {}, onSetStrategy, selected = false, onToggleSelect }) {
+function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], copied, onCopy, onEdit, onDelete, onRestore, strategy = {}, health = {}, onSetStrategy, selected = false, onToggleSelect, autoRoles = {}, autoFresh = false }) {
   const [showJudgeSelect, setShowJudgeSelect] = useState(false);
   const [showRouterSelect, setShowRouterSelect] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [showTuning, setShowTuning] = useState(false);
   const current = strategy.fallbackStrategy || "fallback";
   const dropFails = Number.isInteger(strategy.dropFails) ? strategy.dropFails : 5;
   const judge = strategy.judgeModel || "";
   const routerModel = strategy.routerModel || "";
   const isFusion = current === "fusion" || current === "orchestrate";
+  const isOrchestrate = current === "orchestrate";
   const isSmart = current === "smart";
+  const tuning = strategy.orchestrateTuning || {};
+  const tuningCount = Object.keys(ORCHESTRATE_DEFAULTS).filter((k) => tuning[k] != null).length;
+  const effective = { ...ORCHESTRATE_DEFAULTS, ...tuning };
+  const autoPlanner = estimateAutoPlanner(combo.models, autoRoles);
+  const setTuning = (key, raw) => {
+    const next = { ...tuning };
+    if (raw === "" || raw == null) delete next[key];
+    else next[key] = Number(raw);
+    onSetStrategy({ orchestrateTuning: Object.keys(next).length ? next : undefined });
+  };
   // The synced catalog is server-only, so resolving here would fall back to the
   // generic patterns and under-report the limits. getCaps carries the server's
   // answer for /api/models.
@@ -784,24 +821,85 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
             {/* Fusion: judge picker (Auto = first model) */}
             {isFusion && (
               <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">{current === "orchestrate" ? "Planner" : "Judge"}</span>
+                <span className="text-xs font-medium text-muted-foreground">{isOrchestrate ? "Planner" : "Judge"}</span>
                 <button
                   onClick={() => setShowJudgeSelect(true)}
                   className="inline-flex max-w-full items-center gap-1 rounded border border-dashed border-primary/40 px-1.5 py-0.5 text-xs text-primary hover:border-primary hover:bg-primary/5 transition-colors"
-                  title="Pick the model that fuses panel answers"
+                  title={isOrchestrate ? "Pick the model that plans and synthesizes subtasks" : "Pick the model that fuses panel answers"}
                 >
                   <span className="material-symbols-outlined text-[14px]">gavel</span>
-                  <span className="truncate">{judge || `Auto - ${combo.models[0] || "first model"}`}</span>
+                  <span className="truncate">
+                    {judge || `Auto — ${isOrchestrate ? (autoPlanner || "first model") : (combo.models[0] || "first model")}`}
+                  </span>
                 </button>
+                {isOrchestrate && !judge && (
+                  <span
+                    className={`rounded px-1 py-px text-[10px] leading-4 ${autoFresh ? "bg-primary/10 text-primary" : "bg-amber-500/10 text-amber-600 dark:text-amber-500"}`}
+                    title={autoFresh
+                      ? "No planner configured: ranking picks the best reasoning-fit worker (estimate shown; may differ per request)"
+                      : "Ranking data is stale, so Auto falls back to the first model. Refresh ranking in Model stats."}
+                  >
+                    {autoFresh ? "auto by ranking" : "stale ranking"}
+                  </span>
+                )}
                 {judge && (
                   <button
                     onClick={() => onSetStrategy({ judgeModel: "" })}
                     className="p-0.5 rounded text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors"
-                    title="Reset judge to Auto"
+                    title={isOrchestrate ? "Reset planner to Auto" : "Reset judge to Auto"}
                   >
                     <span className="material-symbols-outlined text-[13px]">close</span>
                   </button>
                 )}
+                {isOrchestrate && (
+                  <button
+                    onClick={() => setShowTuning((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded border border-black/10 bg-black/[0.02] px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground dark:border-white/10 dark:bg-white/[0.03]"
+                    title="Orchestration limits: subtask count, timeouts, token budget, review rounds"
+                    aria-expanded={showTuning}
+                  >
+                    <span className="material-symbols-outlined text-[14px]">tune</span>
+                    Tuning{tuningCount ? ` (${tuningCount})` : ""}
+                  </button>
+                )}
+              </div>
+            )}
+            {/* Orchestrate: tuning panel. Placeholder = server default; L4 doubles maxSubtasks. */}
+            {isOrchestrate && showTuning && (
+              <div className="mt-2 grid gap-2 rounded-md border border-black/10 bg-black/[0.015] p-2 dark:border-white/10 dark:bg-white/[0.02] sm:grid-cols-2">
+                {ORCH_TUNING_FIELDS.map((f) => (
+                  <label key={f.key} className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span className="min-w-0 truncate" title={f.hint}>{f.label}</span>
+                    <input
+                      type="number"
+                      min={f.min}
+                      max={f.max || undefined}
+                      step={f.step}
+                      key={`${combo.id}-${f.key}-${tuning[f.key] ?? ""}`}
+                      defaultValue={tuning[f.key] ?? ""}
+                      placeholder={String(ORCHESTRATE_DEFAULTS[f.key])}
+                      onBlur={(e) => {
+                        const cur = tuning[f.key];
+                        const raw = e.target.value === "" ? "" : Math.max(f.min, Number(e.target.value) || 0);
+                        if (raw !== (cur ?? "")) setTuning(f.key, raw);
+                      }}
+                      className="w-20 shrink-0 rounded border border-border/70 bg-transparent px-1.5 py-0.5 text-right text-xs tabular-nums text-foreground focus:border-primary focus:outline-none"
+                      aria-label={`${f.label} for ${combo.name}`}
+                    />
+                  </label>
+                ))}
+                <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="min-w-0 truncate" title="Planner re-checks worker results and resends rejected ones">Review rounds</span>
+                  <Select
+                    options={[{ value: "0", label: "0 (off)" }, { value: "1", label: "1" }, { value: "2", label: "2" }]}
+                    value={String(tuning.reviewRounds ?? ORCHESTRATE_DEFAULTS.reviewRounds)}
+                    onChange={(e) => setTuning("reviewRounds", e.target.value)}
+                    selectClassName="py-0.5 text-xs"
+                  />
+                </label>
+                <p className="sm:col-span-2 text-[11px] text-muted-foreground/80">
+                  Effective now: {effective.maxSubtasks} subtasks (L4 doubles to {effective.maxSubtasks * 2}, L1-L2 runs 1) · planner {fmtMs(effective.plannerTimeoutMs)} · worker {fmtMs(effective.workerTimeoutMs)} · {effective.maxTokens ? `${effective.maxTokens} tokens` : "no token budget"} · {effective.reviewRounds} review round{effective.reviewRounds === 1 ? "" : "s"}
+                </p>
               </div>
             )}
             {/* Round-robin: per-member concurrency cap (blank/0 = unlimited) */}
@@ -1265,7 +1363,10 @@ const TIER_CLS = { free: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-4
 function modelEvalMap(models = []) {
   return Object.fromEntries(models.map((m) => {
     const [cat, v] = Object.entries(m.ranks || {}).sort((a, b) => b[1] - a[1])[0] || [];
-    return [m.id, { tier: m.tier, inPrice: m.stats?.inPrice, outPrice: m.stats?.outPrice, cat, topPct: v ? 101 - v : null }];
+    return [m.id, {
+      tier: m.tier, inPrice: m.stats?.inPrice, outPrice: m.stats?.outPrice, cat, topPct: v ? 101 - v : null,
+      labels: (m.labelsAuto || "").split(",").map((x) => x.trim()).filter(Boolean),
+    }];
   }));
 }
 

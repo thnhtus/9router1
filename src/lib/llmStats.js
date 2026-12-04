@@ -264,7 +264,12 @@ export const writeRoles = (roles) => kvSet("roles", roles);
 /** { "<routed model>": ["<label>", ...] } derived from ranking. Only derivation writes this key. */
 export const readAutoRoles = () => kvGet("rolesAuto", {});
 export const writeAutoRoles = (rolesAuto) => kvSet("rolesAuto", rolesAuto);
-/** { "<routed model>": true } — the user turned automatic labelling off for that model. */
+/**
+ * Sentinel inside an `autoLabelOff[id]` array meaning "every automatic label is suppressed".
+ * A plain array of label names suppresses only those labels.
+ */
+export const ALL_AUTO_LABELS = "*";
+/** { "<model>": ["<label>", ...] | true } — automatic labels the user turned off for that model. */
 export const readAutoLabelOff = () => kvGet("autoLabelOff", {});
 export const writeAutoLabelOff = (off) => kvSet("autoLabelOff", off);
 
@@ -363,7 +368,9 @@ function bestRank(ranks, categories) {
  * none qualifies (FR-004), `cheap-fast` appended when the tier is free/cheap (FR-005/006). Pure.
  */
 export function autoLabelsFor(modelId, entry, catalog, off = {}) {
-  if (!entry || off?.[modelId]) return [];
+  if (!entry) return [];
+  const suppressed = off?.[modelId];
+  if (suppressed === true || (Array.isArray(suppressed) && suppressed.includes(ALL_AUTO_LABELS))) return [];
   const ranks = ranksTop(entry, catalog);
   const caps = [];
   for (const label of ROLE_VOCAB) {
@@ -374,10 +381,11 @@ export function autoLabelsFor(modelId, entry, catalog, off = {}) {
   caps.sort((a, b) => a[1] - b[1]);
   const cheapFast = CHEAP_FAST_TIERS.includes(costTier(modelId, entry));
   const room = Math.max(MAX_AUTO_LABELS - (cheapFast ? 1 : 0), 1);
-  const labels = caps.slice(0, room).map(([label]) => label);
+  const dropped = new Set(Array.isArray(suppressed) ? suppressed : []);
+  const labels = caps.slice(0, room).map(([label]) => label).filter((l) => !dropped.has(l));
   if (!labels.length) labels.push("chat");
-  if (cheapFast) labels.push("cheap-fast");
-  return labels.slice(0, MAX_AUTO_LABELS);
+  if (cheapFast && !dropped.has("cheap-fast")) labels.push("cheap-fast");
+  return labels.filter((l) => !dropped.has(l)).slice(0, MAX_AUTO_LABELS);
 }
 
 /** { models, fetchedAt } wrapper or a bare models array → { models, fetchedAt } (null when absent). */
@@ -405,7 +413,18 @@ export async function deriveRoles(catalog) {
   const { models } = catalogModels(catalog);
   if (!Array.isArray(models) || !models.length) return { labelled: 0, skipped: 0, roles: {} };
   const off = await readAutoLabelOff();
-  const next = autoRoleMap(models, off);
+  // Suppressions are stored against the RUNTIME id the dashboard row shows
+  // (`cmc/deepseek/…`), while rolesAuto is keyed by the catalog id (`deepseek-…`).
+  // Re-key them here or a suppressed model silently regains its labels on every derive.
+  const offByCatalog = {};
+  for (const [id, value] of Object.entries(off || {})) {
+    const key = matchCatalog(id, models)?.id || id;
+    const prev = offByCatalog[key];
+    if (value === true || prev === true) { offByCatalog[key] = true; continue; }
+    const merged = new Set([...(Array.isArray(prev) ? prev : []), ...(Array.isArray(value) ? value : [])]);
+    if (merged.size) offByCatalog[key] = [...merged];
+  }
+  const next = autoRoleMap(models, offByCatalog);
   await writeAutoRoles(next);
   return { labelled: Object.keys(next).length, skipped: 0, roles: next };
 }
@@ -414,18 +433,38 @@ export async function deriveRoles(catalog) {
  * model → effective labels: manual first (always wins), automatic appended unless already there,
  * nothing when suppressed or unranked. Never throws (Constitution III).
  */
-export async function effectiveRoles(models = null) {
+function splitLabels(value) {
+  return String(value || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** Catalog id for a runtime id (`cmc/x/y` → `y`-ish catalog key), so KV lookups line up. */
+function catalogKeyFor(id, catModels) {
+  if (!catModels?.length) return [id];
+  const entryId = matchCatalog(id, catModels)?.id;
+  return entryId && entryId !== id ? [entryId, id] : [id];
+}
+
+/**
+ * model → effective labels: manual first (always wins), automatic appended unless already there,
+ * nothing when suppressed or unranked. Never throws (Constitution III).
+ */
+export async function effectiveRoles(models = null, catalog = null) {
   try {
-    const [manual, automatic, off] = await Promise.all([readRoles(), readAutoRoles(), readAutoLabelOff()]);
+    const [manual, automatic, off, cat] = await Promise.all([
+      readRoles(), readAutoRoles(), readAutoLabelOff(), catalog ? Promise.resolve(catalog) : readCatalog(),
+    ]);
+    const catModels = catalogModels(cat).models;
     const ids = models?.length ? models : [...new Set([...Object.keys(manual), ...Object.keys(automatic)])];
     const out = {};
     for (const id of ids) {
-      const labels = [];
-      for (const part of String(manual[id] || "").split(",")) {
-        const t = part.trim();
-        if (t && !labels.includes(t)) labels.push(t);
+      const keys = catalogKeyFor(id, catModels);
+      const labels = [...new Set(splitLabels(manual[id]))];
+      const dropped = new Set(keys.flatMap((k) => (Array.isArray(off?.[k]) ? off[k] : [])));
+      const allOff = keys.some((k) => off?.[k] === true);
+      for (const l of keys.flatMap((k) => automatic[k] || [])) {
+        if (allOff || dropped.has(l) || dropped.has(ALL_AUTO_LABELS)) continue;
+        if (!labels.includes(l)) labels.push(l);
       }
-      if (!off?.[id]) for (const l of automatic[id] || []) if (!labels.includes(l)) labels.push(l);
       out[id] = labels;
     }
     return out;
@@ -438,13 +477,20 @@ function primaryLabel(labels, need) {
   return (labels || []).find((l) => l !== "cheap-fast") || null;
 }
 
+/** Rank (top %) a role label resolves to: the best rank among the categories that label covers. */
+function needRank(top, need) {
+  return bestRank(top, ROLE_CATEGORIES[need]);
+}
+
 /** Best rank inside FIT_SPREAD, then cheapest tier, then lowest load, then roster order. */
 function pickAmongAssignable(candidates, need, load) {
-  const ranked = candidates.filter((x) => x.top[need] != null);
-  const best = ranked.length ? Math.min(...ranked.map((x) => x.top[need])) : null;
+  // Ranks are keyed by catalog category ("code"); the need is a role label ("coding"),
+  // so every lookup goes through ROLE_CATEGORIES — reading top[need] directly always missed.
+  const ranked = candidates.filter((x) => needRank(x.top, need) != null);
+  const best = ranked.length ? Math.min(...ranked.map((x) => needRank(x.top, need))) : null;
   const near = best == null
     ? candidates.filter((x) => x.fit >= Math.max(...candidates.map((c) => c.fit)) - FIT_SPREAD)
-    : ranked.filter((x) => x.top[need] <= best + FIT_SPREAD);
+    : ranked.filter((x) => needRank(x.top, need) <= best + FIT_SPREAD);
   const pool = near.length ? near : candidates;
   const cheapest = Math.min(...pool.map((x) => TIER_RANK[x.tier] ?? 9));
   const affordable = pool.filter((x) => (TIER_RANK[x.tier] ?? 9) === cheapest);
@@ -460,7 +506,7 @@ function assignmentResolution(proposed, chosen, matched) {
 
 function assignmentReason(resolution, { need, chosen, label, proposed }) {
   if (resolution === "overruled") {
-    return `need=${need} → ${chosen.id} (label=${label || "none"}, top ${chosen.top[need] ?? "?"}%, tier=${chosen.tier}) over ${proposed}`;
+    return `need=${need} → ${chosen.id} (label=${label || "none"}, top ${needRank(chosen.top, need) ?? "?"}%, tier=${chosen.tier}) over ${proposed}`;
   }
   if (resolution === "fell-back") return `no ${need} worker ranked — fell back to ${chosen.id} (tier=${chosen.tier})`;
   return null;
@@ -502,7 +548,7 @@ export function pickWorkerFor(input = {}) {
     const label = primaryLabel(roles?.[chosen.id], need);
     const resolution = assignmentResolution(proposed, chosen.id, matching.length > 0);
     return {
-      worker: chosen.id, label, rankTop: chosen.top[need] ?? null, tier: chosen.tier, proposed, resolution,
+      worker: chosen.id, label, rankTop: needRank(chosen.top, need), tier: chosen.tier, proposed, resolution,
       reason: assignmentReason(resolution, { need, chosen, label, proposed }),
     };
   } catch { return null; }
@@ -541,7 +587,7 @@ export async function buildOrchestrateAssigner(workers = []) {
     const catalog = await readCatalog();
     const models = Array.isArray(catalog?.models) ? catalog.models : null;
     if (!models?.length) return null;
-    const roles = await effectiveRoles(workers);
+    const roles = await effectiveRoles(workers, catalog);
     const fresh = isCatalogFresh(catalog);
     return {
       assign: ({ need, level, proposed, workers: pool, load, exclude } = {}) =>

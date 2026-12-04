@@ -180,6 +180,8 @@ import p183 from "./merkium.js";
 import p184 from "./hanzo.js";
 import p185 from "./orcarouter.js";
 import p186 from "./plugsky.js";
+import p187 from "./kado.js";
+import p188 from "./token-harbor.js";
 export default [
   p0,
   p1,
@@ -360,4 +362,6 @@ export default [
   p184,
   p185,
   p186,
+  p187,
+  p188,
 ];

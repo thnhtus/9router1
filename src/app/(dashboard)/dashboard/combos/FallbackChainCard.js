@@ -28,6 +28,20 @@ function ModelBar({ a, ms, elapsed }) {
 
 const stateText = (a) => (a.status === "failed" ? `Failed${a.code ? ` · ${a.code}` : ""}${a.kind ? ` · ${a.kind}` : ""}` : LABEL[a.status]);
 
+// Why this model got this subtask: the label/rank/tier that justified it, and the planner's pick
+// when ranking overruled it (spec 001-orchestration-auto-roles T026). Full reason rides on the title.
+function AssignChip({ assignment: g }) {
+  const parts = [g.label, g.rankTop != null ? `top ${g.rankTop}%` : null, g.tier].filter(Boolean);
+  if (!parts.length) return null;
+  const overruled = g.resolution === "overruled" && g.proposed;
+  return (
+    <span title={g.reason || `${g.resolution}${g.proposed ? ` · planner picked ${g.proposed}` : ""}`}
+      className={`shrink-0 rounded border px-1 py-px text-[10px] leading-4 ${overruled ? "border-amber-500/40 text-amber-600 dark:text-amber-500" : "border-primary/30 text-primary"}`}>
+      {parts.join(" · ")}{overruled ? <span className="opacity-70"> over {String(g.proposed).split("/").pop()}</span> : null}
+    </span>
+  );
+}
+
 function Wires({ n, side, attempts }) {
   const h = n * ROW + (n - 1) * GAP, mid = h / 2;
   return (
@@ -105,7 +119,10 @@ function Chain({ run, now }) {
               className={`relative flex items-center gap-3 rounded-md border bg-card px-3 pb-1 text-foreground ${a.status === "failed" ? "border-red-500/40" : a.status === "answered" ? "border-emerald-500/40" : "border-black/10 dark:border-white/10"} ${a.status === "skipped" ? "opacity-55" : ""}`}>
               <span className="w-5 shrink-0 text-center text-xs tabular-nums text-muted-foreground">{a.originalIndex + 1}</span>
               <div className="min-w-0 flex-1">
-                <code className="block truncate font-mono text-xs">{a.model}</code>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <code className="block truncate font-mono text-xs">{a.model}</code>
+                  {a.assignment && <AssignChip assignment={a.assignment} />}
+                </div>
                 <p className={`truncate text-xs ${TONE[a.status]}`}>
                   {stateText(a)}{a.status === "failed" && a.reason ? <span className="text-muted-foreground"> · {a.reason}</span> : null}
                 </p>

@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
-import { Card, Button, Input, Badge, Modal } from "@/shared/components";
+import { useState, useEffect, useCallback, useMemo } from "react";
+import { Button, Input, Badge, Modal } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 
 const STATUS_BADGE = {
@@ -15,14 +15,64 @@ const STATUS_BADGE = {
 const FREE_BADGE = {
   yes: { variant: "success", label: "Free usable", icon: "check_circle" },
   no: { variant: "error", label: "Needs billing", icon: "credit_card_off" },
-  unknown: { variant: "default", label: "Free not checked", icon: "help_outline" },
+  unknown: { variant: "default", label: "Not checked", icon: "help_outline" },
 };
+
+const FILTERS = ["all", "candidate", "verified", "registered", "failed", "ignored"];
+const FREE_FILTERS = [
+  { id: "any", label: "Any free status" },
+  { id: "yes", label: "Free usable" },
+  { id: "no", label: "Needs billing" },
+  { id: "unknown", label: "Not checked" },
+];
+
+const TILES = [
+  { id: "all", key: "total", label: "Total Scanned", tone: "text-foreground", icon: "radar" },
+  { id: "candidate", key: "candidate", label: "Candidates", tone: "text-warning", icon: "troubleshoot" },
+  { id: "verified", key: "verified", label: "Verified", tone: "text-success", icon: "verified" },
+  { id: "registered", key: "registered", label: "In Registry", tone: "text-info", icon: "inventory_2" },
+  { id: "failed", key: "failed", label: "Failed / Down", tone: "text-danger", icon: "error" },
+  { id: "ignored", key: "ignored", label: "Ignored", tone: "text-muted-foreground", icon: "visibility_off" },
+];
+
+const fmtTime = (v) => (v ? new Date(v).toLocaleString() : "—");
+const shortTime = (v) => {
+  if (!v) return "—";
+  const d = new Date(v);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString();
+};
+const truncate = (s, n = 44) => (!s ? "" : s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+function modelCount(p) {
+  return Array.isArray(p.models) ? p.models.length : 0;
+}
+
+function compare(a, b, key) {
+  const val = (p) => {
+    if (key === "name") return (p.name || p.id || "").toLowerCase();
+    if (key === "status") return p.status || "";
+    if (key === "free") return p.freeCheck?.freeUsable || "unknown";
+    if (key === "models") return modelCount(p);
+    if (key === "verified") return p.lastVerifiedAt ? Date.parse(p.lastVerifiedAt) : 0;
+    if (key === "source") return (p.discoveredFrom || "").toLowerCase();
+    return "";
+  };
+  const x = val(a);
+  const y = val(b);
+  if (typeof x === "number" && typeof y === "number") return x - y;
+  return String(x).localeCompare(String(y));
+}
 
 export default function ProviderSnifferClient() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
+  const [freeFilter, setFreeFilter] = useState("any");
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState({ key: "name", dir: 1 });
+  const [detailId, setDetailId] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [testKey, setTestKey] = useState("");
   const [draftModal, setDraftModal] = useState({ open: false, code: "", filename: "", provider: null });
@@ -120,39 +170,30 @@ export default function ProviderSnifferClient() {
     setNewProv({ id: "", name: "", baseUrl: "", validateUrl: "", format: "openai", notice: "", noAuth: false });
   };
 
-  if (loading) {
-    return (
-      <div className="flex h-64 items-center justify-center">
-        <span className="material-symbols-outlined animate-spin text-3xl text-muted-foreground">progress_activity</span>
-      </div>
-    );
-  }
-
-  const providers = data?.providers || [];
+  const providers = useMemo(() => data?.providers || [], [data]);
   const stats = data?.stats || { total: 0, candidate: 0, verified: 0, registered: 0, ignored: 0, failed: 0 };
-  const freePasses = (pid) => {
-    const fc = providers.find((p) => p.id === pid)?.freeCheck;
-    return fc?.freeUsable === "yes" && String(fc.source).startsWith("jev:") && typeof fc.confidence === "number" && fc.confidence >= 0.6;
-  };
 
-  // Three-tier install gate shared by the card and the draft modal: the panel must say
+  // Three-tier install gate shared by the detail modal and the draft modal: the panel must say
   // *why* the button is blocked (a title-only tooltip reads as a broken button).
-  const gateFor = (pid) => {
-    const fc = providers.find((p) => p.id === pid)?.freeCheck;
-    const src = String(fc?.source || "");
-    const judged = src.startsWith("jev:") || src.startsWith("judge:");
-    const green = fc?.freeUsable === "yes" && judged && typeof fc.confidence === "number" && fc.confidence >= 0.6;
-    const confPct = typeof fc?.confidence === "number" ? `${Math.round(fc.confidence * 100)}%` : "n/a";
-    let reason = null;
-    if (!green) {
-      if (!fc) reason = "provider chưa được chấm lần nào, nên chưa có kết luận free-không-thẻ.";
-      else if (fc.freeUsable === "no") reason = `cần thẻ/billing trước khi dùng (${src}) — không đạt điều kiện free-không-thẻ.`;
-      else if (fc.freeUsable === "unknown") reason = `evidence không đủ để kết luận (${src}).`;
-      else if (src.startsWith("heuristic")) reason = `Jev và các judge dự phòng đều không trả lời (hết quota/lỗi) — chỉ còn heuristic từ khoá, không đủ tin cậy để auto-pass.${fc.error ? ` Chi tiết: ${fc.error}` : ""}`;
-      else reason = `confidence ${confPct} thấp hơn ngưỡng 60% (${src}).`;
-    }
-    return { fc, green, reason };
-  };
+  const gateFor = useCallback(
+    (pid) => {
+      const fc = providers.find((p) => p.id === pid)?.freeCheck;
+      const src = String(fc?.source || "");
+      const judged = src.startsWith("jev:") || src.startsWith("judge:");
+      const green = fc?.freeUsable === "yes" && judged && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+      const confPct = typeof fc?.confidence === "number" ? `${Math.round(fc.confidence * 100)}%` : "n/a";
+      let reason = null;
+      if (!green) {
+        if (!fc) reason = "provider chưa được chấm lần nào, nên chưa có kết luận free-không-thẻ.";
+        else if (fc.freeUsable === "no") reason = `cần thẻ/billing trước khi dùng (${src}) — không đạt điều kiện free-không-thẻ.`;
+        else if (fc.freeUsable === "unknown") reason = `evidence không đủ để kết luận (${src}).`;
+        else if (src.startsWith("heuristic")) reason = `Jev và các judge dự phòng đều không trả lời (hết quota/lỗi) — chỉ còn heuristic từ khoá, không đủ tin cậy để auto-pass.${fc.error ? ` Chi tiết: ${fc.error}` : ""}`;
+        else reason = `confidence ${confPct} thấp hơn ngưỡng 60% (${src}).`;
+      }
+      return { fc, green, reason };
+    },
+    [providers],
+  );
 
   // Force install: the API accepts force:true and bypasses passesFreeGate (it returns 409 otherwise).
   const installWithGate = async (pid) => {
@@ -166,29 +207,73 @@ export default function ProviderSnifferClient() {
     }
   };
 
-  const filtered = providers.filter((p) => {
-    if (filter !== "all" && p.status !== filter) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      return p.name?.toLowerCase().includes(q) || p.id?.toLowerCase().includes(q) || p.baseUrl?.toLowerCase().includes(q);
+  const freeCounts = useMemo(() => {
+    const acc = { yes: 0, no: 0, unknown: 0 };
+    for (const p of providers) {
+      const k = p.freeCheck?.freeUsable;
+      acc[k === "yes" || k === "no" ? k : "unknown"] += 1;
     }
-    return true;
-  });
+    return acc;
+  }, [providers]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const rows = providers.filter((p) => {
+      if (filter !== "all" && p.status !== filter) return false;
+      if (freeFilter !== "any") {
+        const k = p.freeCheck?.freeUsable;
+        if ((k === "yes" || k === "no" ? k : "unknown") !== freeFilter) return false;
+      }
+      if (!q) return true;
+      return [p.name, p.id, p.baseUrl, p.validateUrl, p.discoveredFrom, p.notice]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+    return rows.sort((a, b) => compare(a, b, sort.key) * sort.dir);
+  }, [providers, filter, freeFilter, search, sort]);
+
+  const detail = detailId ? providers.find((p) => p.id === detailId) || null : null;
+
+  const toggleSort = (key) =>
+    setSort((s) => (s.key === key ? { key, dir: -s.dir } : { key, dir: 1 }));
+
+  if (loading) {
+    return (
+      <div className="mx-auto flex max-w-[140rem] flex-col gap-4 p-4 md:p-6">
+        <div className="h-8 w-64 animate-pulse rounded-lg bg-muted" />
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="h-16 animate-pulse rounded-xl border border-border bg-card" />
+          ))}
+        </div>
+        <div className="h-72 animate-pulse rounded-xl border border-border bg-card" />
+      </div>
+    );
+  }
+
+  const sortIcon = (key) => (
+    <span className="material-symbols-outlined ml-0.5 align-middle text-[13px]!">
+      {sort.key === key ? (sort.dir === 1 ? "arrow_upward" : "arrow_downward") : "swap_vert"}
+    </span>
+  );
+
+  const busyAction = (p) => busyId === p.id;
 
   return (
-    <div className="flex flex-col gap-6 max-w-[140rem] mx-auto p-4 md:p-6">
+    <div className="mx-auto flex max-w-[140rem] flex-col gap-4 p-4 md:p-6">
       {/* Header */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
-            <span className="material-symbols-outlined text-primary text-2xl!">radar</span>
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0">
+          <h1 className="flex items-center gap-2 text-xl font-bold tracking-tight">
+            <span className="material-symbols-outlined text-2xl! text-primary">radar</span>
             Provider Sniffer
           </h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
+          <p className="mt-0.5 text-xs text-muted-foreground">
             Discover, verify & catalog free LLM API providers across reach-mcp, last30days & last30flames sources.
+            {data?.settings?.lastScanAt && <span className="ml-1">Last scan: {fmtTime(data.settings.lastScanAt)}.</span>}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => loadData()}>
             <span className="material-symbols-outlined text-sm">refresh</span> Refresh
           </Button>
@@ -216,222 +301,448 @@ export default function ProviderSnifferClient() {
         </div>
       </div>
 
-      {/* Stats Cards */}
+      {/* Stat tiles — click a tile to filter the table */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">Total Scanned</div>
-          <div className="text-lg font-bold text-foreground mt-1">{stats.total}</div>
-        </Card>
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">Candidates</div>
-          <div className="text-lg font-bold text-warning-foreground mt-1">{stats.candidate}</div>
-        </Card>
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">Verified</div>
-          <div className="text-lg font-bold text-success-foreground mt-1">{stats.verified}</div>
-        </Card>
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">In 9router Registry</div>
-          <div className="text-lg font-bold text-info-foreground mt-1">{stats.registered}</div>
-        </Card>
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">Failed / Down</div>
-          <div className="text-lg font-bold text-error-foreground mt-1">{stats.failed}</div>
-        </Card>
-        <Card className="p-3">
-          <div className="text-xs text-muted-foreground">Ignored</div>
-          <div className="text-lg font-bold text-muted-foreground mt-1">{stats.ignored}</div>
-        </Card>
+        {TILES.map((t) => {
+          const active = filter === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setFilter(active && t.id !== "all" ? "all" : t.id)}
+              aria-pressed={active}
+              className={`rounded-xl border bg-card p-3 text-left shadow-soft transition-colors hover:border-primary/40 ${
+                active ? "border-primary/60 ring-1 ring-primary/30" : "border-black/[0.06] dark:border-white/[0.07]"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="text-[11px] font-medium text-muted-foreground">{t.label}</div>
+                <span className={`material-symbols-outlined text-[16px] ${t.tone}`}>{t.icon}</span>
+              </div>
+              <div className={`mt-1 text-2xl font-bold tabular-nums ${t.tone}`}>{stats[t.key] ?? 0}</div>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Filter / Search Bar */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between bg-card p-3 rounded-lg border border-border">
+      {/* Toolbar: status filter · free filter · sort · search */}
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3 xl:flex-row xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-1.5">
-          {["all", "candidate", "verified", "registered", "failed", "ignored"].map((st) => (
+          {FILTERS.map((st) => (
             <button
               key={st}
               onClick={() => setFilter(st)}
-              className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 filter === st ? "bg-primary text-primary-foreground font-semibold" : "bg-muted text-muted-foreground hover:text-foreground"
               }`}
             >
-              {st.charAt(0).toUpperCase() + st.slice(1)}
+              {st === "all" ? "All" : STATUS_BADGE[st].label}
+              <span className="ml-1 tabular-nums opacity-70">{st === "all" ? stats.total : stats[st] ?? 0}</span>
             </button>
           ))}
         </div>
-        <div className="w-full sm:w-64">
-          <Input
-            placeholder="Search provider, URL..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="h-8 text-xs"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 rounded-md bg-muted/60 px-1.5 py-1">
+            <span className="material-symbols-outlined pl-0.5 text-[14px] text-muted-foreground">savings</span>
+            {FREE_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                onClick={() => setFreeFilter(f.id)}
+                className={`rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  freeFilter === f.id ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {f.label}
+                <span className="ml-1 tabular-nums opacity-60">{f.id === "any" ? freeCounts.yes + freeCounts.no + freeCounts.unknown : freeCounts[f.id]}</span>
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              icon="search"
+              placeholder="Search name, id, URL, notice…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full sm:w-72"
+              inputClassName="h-8 text-xs"
+            />
+            <span className="whitespace-nowrap text-[11px] text-muted-foreground tabular-nums">
+              {filtered.length} / {providers.length}
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Test Key Input bar */}
-      <div className="flex items-center gap-3 bg-secondary/50 px-3 py-2 rounded-md border border-border text-xs">
-        <span className="material-symbols-outlined text-muted-foreground text-sm">key</span>
-        <span className="text-muted-foreground whitespace-nowrap">Optional Test Key for Verification:</span>
+      {/* Test key bar */}
+      <div className="flex items-center gap-3 rounded-lg border border-border bg-secondary/50 px-3 py-2 text-xs">
+        <span className="material-symbols-outlined text-sm text-muted-foreground">key</span>
+        <span className="whitespace-nowrap text-muted-foreground">Optional test key</span>
         <input
           type="password"
-          placeholder="Paste API Key here (optional for reachability test)..."
+          placeholder="Paste API key here (optional, used by endpoint verify)…"
           value={testKey}
           onChange={(e) => setTestKey(e.target.value)}
-          className="flex-1 bg-background border border-border rounded px-2 py-1 text-xs outline-none"
+          className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-primary/50"
         />
       </div>
 
-      {/* Provider List */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {filtered.map((p) => {
-          const badge = STATUS_BADGE[p.status] || STATUS_BADGE.candidate;
-          const free = FREE_BADGE[p.freeCheck?.freeUsable] || FREE_BADGE.unknown;
-          const isBusy = busyId === p.id;
-          return (
-            <Card key={p.id} className="p-4 flex flex-col justify-between gap-3 hover:border-primary/40 transition-colors">
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ProviderIcon
-                      providerId={p.id}
-                      size={28}
-                      className="rounded-md"
-                      alt={p.name}
-                      fallbackText={p.textIcon || p.id.slice(0, 2).toUpperCase()}
-                      fallbackColor="var(--primary)"
-                    />
-                    <div>
-                      <h3 className="font-semibold text-sm text-foreground flex items-center gap-2">
-                        {p.name}
-                        <Badge variant={badge.variant}>{badge.label}</Badge>
-                        <Badge variant={free.variant}>
-                          <span className="material-symbols-outlined text-[12px]!">{free.icon}</span> {free.label}
-                        </Badge>
-                      </h3>
-                      <div className="text-[11px] text-muted-foreground flex items-center gap-2 mt-0.5">
-                        <span>Source: {p.discoveredFrom}</span>
-                        {p.lastVerifiedAt && (
-                          <span>• Verified: {new Date(p.lastVerifiedAt).toLocaleTimeString()}</span>
-                        )}
+      {/* Provider table — click a row for full detail */}
+      <div className="relative max-h-[calc(100vh-19rem)] min-h-[22rem] overflow-auto rounded-xl border border-border bg-card">
+        <table className="w-full min-w-[64rem] table-fixed text-sm">
+          <colgroup>
+            <col className="w-[24%]" />
+            <col className="w-[9%]" />
+            <col className="w-[12%]" />
+            <col className="w-[17%]" />
+            <col className="w-[7%]" />
+            <col className="w-[10%]" />
+            <col className="w-[21%]" />
+          </colgroup>
+          <thead className="sticky top-0 z-10 bg-card">
+            <tr className="border-b">
+              {[
+                ["name", "Provider", "text-left"],
+                ["status", "Status", "text-left"],
+                ["free", "Free check", "text-left"],
+                ["source", "Source", "text-left"],
+                ["models", "Models", "text-right"],
+                ["verified", "Verified", "text-left"],
+              ].map(([key, label, align]) => (
+                <th key={key} scope="col" className={`px-3 py-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground ${align}`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort(key)}
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-left transition-colors hover:text-foreground ${
+                      sort.key === key ? "text-foreground font-semibold" : ""
+                    }`}
+                  >
+                    {label}
+                    {sortIcon(key)}
+                  </button>
+                </th>
+              ))}
+              <th scope="col" className="px-3 py-2.5 text-right text-xs font-medium whitespace-nowrap text-muted-foreground">
+                Actions
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.length === 0 && (
+              <tr>
+                  <td colSpan={7} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                    <div className="flex flex-col items-center gap-2">
+                      <span className="material-symbols-outlined text-3xl text-muted-foreground">search_off</span>
+                      No providers match this filter.
+                    </div>
+                  </td>
+              </tr>
+            )}
+            {filtered.map((p) => {
+              const badge = STATUS_BADGE[p.status] || STATUS_BADGE.candidate;
+              const freeKey = p.freeCheck?.freeUsable === "yes" || p.freeCheck?.freeUsable === "no" ? p.freeCheck.freeUsable : "unknown";
+              const free = FREE_BADGE[freeKey];
+              const isBusy = busyAction(p);
+              return (
+                <tr
+                  key={p.id}
+                  className="cursor-pointer border-b transition-colors last:border-0 hover:bg-secondary/60"
+                  onClick={() => setDetailId(p.id)}
+                >
+                  <td className="px-3 py-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <ProviderIcon
+                        providerId={p.id}
+                        size={26}
+                        className="shrink-0 rounded-md"
+                        alt={p.name}
+                        fallbackText={p.textIcon || String(p.id).slice(0, 2).toUpperCase()}
+                        fallbackColor="var(--primary)"
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-medium text-foreground" title={p.name}>
+                          {p.name || p.id}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-muted-foreground" title={p.baseUrl}>
+                          {truncate(p.baseUrl, 52)}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      title="Check free without billing (REA evidence → Jev)"
-                      disabled={isBusy}
-                      onClick={() => handleAction("checkFree", p.id)}
-                      className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground disabled:opacity-50"
-                    >
-                      <span className={`material-symbols-outlined text-base ${isBusy ? "animate-spin" : ""}`}>
-                        {isBusy ? "sync" : "savings"}
-                      </span>
-                    </button>
-                    <button
-                      title="Test Endpoint Ping"
-                      disabled={isBusy}
-                      onClick={() => handleAction("verify", p.id, { apiKey: testKey })}
-                      className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground disabled:opacity-50"
-                    >
-                      <span className={`material-symbols-outlined text-base ${isBusy ? "animate-spin" : ""}`}>
-                        {isBusy ? "sync" : "play_circle"}
-                      </span>
-                    </button>
-                    <button
-                      title="Generate Registry Draft"
-                      onClick={() => handleAction("generateDraft", p.id)}
-                      className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
-                    >
-                      <span className="material-symbols-outlined text-base">code</span>
-                    </button>
-                    <button
-                      title="Delete Candidate"
-                      onClick={() => handleAction("delete", p.id)}
-                      className="p-1 rounded hover:bg-muted text-error hover:text-error"
-                    >
-                      <span className="material-symbols-outlined text-base">delete</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="mt-3 bg-muted/40 p-2 rounded text-[11px] font-mono space-y-1 text-muted-foreground break-all">
-                  <div><strong className="text-foreground">BaseURL:</strong> {p.baseUrl}</div>
-                  {p.validateUrl && <div><strong className="text-foreground">ValidateURL:</strong> {p.validateUrl}</div>}
-                  {p.notice && <div className="text-foreground/80 font-sans mt-1">ℹ️ {p.notice}</div>}
-                  {p.verificationError && <div className="text-error font-sans">❌ {p.verificationError}</div>}
-                  {p.verificationNote && <div className="text-success font-sans">✅ {p.verificationNote} {p.latencyMs && `(${p.latencyMs}ms)`}</div>}
-                  {p.freeCheck && (
-                    <div className={`font-sans ${p.freeCheck.freeUsable === "yes" ? "text-success" : p.freeCheck.freeUsable === "no" ? "text-error" : "text-warning-foreground"}`}>
-                      {p.freeCheck.freeUsable === "yes" ? "✅" : p.freeCheck.freeUsable === "no" ? "❌" : "❔"} free without billing: <strong>{p.freeCheck.freeUsable}</strong>
-                      {" "}({p.freeCheck.source}{p.freeCheck.confidence != null ? `, ${Math.round(p.freeCheck.confidence * 100)}%` : ""})
-                      {p.freeCheck.error && <span className="text-muted-foreground"> — {p.freeCheck.error}</span>}
-                      {p.freeCheck.judgeModel && <span className="text-muted-foreground"> via {p.freeCheck.judgeModel}</span>}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <Badge variant={badge.variant} size="sm">{badge.label}</Badge>
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <Badge variant={free.variant} size="sm" icon={free.icon}>
+                      {free.label}
+                    </Badge>
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <div className="truncate text-[12px] text-muted-foreground" title={p.discoveredFrom}>
+                      {p.discoveredFrom || "—"}
                     </div>
-                  )}
-                  {!gateFor(p.id).green && gateFor(p.id).reason && (
-                    <div className="font-sans flex items-start gap-1 text-warning-foreground">
-                      <span className="material-symbols-outlined text-[13px] leading-4">info</span>
-                      <span>Install blocked: {gateFor(p.id).reason}</span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right text-[12px] tabular-nums text-muted-foreground">
+                    {modelCount(p) || "—"}
+                  </td>
+                  <td className="px-3 py-2.5 text-[12px] text-muted-foreground tabular-nums" title={fmtTime(p.lastVerifiedAt)}>
+                    {shortTime(p.lastVerifiedAt)}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        title="Check free without billing (REA evidence → Jev)"
+                        disabled={isBusy}
+                        onClick={() => handleAction("checkFree", p.id)}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <span className={`material-symbols-outlined text-base ${isBusy ? "animate-spin" : ""}`}>
+                          {isBusy ? "sync" : "savings"}
+                        </span>
+                      </button>
+                      <button
+                        title="Test endpoint ping"
+                        disabled={isBusy}
+                        onClick={() => handleAction("verify", p.id, { apiKey: testKey })}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <span className={`material-symbols-outlined text-base ${isBusy ? "animate-spin" : ""}`}>
+                          {isBusy ? "sync" : "play_circle"}
+                        </span>
+                      </button>
+                      <button
+                        title="Generate registry draft"
+                        onClick={() => handleAction("generateDraft", p.id)}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <span className="material-symbols-outlined text-base">code</span>
+                      </button>
+                      <button
+                        title="Open detail"
+                        onClick={() => setDetailId(p.id)}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <span className="material-symbols-outlined text-base">open_in_full</span>
+                      </button>
                     </div>
-                  )}
-                </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
 
-                {p.models && p.models.length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1">
-                    <span className="text-[11px] text-muted-foreground mr-1">Models:</span>
-                    {p.models.map((m) => (
-                      <span key={m.id} className="text-[10px] bg-secondary px-1.5 py-0.5 rounded font-mono text-foreground/80">
-                        {m.name || m.id}
-                      </span>
-                    ))}
-                  </div>
-                )}
+      {/* Detail modal — full metadata, evidence, gate reason and actions */}
+      {detail && (
+        <Modal
+          isOpen={!!detail}
+          onClose={() => setDetailId(null)}
+              title={detail.name || detail.id}
+          className="sm:max-w-[110rem]"
+          footer={
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busyAction(detail)}
+                  onClick={() => handleAction("checkFree", detail.id)}
+                >
+                  <span className={`material-symbols-outlined text-sm ${busyAction(detail) ? "animate-spin" : ""}`}>
+                    {busyAction(detail) ? "sync" : "savings"}
+                  </span>{" "}
+                  Check free
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busyAction(detail)}
+                  onClick={() => handleAction("verify", detail.id, { apiKey: testKey })}
+                >
+                  <span className={`material-symbols-outlined text-sm ${busyAction(detail) ? "animate-spin" : ""}`}>
+                    {busyAction(detail) ? "sync" : "play_circle"}
+                  </span>{" "}
+                  Test endpoint
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => handleAction("generateDraft", detail.id)}>
+                  <span className="material-symbols-outlined text-sm">code</span> Registry draft
+                </Button>
               </div>
-
-              <div className="flex items-center justify-between border-t border-border pt-2.5 mt-1 text-xs">
-                <div className="flex items-center gap-1.5">
-                  {p.status !== "registered" && (
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      onClick={() => handleAction("updateStatus", p.id, { status: "registered" })}
-                    >
-                      Mark as Registered
-                    </Button>
-                  )}
-                  {p.status !== "ignored" && (
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => handleAction("updateStatus", p.id, { status: "ignored" })}
-                    >
-                      Ignore
-                    </Button>
-                  )}
-                </div>
-                {p.website && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {detail.website && (
                   <a
-                    href={p.website}
+                    href={detail.website}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-0.5 text-primary hover:underline text-[11px]"
+                    className="inline-flex items-center gap-0.5 text-[11px] text-primary hover:underline"
                   >
                     Docs / Web <span className="material-symbols-outlined text-[12px]!">open_in_new</span>
                   </a>
                 )}
+                {detail.status !== "registered" && (
+                  <Button variant="outline" size="sm" onClick={() => handleAction("updateStatus", detail.id, { status: "registered" })}>
+                    Mark registered
+                  </Button>
+                )}
+                {detail.status !== "ignored" && (
+                  <Button variant="ghost" size="sm" onClick={() => handleAction("updateStatus", detail.id, { status: "ignored" })}>
+                    Ignore
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-danger hover:text-danger"
+                  onClick={async () => {
+                    if (!confirm(`Delete ${detail.name || detail.id}? This removes the candidate entry.`)) return;
+                    await handleAction("delete", detail.id);
+                    setDetailId(null);
+                  }}
+                >
+                  <span className="material-symbols-outlined text-sm">delete</span> Delete
+                </Button>
               </div>
-            </Card>
-          );
-        })}
-      </div>
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={(STATUS_BADGE[detail.status] || STATUS_BADGE.candidate).variant}>
+                {(STATUS_BADGE[detail.status] || STATUS_BADGE.candidate).label}
+              </Badge>
+              {(() => {
+                const k = detail.freeCheck?.freeUsable === "yes" || detail.freeCheck?.freeUsable === "no" ? detail.freeCheck.freeUsable : "unknown";
+                const f = FREE_BADGE[k];
+                return (
+                  <Badge variant={f.variant} icon={f.icon}>
+                    {f.label}
+                  </Badge>
+                );
+              })()}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{detail.id}</code>
+              {detail.format && <Badge variant="default">{detail.format}</Badge>}
+              {detail.noAuth && <Badge variant="default">no auth</Badge>}
+            </div>
+
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-xs md:grid-cols-4">
+              {[
+                ["Source", detail.discoveredFrom || "—"],
+                ["Latency", detail.latencyMs ? `${detail.latencyMs} ms` : "—"],
+                ["Verified at", fmtTime(detail.lastVerifiedAt)],
+                ["Installed at", fmtTime(detail.installedAt)],
+                ["Free checked", fmtTime(detail.freeCheck?.checkedAt)],
+                ["Models", String(modelCount(detail))],
+                ["Free confidence", typeof detail.freeCheck?.confidence === "number" ? `${Math.round(detail.freeCheck.confidence * 100)}%` : "n/a"],
+                ["Judge", detail.freeCheck?.judgeModel || detail.freeCheck?.source || "—"],
+              ].map(([k, v]) => (
+                <div key={k} className="min-w-0">
+                  <dt className="text-[11px] text-muted-foreground">{k}</dt>
+                  <dd className="truncate text-foreground" title={String(v)}>{v}</dd>
+                </div>
+              ))}
+            </dl>
+
+            <div className="space-y-1.5 rounded-lg bg-muted/40 p-3 text-[11px]">
+              <div className="flex gap-2">
+                <span className="w-20 shrink-0 text-muted-foreground">BaseURL</span>
+                <span className="break-all font-mono text-foreground">{detail.baseUrl}</span>
+              </div>
+              {detail.validateUrl && (
+                <div className="flex gap-2">
+                  <span className="w-20 shrink-0 text-muted-foreground">ValidateURL</span>
+                  <span className="break-all font-mono text-foreground">{detail.validateUrl}</span>
+                </div>
+              )}
+              {detail.notice && (
+                <div className="flex gap-2 pt-1">
+                  <span className="material-symbols-outlined text-[14px] leading-4 text-muted-foreground">info</span>
+                  <span className="text-foreground/80">{detail.notice}</span>
+                </div>
+              )}
+              {detail.verificationNote && (
+                <div className="flex gap-2 font-sans text-success">
+                  <span className="material-symbols-outlined text-[14px] leading-4">check_circle</span>
+                  <span>
+                    {detail.verificationNote}
+                    {detail.latencyMs ? ` (${detail.latencyMs} ms)` : ""}
+                  </span>
+                </div>
+              )}
+              {detail.verificationError && (
+                <div className="flex gap-2 font-sans text-danger">
+                  <span className="material-symbols-outlined text-[14px] leading-4">error</span>
+                  <span className="break-all">{detail.verificationError}</span>
+                </div>
+              )}
+            </div>
+
+            {detail.freeCheck && (
+              <div className="space-y-2 rounded-lg border border-border p-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-medium text-foreground">Free check</span>
+                  <code className="font-mono text-[11px] text-muted-foreground">{detail.freeCheck.source || "—"}</code>
+                  {typeof detail.freeCheck.confidence === "number" && (
+                    <span className="text-[11px] text-muted-foreground">{Math.round(detail.freeCheck.confidence * 100)}% confidence</span>
+                  )}
+                  {detail.freeCheck.judgeModel && (
+                    <span className="text-[11px] text-muted-foreground">via {detail.freeCheck.judgeModel}</span>
+                  )}
+                </div>
+                {detail.freeCheck.evidence && (
+                  <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-foreground/80">{detail.freeCheck.evidence}</p>
+                )}
+                {detail.freeCheck.error && (
+                  <p className="break-all font-mono text-[10px] text-danger">{detail.freeCheck.error}</p>
+                )}
+                {detail.freeCheck.attempts?.length > 0 && (
+                  <p className="break-all font-mono text-[10px] text-muted-foreground">
+                    judges: {detail.freeCheck.attempts.map((a) => `${a.model} → ${a.error}`).join(" | ")}
+                  </p>
+                )}
+                {(() => {
+                  const g = gateFor(detail.id);
+                  return g.green ? (
+                    <div className="flex items-start gap-1.5 rounded border border-border bg-muted px-2.5 py-2 text-[11px]">
+                      <span className="material-symbols-outlined text-sm text-success">check_circle</span>
+                      <span>Passes the free-without-billing gate — registry install needs no override.</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-1.5 rounded border border-border bg-muted px-2.5 py-2 text-[11px] leading-relaxed">
+                      <span className="material-symbols-outlined text-sm text-warning">info</span>
+                      <span>
+                        <strong className="text-foreground">Install gated</strong> — {g.reason}{" "}
+                        <span className="text-muted-foreground">
+                          (the draft modal still lets you <strong className="text-foreground">Install anyway (force)</strong>)
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {modelCount(detail) > 0 && (
+              <div>
+                <div className="mb-1.5 text-[11px] text-muted-foreground">Models ({modelCount(detail)})</div>
+                <div className="flex flex-wrap gap-1">
+                  {detail.models.map((m) => (
+                    <span key={m.id || m.name} className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-foreground/80">
+                      {m.name || m.id}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
 
       {/* Add Candidate Modal */}
       {addModal && (
         <Modal isOpen={addModal} onClose={() => setAddModal(false)} title="Add Provider Candidate">
           <form onSubmit={handleAddSubmit} className="space-y-3 p-1">
             <div>
-              <label className="text-xs font-medium block mb-1">Provider ID (kebab-case)</label>
+              <label className="mb-1 block text-xs font-medium">Provider ID (kebab-case)</label>
               <Input
                 placeholder="e.g. cerebras-free"
                 value={newProv.id}
@@ -441,7 +752,7 @@ export default function ProviderSnifferClient() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium block mb-1">Display Name</label>
+              <label className="mb-1 block text-xs font-medium">Display Name</label>
               <Input
                 placeholder="e.g. Cerebras Free Tier"
                 value={newProv.name}
@@ -450,7 +761,7 @@ export default function ProviderSnifferClient() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium block mb-1">Base URL</label>
+              <label className="mb-1 block text-xs font-medium">Base URL</label>
               <Input
                 placeholder="https://api.cerebras.ai/v1/chat/completions"
                 value={newProv.baseUrl}
@@ -460,7 +771,7 @@ export default function ProviderSnifferClient() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium block mb-1">Validate URL (Optional)</label>
+              <label className="mb-1 block text-xs font-medium">Validate URL (Optional)</label>
               <Input
                 placeholder="https://api.cerebras.ai/v1/models"
                 value={newProv.validateUrl}
@@ -469,7 +780,7 @@ export default function ProviderSnifferClient() {
               />
             </div>
             <div>
-              <label className="text-xs font-medium block mb-1">Notice / Description</label>
+              <label className="mb-1 block text-xs font-medium">Notice / Description</label>
               <Input
                 placeholder="e.g. 1M tokens/day limit"
                 value={newProv.notice}
@@ -501,7 +812,7 @@ export default function ProviderSnifferClient() {
             <p className="text-xs text-muted-foreground">
               Copy this JS file into <code>{draftModal.filename}</code> to officially wire this provider into 9router.
             </p>
-            <pre className="p-3 bg-muted rounded font-mono text-[11px] max-h-96 overflow-auto border border-border whitespace-pre">
+            <pre className="max-h-96 overflow-auto rounded border border-border bg-muted p-3 font-mono text-[11px] whitespace-pre">
               {draftModal.code}
             </pre>
 
@@ -524,7 +835,7 @@ export default function ProviderSnifferClient() {
               }
               return (
                 <div className="flex items-start gap-1.5 rounded border border-border bg-muted px-2.5 py-2 text-[11px] leading-relaxed">
-                  <span className="material-symbols-outlined text-sm text-warning-foreground">info</span>
+                  <span className="material-symbols-outlined text-sm text-warning">info</span>
                   <span className="space-y-1">
                     <span className="block">
                       <strong className="text-foreground">Chưa pass Check free</strong> — {g.reason}
@@ -534,7 +845,7 @@ export default function ProviderSnifferClient() {
                       <code className="font-mono"> open-sse/providers/registry/</code> và bỏ qua gate.
                     </span>
                     {fc?.attempts?.length > 0 && (
-                      <span className="block font-mono text-[10px] text-muted-foreground break-all">
+                      <span className="block break-all font-mono text-[10px] text-muted-foreground">
                         judges: {fc.attempts.map((a) => `${a.model} → ${a.error}`).join(" | ")}
                       </span>
                     )}

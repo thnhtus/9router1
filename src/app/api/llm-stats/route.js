@@ -7,8 +7,9 @@ import { AI_MODELS } from "@/shared/constants/config";
 import { getProviderAlias } from "@/shared/constants/providers";
 import {
   getApiKey, setApiKey, readCatalog, writeCatalog, readRoles, writeRoles,
-  fetchCatalog, matchCatalog, costTier, suggestRole, buildProfile, scoreRanks,
+  fetchCatalog, matchCatalog, costTier, suggestRole, buildProfile, scoreRanks, fitScore, ranksTop,
   readAutoRoles, readAutoLabelOff, writeAutoLabelOff, deriveRoles, isCatalogFresh,
+  ALL_AUTO_LABELS,
 } from "@/lib/llmStats.js";
 
 export const dynamic = "force-dynamic";
@@ -71,8 +72,14 @@ export async function GET() {
       .filter(([, info]) => !(disabled[info.provider] || []).includes(info.model))
       .map(([id, info]) => {
         const entry = catalog?.models ? matchCatalog(info.model, catalog.models) : null;
+        const entryKey = entry?.id;
+        const keys = entryKey && entryKey !== id ? [entryKey, id] : [id];
+        const off = [...new Set(keys.flatMap((k) => (Array.isArray(autoLabelOff[k]) ? autoLabelOff[k] : [])))];
         const manual = roles[id] || "";
-        const auto = labelsAuto[id] || "";
+        // Suppressed labels are dropped from the automatic set the UI shows and the assigner reads,
+        // so a suppressed label can never appear as an assignment's `label` (FR-011, T027).
+        const autoRaw = keys.flatMap((k) => String(labelsAuto[k] || "").split(",")).map((s) => s.trim()).filter(Boolean);
+        const auto = [...new Set(autoRaw)].filter((l) => !off.includes(l)).join(", ");
         const labelSet = new Set();
         for (const part of [manual, auto].flatMap((s) => String(s).split(","))) { const t = part.trim(); if (t) labelSet.add(t); }
         return {
@@ -80,8 +87,12 @@ export async function GET() {
           stats: entry, tier: costTier(id, entry),
           suggestedRole: suggestRole(entry, catalog?.models), role: manual,
           labels: [...labelSet].join(", "),
+          labelsManual: manual,
           labelsAuto: auto,
-          autoLabelOff: autoLabelOff[id] || [],
+          autoLabelOff: off,
+          matched: !!entry,
+          ranksTop: ranksTop(entry, catalog?.models),
+          fit: fitScore(entry, catalog?.models, "L3-L4"),
           profile: buildProfile(id, entry, manual || auto, catalog?.models),
           // Percentile 1-100 per category (100 = best): raw scores mix scales, so charts use this.
           ranks: Object.fromEntries(scoreRanks(entry, catalog?.models).map(([k, p]) => [k, 101 - p])),
@@ -95,6 +106,7 @@ export async function GET() {
       fetchedAt: catalog?.fetchedAt || null,
       catalogSize: catalog?.models?.length || 0,
       catalogFresh: isCatalogFresh(catalog),
+      catalogAgeMs: catalog?.fetchedAt ? Date.now() - Date.parse(catalog.fetchedAt) : null,
       source: catalog?.source || null,
       combos: combos.map((c) => ({ id: c.id, name: c.name, models: c.models })),
       models,
@@ -124,15 +136,38 @@ export async function POST(request) {
     }
     if (body.suppressAutoLabel && typeof body.suppressAutoLabel === "object") {
       const off = await readAutoLabelOff();
-      for (const [model, labels] of Object.entries(body.suppressAutoLabel)) {
+      const raw = body.suppressAutoLabel;
+      // Contract shape: { id, off: boolean } — a whole-model switch, stored as the ALL sentinel.
+      if (typeof raw.id === "string") {
+        if (!raw.id.trim()) return NextResponse.json({ error: "id and boolean off required" }, { status: 400 });
+        if (raw.id.length > 200) return NextResponse.json({ error: "id too long" }, { status: 400 });
+        if (typeof raw.off !== "boolean") return NextResponse.json({ error: "id and boolean off required" }, { status: 400 });
+        const model = raw.id.slice(0, 200);
+        if (raw.off) off[model] = [ALL_AUTO_LABELS]; else delete off[model];
+        await writeAutoLabelOff(off);
+        await deriveRoles(await readCatalog());
+        return NextResponse.json({ ok: true, id: model, autoLabelOff: raw.off });
+      }
+      // Per-label shape: { "<model>": ["label", ...] } — REPLACE semantics, so an empty list
+      // restores every suppressed label instead of silently keeping the old ones.
+      for (const [model, labels] of Object.entries(raw)) {
         if (!Array.isArray(labels)) continue;
-        const cur = new Set(Array.isArray(off[model]) ? off[model] : []);
-        for (const l of labels) cur.add(String(l).slice(0, 60));
-        off[String(model).slice(0, 200)] = [...cur];
+        const key = String(model).slice(0, 200);
+        const next = [...new Set(labels.map((l) => String(l).slice(0, 60)).filter(Boolean))];
+        if (next.length) off[key] = next; else delete off[key];
       }
       await writeAutoLabelOff(off);
       await deriveRoles(await readCatalog());
       return NextResponse.json({ ok: true });
+    }
+    if (body.action === "autolabel" && typeof body.model !== "string") {
+      const catalog = await readCatalog();
+      if (!catalog?.models?.length) return NextResponse.json({ error: "No ranking data yet — run sync first" }, { status: 400 });
+      const res = await deriveRoles(catalog);
+      return NextResponse.json({
+        ok: true, labelled: res.labelled, skipped: res.skipped, fetchedAt: catalog.fetchedAt,
+        ...(isCatalogFresh(catalog) ? {} : { stale: true }),
+      });
     }
     if (body.action === "autolabel" && typeof body.model === "string" && typeof body.label === "string") {
       const model = body.model.slice(0, 200);

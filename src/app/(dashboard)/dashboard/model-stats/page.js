@@ -122,9 +122,20 @@ export default function ModelStatsPage() {
     } finally { setBusy(""); }
   };
 
-  // Suppress / restore one automatic label; the route re-derives the whole snapshot.
-  const toggleAutoLabel = (modelId, label, suppress) =>
+  // Suppress / restore one automatic label. Suppressing adds to the off set;
+  // restoring removes it from the off set (the derive filter would otherwise keep
+  // hiding the label even after the user asked for it back).
+  const toggleAutoLabel = (modelId, label, suppress) => {
+    if (!suppress) {
+      const model = (data?.models || []).find((m) => m.id === modelId);
+      if (model && Array.isArray(model.autoLabelOff) && model.autoLabelOff.includes(label)) {
+        const off = model.autoLabelOff.filter((x) => x !== label);
+        post("Label", { suppressAutoLabel: { [modelId]: off } });
+        return;
+      }
+    }
     post("Label", suppress ? { suppressAutoLabel: { [modelId]: [label] } } : { action: "autolabel", model: modelId, label, enabled: true });
+  };
 
   const toggleSort = (key) => setSort((s) => ({ key, dir: s.key === key ? -s.dir : key === "id" ? 1 : -1 }));
   const SORT_VAL = {
