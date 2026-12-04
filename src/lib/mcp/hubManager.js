@@ -20,6 +20,8 @@ import {
   GET_API_TOOL,
   RUN_CODE_TOOL,
   buildProfileApi,
+  codeModeResourceTarget,
+  codeModeResources,
   handleCodeModeCall,
   invalidateApiCache,
   isReservedToolName,
@@ -446,6 +448,9 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
         protocolVersion,
         capabilities: {
           tools: { listChanged: true },
+          ...(normalizeCodeModeConfig(profile.codeMode).enabled
+            ? { resources: { listChanged: false } }
+            : {}),
         },
         serverInfo: {
           name: profile.isDefault ? "9router-mcp-hub" : `9router-mcp-hub:${profile.slug}`,
@@ -572,7 +577,33 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
 
   // Optional MCP methods return empty collections cleanly for clients that probe them
   if (method === "resources/list") {
-    return { status: 200, payload: jsonRpcResult(id, { resources: [] }) };
+    const cfg = normalizeCodeModeConfig(profile.codeMode);
+    if (!cfg.enabled) return { status: 200, payload: jsonRpcResult(id, { resources: [] }) };
+    return {
+      status: 200,
+      payload: jsonRpcResult(id, { resources: codeModeResources(profile) }),
+    };
+  }
+
+  if (method === "resources/read") {
+    const cfg = normalizeCodeModeConfig(profile.codeMode);
+    const uri = String(params?.uri || "");
+    const target = codeModeResourceTarget(profile, uri, cfg);
+    if (!target) {
+      return { status: 200, payload: jsonRpcError(id, -32602, `Unknown resource: ${uri || "(missing uri)"}`) };
+    }
+    const aggregated = await getProfileAggregatedTools(profile.slug, {
+      connectMissing: true,
+      credential: activeCredential,
+    });
+    const spec = buildProfileApi(profile, aggregated.tools, aggregated.routeMap);
+    const text = target.format === "json" ? spec.jsonText : spec.apiText;
+    return {
+      status: 200,
+      payload: jsonRpcResult(id, {
+        contents: [{ uri: target.uri, mimeType: target.mimeType, text }],
+      }),
+    };
   }
   if (method === "prompts/list") {
     return { status: 200, payload: jsonRpcResult(id, { prompts: [] }) };

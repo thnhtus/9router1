@@ -237,6 +237,7 @@ export function buildApiSpec({ profile, tools, routeMap, maxChars = API_MAX_CHAR
     hash,
     toolCount: safeTools.length,
     truncated: chosen.truncated,
+    nsSpec: chosen.nsSpec,
     servers: groups.map((g) => ({
       slug: g.serverSlug,
       name: g.serverName,
