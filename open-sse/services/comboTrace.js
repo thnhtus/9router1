@@ -16,7 +16,7 @@ export function startComboTrace(combo, strategy, models) {
     endedAt: null,
     status: "trying",
     cost: null,
-    attempts: models.map((model) => ({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null })),
+    attempts: models.map((model) => ({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null, assignment: null })),
   };
   store.runs.unshift(run);
   if (store.runs.length > MAX) store.runs.length = MAX;
@@ -32,6 +32,8 @@ export function startComboTrace(combo, strategy, models) {
     run(i, fn) { return als.run({ run, i }, fn); },
     // model: the attempt switched to another model (orchestrate worker failover).
     trying(i, model) { t0 = Date.now(); Object.assign(run.attempts[i], { status: "trying", at: t0 }, model ? { model } : {}); },
+    // record: why this subtask went to this worker ({need,label,rankTop,tier,proposed,resolution,reason}).
+    assign(i, record) { if (record) Object.assign(run.attempts[i], { assignment: record }); },
     failed(i, code, reason, errKind = null) {
       Object.assign(run.attempts[i], { status: "failed", code: code ?? null, reason: reason ? String(reason).slice(0, 200) : null, kind: errKind ?? null, ms: Date.now() - (run.attempts[i].at ?? t0) });
     },

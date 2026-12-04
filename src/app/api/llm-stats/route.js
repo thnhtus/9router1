@@ -8,6 +8,7 @@ import { getProviderAlias } from "@/shared/constants/providers";
 import {
   getApiKey, setApiKey, readCatalog, writeCatalog, readRoles, writeRoles,
   fetchCatalog, matchCatalog, costTier, suggestRole, buildProfile, scoreRanks,
+  readAutoRoles, readAutoLabelOff, writeAutoLabelOff, deriveRoles, isCatalogFresh,
 } from "@/lib/llmStats.js";
 
 export const dynamic = "force-dynamic";
@@ -18,8 +19,9 @@ const NON_CHAT_RE = /embed|image|imagen|tts|whisper|audio|ocr/i;
 
 export async function GET() {
   try {
-    const [conns, disabled, catalog, roles, key, combos] = await Promise.all([
+    const [conns, disabled, catalog, roles, key, combos, labelsAuto, autoLabelOff] = await Promise.all([
       getProviderConnections({ isActive: true }), getDisabledModels(), readCatalog(), readRoles(), getApiKey(), getCombos(),
+      readAutoRoles(), readAutoLabelOff(),
     ]);
     const active = new Set(conns.flatMap((c) => [c.provider, getProviderAlias(c.provider)]).filter(Boolean));
 
@@ -69,11 +71,18 @@ export async function GET() {
       .filter(([, info]) => !(disabled[info.provider] || []).includes(info.model))
       .map(([id, info]) => {
         const entry = catalog?.models ? matchCatalog(info.model, catalog.models) : null;
+        const manual = roles[id] || "";
+        const auto = labelsAuto[id] || "";
+        const labelSet = new Set();
+        for (const part of [manual, auto].flatMap((s) => String(s).split(","))) { const t = part.trim(); if (t) labelSet.add(t); }
         return {
           id, provider: info.provider, name: info.name,
           stats: entry, tier: costTier(id, entry),
-          suggestedRole: suggestRole(entry, catalog?.models), role: roles[id] || "",
-          profile: buildProfile(id, entry, roles[id], catalog?.models),
+          suggestedRole: suggestRole(entry, catalog?.models), role: manual,
+          labels: [...labelSet].join(", "),
+          labelsAuto: auto,
+          autoLabelOff: autoLabelOff[id] || [],
+          profile: buildProfile(id, entry, manual || auto, catalog?.models),
           // Percentile 1-100 per category (100 = best): raw scores mix scales, so charts use this.
           ranks: Object.fromEntries(scoreRanks(entry, catalog?.models).map(([k, p]) => [k, 101 - p])),
           combos: comboOf.get(id) || [],
@@ -85,6 +94,7 @@ export async function GET() {
       hasKey: !!key,
       fetchedAt: catalog?.fetchedAt || null,
       catalogSize: catalog?.models?.length || 0,
+      catalogFresh: isCatalogFresh(catalog),
       source: catalog?.source || null,
       combos: combos.map((c) => ({ id: c.id, name: c.name, models: c.models })),
       models,
@@ -95,6 +105,7 @@ export async function GET() {
 }
 
 // POST { apiKey } | { action: "sync" } | { roles: { "<model>": "<role>" } }
+// | { suppressAutoLabel: { "<model>": ["label"] } } | { action: "autolabel", model, label, enabled }
 export async function POST(request) {
   let body;
   try { body = await request.json(); } catch { return NextResponse.json({ error: "Invalid JSON" }, { status: 400 }); }
@@ -111,11 +122,35 @@ export async function POST(request) {
       await writeRoles(clean);
       return NextResponse.json({ ok: true });
     }
+    if (body.suppressAutoLabel && typeof body.suppressAutoLabel === "object") {
+      const off = await readAutoLabelOff();
+      for (const [model, labels] of Object.entries(body.suppressAutoLabel)) {
+        if (!Array.isArray(labels)) continue;
+        const cur = new Set(Array.isArray(off[model]) ? off[model] : []);
+        for (const l of labels) cur.add(String(l).slice(0, 60));
+        off[String(model).slice(0, 200)] = [...cur];
+      }
+      await writeAutoLabelOff(off);
+      await deriveRoles(await readCatalog());
+      return NextResponse.json({ ok: true });
+    }
+    if (body.action === "autolabel" && typeof body.model === "string" && typeof body.label === "string") {
+      const model = body.model.slice(0, 200);
+      const label = body.label.slice(0, 60);
+      const off = await readAutoLabelOff();
+      const cur = new Set(Array.isArray(off[model]) ? off[model] : []);
+      if (body.enabled === false) cur.add(label); else cur.delete(label);
+      off[model] = [...cur];
+      await writeAutoLabelOff(off);
+      await deriveRoles(await readCatalog());
+      return NextResponse.json({ ok: true, autoLabelOff: off[model] });
+    }
     if (body.action === "sync") {
       const key = await getApiKey();
       if (!key) return NextResponse.json({ error: "Set the llm-stats API key first" }, { status: 400 });
       const { models, source, mcpError } = await fetchCatalog(key);
       const saved = await writeCatalog(models, source);
+      await deriveRoles(saved);
       return NextResponse.json({ ok: true, fetchedAt: saved.fetchedAt, catalogSize: models.length, source, mcpError });
     }
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });

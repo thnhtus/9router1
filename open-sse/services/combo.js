@@ -1492,12 +1492,15 @@ const ORCHESTRATE_DEFAULTS = {
 const estTokens = (v) => Math.ceil((typeof v === "string" ? v : JSON.stringify(v ?? "")).length / 4);
 
 // profiles: { model: "role: X; cost: tier; ..." | null } from llmStats, so the planner assigns by capability.
+// `need` is optional: the ranking layer turns it into a concrete worker pick (assign), and the
+// planner's own `worker` stays the fallback when ranking cannot participate.
+const ORCHESTRATE_NEEDS = ["coding", "reasoning", "agent", "chat"];
 function buildPlannerPrompt(max, workers, profiles = {}) {
   const list = workers.map((w) => (profiles[w] ? `- ${w} (${profiles[w]})` : `- ${w}`)).join("\n");
   return [
     "You are the PLANNER of a multi-agent team. Decide whether the user's latest request benefits from being split into independent subtasks that worker models solve in parallel (research angles, separate components, alternatives to compare).",
     `Available workers (pick the one whose role fits; prefer cheaper ones for simple subtasks):\n${list}\nWorkers see ONLY their instruction, not this conversation, so put every needed fact into it. Never include secrets, API keys or credentials.`,
-    `Reply with ONLY a JSON object: {"subtasks":[{"title":"...","worker":"one of the available workers","instruction":"self-contained instruction with all needed context"}]} using 2-${max} subtasks, or {"subtasks":[]} when the request is simple, conversational, or not parallelizable.`,
+    `Reply with ONLY a JSON object: {"subtasks":[{"title":"...","worker":"one of the available workers","need":"coding|reasoning|agent|chat (optional, the capability the subtask needs)","instruction":"self-contained instruction with all needed context"}]} using 2-${max} subtasks, or {"subtasks":[]} when the request is simple, conversational, or not parallelizable.`,
   ].join("\n");
 }
 
@@ -1508,7 +1511,7 @@ function parseJsonObject(text) {
   try { return JSON.parse(m[0]); } catch { return null; }
 }
 
-function parsePlan(text, max, workers = []) {
+function parsePlan(text, max, workers = [], vocab = null) {
   const list = parseJsonObject(text)?.subtasks;
   if (!Array.isArray(list)) return [];
   return list
@@ -1517,6 +1520,8 @@ function parsePlan(text, max, workers = []) {
     .map((s, i) => ({
       title: String(s.title || `Subtask ${i + 1}`),
       instruction: s.instruction.trim(),
+      // Unknown or absent capability → null: assignment then falls back to fit/price, as before.
+      need: Array.isArray(vocab) && vocab.includes(s?.need) ? s.need : null,
       worker: workers.includes(s.worker) ? s.worker : workers[i % workers.length],
     }));
 }
@@ -1631,9 +1636,14 @@ async function summarizeLargeToolResults(body, handleSingleModel, model, log, se
  *
  * @param {Object} options - same shape as handleFusionChat; plannerModel falls back to models[0]
  */
-export async function handleOrchestrateChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, profiles, sessionId = null, dropFails = COMBO_DROP_FAILS }) {
+export async function handleOrchestrateChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, profiles, sessionId = null, dropFails = COMBO_DROP_FAILS, assign = null, pickPlanner = null }) {
   const workers = Array.isArray(models) ? models.filter(Boolean) : [];
-  const planner = plannerModel && plannerModel.trim() ? plannerModel.trim() : workers[0];
+  // Auto planner: only when the combo names none. `pickPlanner` is injected by the caller
+  // (open-sse never imports src/), and returning null keeps today's workers[0].
+  const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
+  let autoPlanner = null;
+  if (!explicitPlanner) { try { autoPlanner = pickPlanner?.() || null; } catch { autoPlanner = null; } }
+  const planner = explicitPlanner || autoPlanner || workers[0];
   if (!planner) {
     return new Response(
       JSON.stringify({ error: { message: "Orchestrate combo has no models" } }),
@@ -1699,17 +1709,34 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   }
 
   // 1. Plan.
-  let subtasks = parsePlan(await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workers, profiles || {})), cfg.maxSubtasks, workers);
+  let subtasks = parsePlan(await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workers, profiles || {})), cfg.maxSubtasks, workers, ORCHESTRATE_NEEDS);
   if (budget) {
     let used = convCost;
     subtasks = subtasks.filter((s) => (used += estTokens(s.instruction)) <= budget);
   }
-  log.info("ORCHESTRATE", `Combo "${comboName}" | planner=${planner} | subtasks=${subtasks.length}`);
+  log.info("ORCHESTRATE", `Combo "${comboName}" | planner=${planner}${autoPlanner ? " (auto)" : ""} | subtasks=${subtasks.length}`);
   if (subtasks.length < 2) return handleSingleModel(body, planner);
+
+  // 1b. Ranking-driven assignment (optional injection). A null record means "no opinion",
+  // so the planner's pick stands and behaviour is unchanged; `assign` never throws.
+  if (assign) {
+    const load = {};
+    const cooling = new Set(workers.filter((w) => isPanelCoolingDown(w)));
+    subtasks = subtasks.map((s) => {
+      let record = null;
+      try { record = assign({ need: s.need, level, proposed: s.worker, workers, load, exclude: cooling }) || null; } catch { record = null; }
+      const worker = record?.worker && workers.includes(record.worker) ? record.worker : s.worker;
+      load[worker] = (load[worker] || 0) + 1;
+      return worker === s.worker ? { ...s, assignment: record } : { ...s, worker, assignment: record };
+    });
+    const overruled = subtasks.filter((s) => s.assignment?.resolution === "overruled").length;
+    log.info("ORCHESTRATE", `assignment: ${subtasks.filter((s) => s.assignment).length}/${subtasks.length} ranked, ${overruled} overruled`);
+  }
 
   // One trace attempt per subtask (Fallback Chain card); attempt model follows failover.
   const trace = startComboTrace(comboName, "orchestrate", subtasks.map((s) => s.worker));
   const callWorker = (i, s, worker, feedback) => {
+    if (s.assignment) trace.assign(i, s.assignment);
     trace.trying(i, worker);
     return withTimeout(trace.run(i, () => handleSingleModel(isolatedTurn(base, buildWorkerPrompt(s, feedback)), worker, true)), cfg.workerTimeoutMs)
       .then(async (res) => {

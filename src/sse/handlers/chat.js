@@ -37,7 +37,7 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { enforceKeyLimitsForRequest } from "../services/keyLimits.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
-import { getRoutingProfiles, getModelTiers } from "@/lib/llmStats.js";
+import { getRoutingProfiles, getModelTiers, buildOrchestrateAssigner } from "@/lib/llmStats.js";
 import { augmentModelsWithSmartPool } from "open-sse/services/smartAutoPool.js";
 import { consumeEscalationBudget } from "open-sse/services/systemoneRouter.js";
 import { retrieveMemories } from "@/lib/db/repos/agentMemoriesRepo.js";
@@ -241,6 +241,9 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
 
     if (comboStrategy === "fusion" || comboStrategy === "orchestrate") {
       log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy})`);
+      const orchestrating = comboStrategy === "orchestrate";
+      // Ranking-driven assignment is optional: a null bundle keeps today's planner/round-robin path.
+      const ranker = orchestrating ? await buildOrchestrateAssigner(comboModels) : null;
       const multi = comboStrategy === "fusion" ? handleFusionChat : handleOrchestrateChat;
       return multi({
         body,
@@ -258,7 +261,9 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
         judgeModel: comboStrategies[modelStr]?.judgeModel,
         plannerModel: comboStrategies[modelStr]?.judgeModel,
         tuning: comboStrategy === "fusion" ? comboStrategies[modelStr]?.fusionTuning : comboStrategies[modelStr]?.orchestrateTuning,
-        profiles: comboStrategy === "orchestrate" ? await getRoutingProfiles(comboModels) : undefined,
+        profiles: orchestrating ? await getRoutingProfiles(comboModels) : undefined,
+        assign: ranker?.assign || null,
+        pickPlanner: ranker?.pickPlanner || null,
         sessionId,
         dropFails: Number.isInteger(comboStrategies[modelStr]?.dropFails) ? comboStrategies[modelStr].dropFails : undefined,
       });
@@ -432,6 +437,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const nestedSessionId = nestedSession?.sessionId || null;
       if (comboStrategy === "fusion" || comboStrategy === "orchestrate") {
         log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy})`);
+        const orchestrating = comboStrategy === "orchestrate";
+        const ranker = orchestrating ? await buildOrchestrateAssigner(comboModels) : null;
         const multi = comboStrategy === "fusion" ? handleFusionChat : handleOrchestrateChat;
         return multi({
           body,
@@ -449,8 +456,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           judgeModel: comboStrategies[modelStr]?.judgeModel,
           plannerModel: comboStrategies[modelStr]?.judgeModel,
           tuning: comboStrategy === "fusion" ? comboStrategies[modelStr]?.fusionTuning : comboStrategies[modelStr]?.orchestrateTuning,
-        profiles: comboStrategy === "orchestrate" ? await getRoutingProfiles(comboModels) : undefined,
-        sessionId: nestedSessionId,
+          profiles: orchestrating ? await getRoutingProfiles(comboModels) : undefined,
+          assign: ranker?.assign || null,
+          pickPlanner: ranker?.pickPlanner || null,
+          sessionId: nestedSessionId,
         });
       }
 

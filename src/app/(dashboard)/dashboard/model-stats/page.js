@@ -41,6 +41,39 @@ function RoleTags({ value, placeholder, ariaLabel, onChange }) {
 // Same hues as the chart legend (ModelCharts TIER_COLOR).
 const TIER_VARIANT = { free: "success", cheap: "info", mid: "warning", premium: "error", unknown: "default" };
 
+// Automatic labels derived from ranking. Clicking one suppresses it for that model; clicking a
+// suppressed chip restores it. The reason a row has no labels is always rendered inline (FR-025).
+function AutoLabels({ model, onToggle }) {
+  const auto = String(model.labelsAuto || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const off = new Set(model.autoLabelOff || []);
+  if (!model.stats) {
+    return <span className="text-xs text-text-muted">not ranked yet — refresh ranking</span>;
+  }
+  if (!auto.length && !off.size) return null;
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1">
+      {auto.map((l) => (
+        <button
+          key={l} type="button" title={`Suppress automatic “${l}” for this model`}
+          onClick={() => onToggle(model.id, l, true)}
+          className="inline-flex items-center gap-1 rounded border border-dashed border-border bg-transparent px-1.5 py-0.5 text-xs text-text-muted hover:border-destructive/60 hover:text-destructive focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          {l}<span className="text-[10px] uppercase tracking-wide opacity-60">auto</span>
+        </button>
+      ))}
+      {[...off].filter((l) => !auto.includes(l)).map((l) => (
+        <button
+          key={`off-${l}`} type="button" title={`Restore automatic “${l}” for this model`}
+          onClick={() => onToggle(model.id, l, false)}
+          className="inline-flex items-center gap-1 rounded border border-border/60 bg-transparent px-1.5 py-0.5 text-xs text-text-muted/50 line-through hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          {l}<span className="text-[10px] uppercase tracking-wide no-underline opacity-60">off</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function ThCell({ k, className = "", children, sort, onSort }) {
   return (
     <th className={`py-2 pr-3 font-medium whitespace-nowrap ${className}`} aria-sort={sort.key === k ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
@@ -89,6 +122,10 @@ export default function ModelStatsPage() {
     } finally { setBusy(""); }
   };
 
+  // Suppress / restore one automatic label; the route re-derives the whole snapshot.
+  const toggleAutoLabel = (modelId, label, suppress) =>
+    post("Label", suppress ? { suppressAutoLabel: { [modelId]: [label] } } : { action: "autolabel", model: modelId, label, enabled: true });
+
   const toggleSort = (key) => setSort((s) => ({ key, dir: s.key === key ? -s.dir : key === "id" ? 1 : -1 }));
   const SORT_VAL = {
     id: (m) => m.id.toLowerCase(),
@@ -122,7 +159,18 @@ export default function ModelStatsPage() {
           <Button variant="secondary" onClick={() => post("Sync", { action: "sync" })} disabled={!data?.hasKey || !!busy}>
             {busy === "Sync" ? "Syncing…" : "Sync catalog"}
           </Button>
+          <Button variant="secondary" onClick={() => post("Auto-label", { action: "autolabel" })} disabled={!data?.catalogSize || !!busy}>
+            {busy === "Auto-label" ? "Labelling…" : "Auto-label now"}
+          </Button>
         </div>
+        {data && data.catalogFresh === false && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-sm" role="alert">
+            <span className="text-text-muted">
+              Ranking data is stale (older than 7 days). Orchestration runs on the planner&rsquo;s picks until it is refreshed.
+            </span>
+            <Button size="sm" variant="secondary" onClick={() => post("Sync", { action: "sync" })} disabled={!data.hasKey || !!busy}>Refresh ranking</Button>
+          </div>
+        )}
         <p className="mt-3 text-sm text-text-muted" role="status">
           {data?.fetchedAt ? `Catalog: ${data.catalogSize} models${data.source ? ` (${data.source})` : ""}, synced ${new Date(data.fetchedAt).toLocaleString()}` : "Catalog not synced yet."}
           {msg.text && msg.label !== "Save roles" && ` · ${msg.text}`}
@@ -131,7 +179,7 @@ export default function ModelStatsPage() {
 
       <ModelCharts models={data?.models || []} />
 
-      <Card title="Available models and roles" subtitle="Role is a short label Jev reads (e.g. coding, reasoning, chat, cheap-fast). Empty = suggested from the top benchmark.">
+      <Card title="Available models and roles" subtitle="Manual roles (typed) always win. Dashed chips are automatic labels derived from ranking — click one to suppress it for that model.">
         <div className="mb-3 flex flex-wrap items-center gap-3">
           <Input placeholder="Filter models" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter models" className="w-full sm:w-56" />
           <NativeSelect aria-label="Filter by tier" value={tier} onChange={(e) => setTier(e.target.value)} className="[&_select]:h-9 [&_select]:text-sm">
@@ -168,6 +216,7 @@ export default function ModelStatsPage() {
                       value={roles[m.id] || ""} placeholder={m.suggestedRole} ariaLabel={`Role for ${m.id}`}
                       onChange={(v) => setRoles((r) => ({ ...r, [m.id]: v }))}
                     />
+                    <AutoLabels model={m} onToggle={toggleAutoLabel} />
                   </td>
                 </tr>
               ))}

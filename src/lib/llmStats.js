@@ -165,6 +165,22 @@ export function costTier(modelId, entry) {
 const MIN_CATEGORY_SIZE = 20; // smaller categories give noisy ranks
 const rankCache = new WeakMap();
 
+// --- Auto-label vocabulary (FR-001..FR-006) ---
+// A label is a routing hint derived from ranking, never a capability guarantee.
+export const ROLE_VOCAB = ["coding", "reasoning", "agent", "chat"];
+export const ROLE_CATEGORIES = {
+  coding: ["code"],
+  reasoning: ["reasoning"],
+  agent: ["tool_calling", "agents"],
+  chat: ["general", "language", "knowledge"],
+};
+export const AUTO_TOP_PERCENT = 10; // attach a capability label only inside the top 10% (FR-003)
+export const MAX_AUTO_LABELS = 3; // keeps assignment unambiguous (FR-006)
+export const CHEAP_FAST_TIERS = ["free", "cheap"]; // "unknown" is never cheap (FR-005)
+export const CATALOG_FRESH_MS = 7 * 86_400_000; // 7 days; older ranking is stale (FR-019)
+export const TIER_RANK = { free: 0, cheap: 1, mid: 2, unknown: 3, premium: 4 }; // cheaper first (FR-016)
+
+
 function categoryValues(catalog) {
   if (!Array.isArray(catalog)) return {};
   let by = rankCache.get(catalog);
@@ -242,9 +258,15 @@ async function kvSet(key, value) {
 // Server-side only: never return the key from an API route.
 export const getApiKey = () => kvGet("apiKey", null);
 export const setApiKey = (key) => kvSet("apiKey", key || null);
-/** { "<routed model>": "<role>" } set on the dashboard. */
+/** { "<routed model>": "<role>" } set on the dashboard. Only the user writes this key. */
 export const readRoles = () => kvGet("roles", {});
 export const writeRoles = (roles) => kvSet("roles", roles);
+/** { "<routed model>": ["<label>", ...] } derived from ranking. Only derivation writes this key. */
+export const readAutoRoles = () => kvGet("rolesAuto", {});
+export const writeAutoRoles = (rolesAuto) => kvSet("rolesAuto", rolesAuto);
+/** { "<routed model>": true } — the user turned automatic labelling off for that model. */
+export const readAutoLabelOff = () => kvGet("autoLabelOff", {});
+export const writeAutoLabelOff = (off) => kvSet("autoLabelOff", off);
 
 /**
  * Jev choice criteria for a combo: model → profile line, or null when nothing is known
@@ -311,4 +333,220 @@ export function pickByLevel(models, level, catalog, random = Math.random, exclud
     return { choice: near[Math.floor(random() * near.length)], peers: near };
   };
   return choose(healthy.length ? healthy : known);
+}
+
+// --- Phase 1: auto-label derivation + ranking-driven assignment (spec 001-orchestration-auto-roles) ---
+
+/** { [category]: topPercent } — the "top N%" form of scoreRanks (lower = better). */
+export function ranksTop(entry, catalog) {
+  return Object.fromEntries(scoreRanks(entry, catalog));
+}
+
+/** Ranking data older than the freshness window (or absent) is stale, never an error (FR-019). */
+export function isCatalogFresh(catalog, now = Date.now()) {
+  const at = Date.parse(catalog?.fetchedAt || "");
+  return Number.isFinite(at) && now - at <= CATALOG_FRESH_MS;
+}
+
+/** Best (lowest) top% across a label's categories; null when none of them is ranked. */
+function bestRank(ranks, categories) {
+  let best = null;
+  for (const c of categories || []) {
+    const p = ranks[c];
+    if (Number.isFinite(p) && (best == null || p < best)) best = p;
+  }
+  return best;
+}
+
+/**
+ * Automatic labels for one catalog entry: qualifying capabilities strongest-first, `chat` when
+ * none qualifies (FR-004), `cheap-fast` appended when the tier is free/cheap (FR-005/006). Pure.
+ */
+export function autoLabelsFor(modelId, entry, catalog, off = {}) {
+  if (!entry || off?.[modelId]) return [];
+  const ranks = ranksTop(entry, catalog);
+  const caps = [];
+  for (const label of ROLE_VOCAB) {
+    if (label === "chat") continue; // fallback only, never a top-10% claim
+    const top = bestRank(ranks, ROLE_CATEGORIES[label]);
+    if (top != null && top <= AUTO_TOP_PERCENT) caps.push([label, top]);
+  }
+  caps.sort((a, b) => a[1] - b[1]);
+  const cheapFast = CHEAP_FAST_TIERS.includes(costTier(modelId, entry));
+  const room = Math.max(MAX_AUTO_LABELS - (cheapFast ? 1 : 0), 1);
+  const labels = caps.slice(0, room).map(([label]) => label);
+  if (!labels.length) labels.push("chat");
+  if (cheapFast) labels.push("cheap-fast");
+  return labels.slice(0, MAX_AUTO_LABELS);
+}
+
+/** { models, fetchedAt } wrapper or a bare models array → { models, fetchedAt } (null when absent). */
+function catalogModels(catalog) {
+  if (Array.isArray(catalog)) return { models: catalog, fetchedAt: catalog.fetchedAt || null };
+  return { models: catalog?.models, fetchedAt: catalog?.fetchedAt || null };
+}
+
+/** modelId → labels for every catalog entry, honouring suppressions (FR-010/FR-011). Pure. */
+export function autoRoleMap(catalog, off = {}) {
+  const { models } = catalogModels(catalog);
+  const out = {};
+  for (const entry of models || []) {
+    const labels = autoLabelsFor(entry.id, entry, models, off);
+    if (labels.length) out[entry.id] = labels;
+  }
+  return out;
+}
+
+/**
+ * Recompute `rolesAuto` from a catalog snapshot — a full write, so labels the data no longer
+ * supports disappear (FR-009). Never touches the manual `roles` key (FR-008).
+ */
+export async function deriveRoles(catalog) {
+  const { models } = catalogModels(catalog);
+  if (!Array.isArray(models) || !models.length) return { labelled: 0, skipped: 0, roles: {} };
+  const off = await readAutoLabelOff();
+  const next = autoRoleMap(models, off);
+  await writeAutoRoles(next);
+  return { labelled: Object.keys(next).length, skipped: 0, roles: next };
+}
+
+/**
+ * model → effective labels: manual first (always wins), automatic appended unless already there,
+ * nothing when suppressed or unranked. Never throws (Constitution III).
+ */
+export async function effectiveRoles(models = null) {
+  try {
+    const [manual, automatic, off] = await Promise.all([readRoles(), readAutoRoles(), readAutoLabelOff()]);
+    const ids = models?.length ? models : [...new Set([...Object.keys(manual), ...Object.keys(automatic)])];
+    const out = {};
+    for (const id of ids) {
+      const labels = [];
+      for (const part of String(manual[id] || "").split(",")) {
+        const t = part.trim();
+        if (t && !labels.includes(t)) labels.push(t);
+      }
+      if (!off?.[id]) for (const l of automatic[id] || []) if (!labels.includes(l)) labels.push(l);
+      out[id] = labels;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+/** Which label describes a model's assignment; falls back to its strongest non-price label. */
+function primaryLabel(labels, need) {
+  if (need && labels?.includes(need)) return need;
+  return (labels || []).find((l) => l !== "cheap-fast") || null;
+}
+
+/** Best rank inside FIT_SPREAD, then cheapest tier, then lowest load, then roster order. */
+function pickAmongAssignable(candidates, need, load) {
+  const ranked = candidates.filter((x) => x.top[need] != null);
+  const best = ranked.length ? Math.min(...ranked.map((x) => x.top[need])) : null;
+  const near = best == null
+    ? candidates.filter((x) => x.fit >= Math.max(...candidates.map((c) => c.fit)) - FIT_SPREAD)
+    : ranked.filter((x) => x.top[need] <= best + FIT_SPREAD);
+  const pool = near.length ? near : candidates;
+  const cheapest = Math.min(...pool.map((x) => TIER_RANK[x.tier] ?? 9));
+  const affordable = pool.filter((x) => (TIER_RANK[x.tier] ?? 9) === cheapest);
+  const least = Math.min(...affordable.map((x) => load?.[x.id] || 0));
+  return affordable.find((x) => (load?.[x.id] || 0) === least);
+}
+
+function assignmentResolution(proposed, chosen, matched) {
+  if (!matched) return "fell-back";
+  if (!proposed) return "ranking-driven";
+  return proposed === chosen ? "planner-kept" : "overruled";
+}
+
+function assignmentReason(resolution, { need, chosen, label, proposed }) {
+  if (resolution === "overruled") {
+    return `need=${need} → ${chosen.id} (label=${label || "none"}, top ${chosen.top[need] ?? "?"}%, tier=${chosen.tier}) over ${proposed}`;
+  }
+  if (resolution === "fell-back") return `no ${need} worker ranked — fell back to ${chosen.id} (tier=${chosen.tier})`;
+  return null;
+}
+
+/**
+ * Ranking-driven worker for one subtask (contracts/assignment.contract.md). Returns null —
+ * "no opinion", the caller keeps today's planner pick — when ranking cannot participate.
+ * Deterministic: no randomness, assignments must be reproducible in tests (FR-020).
+ */
+export function pickWorkerFor(input = {}) {
+  const {
+    need = null, level = 3, proposed = null, workers = [], catalog = null, roles = {},
+    load = {}, exclude = null, fresh = null, now = Date.now(),
+  } = input;
+  try {
+    const { models, fetchedAt } = catalogModels(catalog);
+    if (!need || !Array.isArray(models) || !models.length) return null;
+    // A bare array carries no timestamp: the caller fetched it, so freshness defaults to fresh
+    // unless it says otherwise. FR-019 then restores today's behaviour on stale data.
+    if (!(fresh ?? (fetchedAt ? isCatalogFresh({ fetchedAt }, now) : true))) return null;
+    const band = level <= 2 ? "L1-L2" : "L3-L4";
+    const known = workers.flatMap((id) => {
+      const entry = matchCatalog(id, models);
+      if (!entry) return [];
+      return [{ id, tier: costTier(id, entry), top: ranksTop(entry, models), fit: fitScore(entry, models, band) ?? 0 }];
+    });
+    if (known.length < 2) return null;
+
+    const healthy = exclude?.size ? known.filter((x) => !exclude.has(x.id)) : known;
+    const roster = healthy.length ? healthy : known;
+    const priced = roster.filter((x) => LEVEL_TIERS[level].includes(x.tier));
+    const pool = priced.length ? priced : roster; // price never empties the worker set (FR-014)
+
+    const matching = pool.filter((x) => (roles?.[x.id] || []).includes(need));
+    const chosen = pickAmongAssignable(matching.length ? matching : pool, need, load);
+    if (!chosen) return null;
+
+    const label = primaryLabel(roles?.[chosen.id], need);
+    const resolution = assignmentResolution(proposed, chosen.id, matching.length > 0);
+    return {
+      worker: chosen.id, label, rankTop: chosen.top[need] ?? null, tier: chosen.tier, proposed, resolution,
+      reason: assignmentReason(resolution, { need, chosen, label, proposed }),
+    };
+  } catch { return null; }
+}
+
+/**
+ * Best reasoning-fit worker to plan when the combo has none configured (FR-018); null when
+ * nothing is ranked, so the caller keeps workers[0] (today's behaviour).
+ */
+export function pickPlanner(workers = [], catalog = null, roles = {}, opts = {}) {
+  const { fresh = null, now = Date.now() } = opts;
+  try {
+    const { models, fetchedAt } = catalogModels(catalog);
+    if (!Array.isArray(models) || !models.length) return null;
+    if (!(fresh ?? (fetchedAt ? isCatalogFresh({ fetchedAt }, now) : true))) return null;
+    const known = workers.flatMap((id) => {
+      const entry = matchCatalog(id, models);
+      if (!entry) return [];
+      return [{ id, tier: costTier(id, entry), fit: fitScore(entry, models, "L3-L4") ?? 0, reasoning: (roles?.[id] || []).includes("reasoning") }];
+    });
+    const preferred = known.filter((x) => x.reasoning);
+    const pool = preferred.length ? preferred : known;
+    if (!pool.length) return null;
+    pool.sort((a, b) => b.fit - a.fit || (TIER_RANK[a.tier] ?? 9) - (TIER_RANK[b.tier] ?? 9));
+    return pool[0].id;
+  } catch { return null; }
+}
+
+/**
+ * Injection bundle for orchestrate (Constitution I: open-sse never imports src/): one catalog +
+ * label snapshot closes over `assign`/`pickPlanner`, so a request pays one read, not one per subtask.
+ * Returns null when ranking cannot participate — the handler then behaves exactly as before.
+ */
+export async function buildOrchestrateAssigner(workers = []) {
+  try {
+    const catalog = await readCatalog();
+    const models = Array.isArray(catalog?.models) ? catalog.models : null;
+    if (!models?.length) return null;
+    const roles = await effectiveRoles(workers);
+    const fresh = isCatalogFresh(catalog);
+    return {
+      assign: ({ need, level, proposed, workers: pool, load, exclude } = {}) =>
+        pickWorkerFor({ need, level, proposed, workers: pool?.length ? pool : workers, catalog, roles, load, exclude, fresh }),
+      pickPlanner: () => pickPlanner(workers, catalog, roles, { fresh }),
+    };
+  } catch { return null; }
 }
