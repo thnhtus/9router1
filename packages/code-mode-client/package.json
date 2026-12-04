@@ -1,0 +1,20 @@
+{
+  "name": "@9router/code-mode-client",
+  "version": "0.1.0",
+  "description": "Client-side Code Mode runtime for the 9Router MCP hub: fetch the profile API surface and run code in your own sandbox.",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./runtime": "./src/runtime.js",
+    "./transport": "./src/transport.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ]
+}
