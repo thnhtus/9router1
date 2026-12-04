@@ -9,6 +9,7 @@ import SkillProfileModal from "./components/SkillProfileModal";
 import SkillsHarnessSync from "./components/SkillsHarnessSync";
 import ImportSkillsModal from "./components/ImportSkillsModal";
 import AiCreateSkillModal from "./components/AiCreateSkillModal";
+import SkillsDuplicatesCard from "./components/SkillsDuplicatesCard";
 
 const BUDGET_TONES = [
   "bg-primary",
@@ -43,7 +44,7 @@ function CopyButton({ value, label = "Copy link" }) {
 }
 
 export default function SkillsHubClient() {
-  const [tab, setTab] = useState("skills"); // skills | profiles | connect | builtin
+  const [tab, setTab] = useState("skills"); // skills | profiles | connect | builtin | duplicates
   const [status, setStatus] = useState(null);
   const [skills, setSkills] = useState([]);
   const [profiles, setProfiles] = useState([]);
@@ -401,6 +402,7 @@ export default function SkillsHubClient() {
             { id: "profiles", label: "Profiles", count: profiles.length },
             { id: "connect", label: "Connect & Sync", count: null },
             { id: "builtin", label: "9Router Built-in", count: SKILLS.length },
+            { id: "duplicates", label: "Duplicates", count: null },
           ].map((t) => {
             const active = tab === t.id;
 
@@ -641,6 +643,8 @@ export default function SkillsHubClient() {
             </div>
           )}
         </div>
+      ) : tab === "duplicates" ? (
+        <SkillsDuplicatesCard onChanged={() => loadAll({ silent: true })} />
       ) : tab === "profiles" ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {profiles.map((p) => (

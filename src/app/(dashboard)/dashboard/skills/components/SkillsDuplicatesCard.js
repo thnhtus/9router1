@@ -51,7 +51,6 @@ export default function SkillsDuplicatesCard({ onChanged }) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -133,16 +132,12 @@ export default function SkillsDuplicatesCard({ onChanged }) {
           <Button size="sm" variant="ghost" icon="close" loading={saving} onClick={() => applyMarks("clear")} disabled={markedCount === 0}>
             Clear marks
           </Button>
-          <Button size="sm" variant="ghost" icon={open ? "expand_less" : "expand_more"} onClick={() => setOpen((v) => !v)}>
-            {open ? "Hide" : "Details"}
-          </Button>
         </div>
       </div>
 
       {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
 
-      {open && (
-        <div className="mt-3 divide-y divide-border rounded-xl border border-border">
+      <div className="mt-3 divide-y divide-border rounded-xl border border-border">
           {loading && !report ? (
             <div className="px-4 py-6 text-center text-xs text-muted-foreground">Scanning store…</div>
           ) : pairs.length === 0 ? (
@@ -190,8 +185,7 @@ export default function SkillsDuplicatesCard({ onChanged }) {
               );
             })
           )}
-        </div>
-      )}
+      </div>
     </Card>
   );
 }

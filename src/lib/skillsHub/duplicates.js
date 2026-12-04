@@ -181,6 +181,16 @@ export async function markDuplicateSkills({ pairs, apply = true } = {}) {
     }
   }
 
+  // Clearing must also reach skills that were marked in an earlier run but are
+  // no longer part of any reported pair (stale marks).
+  if (!apply) {
+    for (const skill of skills) {
+      if ((skill.tags || []).some(isDuplicateTag) && !partners.has(skill.slug)) {
+        partners.set(skill.slug, new Set());
+      }
+    }
+  }
+
   const updated = [];
   const skipped = [];
   for (const [slug, others] of partners) {
