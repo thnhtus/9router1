@@ -20,7 +20,7 @@ export default function ComboErrorsCard() {
     if (!combos?.health) return [];
     return Object.entries(combos.health).flatMap(([combo, ms]) =>
       Object.entries(ms || {})
-        .filter(([, st]) => st?.failStreak > 0 || st?.removedAt)
+        .filter(([, st]) => st?.failStreak > 0 || st?.removedAt || st?.blocked)
         .map(([model, st]) => ({ combo, model, ...st }))
     )
       // Sort: removed first, then highest fail-streak first.
@@ -51,7 +51,7 @@ export default function ComboErrorsCard() {
   const memberDrops = selected ? drops.filter((d) => d.reason === `${selected.member.combo}: ${selected.member.model}`) : [];
 
   return (
-    <Card padding="sm" title="Combo health & drops" subtitle="Members failing in fallback/combos, their classified kind, and recent auto-removals. Restore removed members from the Combos page.">
+    <Card padding="sm" title="Combo health & drops" subtitle="Members failing in fallback/combos, their failure kind, and auto-removals. Recently failed members are blocked to the back of the order (Jev-independent); edit the combo to clear a block or restore a removed member.">
       {error ? (
         <p className="text-sm text-red-500">{error}</p>
       ) : !combos && !stats ? (
@@ -82,15 +82,22 @@ export default function ComboErrorsCard() {
                         <td className="py-2 pr-3"><code className="font-mono text-xs break-all">{m.combo}</code></td>
                         <td className="py-2 pr-3"><code className="font-mono text-xs break-all">{m.model}</code></td>
                         <td className="py-2 pr-3">
-                          {m.removedAt ? <Badge variant="error">removed</Badge> : <Badge variant="warning">failing</Badge>}
+                          {m.removedAt ? (
+                            <Badge variant="error">removed</Badge>
+                          ) : m.blocked ? (
+                            <span className="inline-flex flex-wrap items-center gap-1">
+                              <Badge variant="warning">blocked</Badge>
+                              <span className="text-[10px] tabular-nums text-text-muted">until {new Date(m.benchUntil).toLocaleTimeString()}</span>
+                            </span>
+                          ) : (
+                            <Badge variant="warning">failing</Badge>
+                          )}
                         </td>
                         <td className="py-2 pr-3">
-                          {m.removedKind ? (
-                            <span className="inline-flex rounded bg-red-500/10 px-1 py-0.5 text-[10px] font-mono uppercase text-red-600 dark:text-red-400" title={`Jev classified this drop as ${m.removedKind}`}>
-                              {m.removedKind}
+                          {m.removedKind || m.kind ? (
+                            <span className="inline-flex rounded bg-red-500/10 px-1 py-0.5 text-[10px] font-mono uppercase text-red-600 dark:text-red-400" title={`Last failure kind: ${m.removedKind || m.kind}`}>
+                              {m.removedKind || m.kind}
                             </span>
-                          ) : m.failStreak > 0 && m.removedAt ? (
-                            <span className="text-xs tabular-nums text-text-muted">·</span>
                           ) : (
                             <span className="text-xs tabular-nums text-text-muted">—</span>
                           )}
@@ -130,8 +137,8 @@ export default function ComboErrorsCard() {
           <div className="flex flex-col gap-4 text-sm">
             <div className="flex flex-wrap items-center gap-2">
               <code className="font-mono text-sm break-all">{selected.member.model}</code>
-              {selected.member.removedAt ? <Badge variant="error">removed</Badge> : <Badge variant="warning">failing</Badge>}
-              {selected.member.removedKind && <Badge variant="default">{selected.member.removedKind}</Badge>}
+              {selected.member.removedAt ? <Badge variant="error">removed</Badge> : selected.member.blocked ? <Badge variant="warning">blocked</Badge> : <Badge variant="warning">failing</Badge>}
+              {(selected.member.removedKind || selected.member.kind) && <Badge variant="default">{selected.member.removedKind || selected.member.kind}</Badge>}
             </div>
             {(() => {
               // Persisted by combo health (survives restart); falls back to the in-memory trace.
@@ -153,8 +160,8 @@ export default function ComboErrorsCard() {
             <dl className="grid grid-cols-[9rem_1fr] gap-y-1.5 text-xs">
               <dt className="text-text-muted">Combo</dt><dd className="font-mono break-all">{selected.member.combo}</dd>
               <dt className="text-text-muted">Model</dt><dd className="font-mono break-all">{selected.member.model}</dd>
-              <dt className="text-text-muted">State</dt><dd>{selected.member.removedAt ? "removed from combo" : "failing (not yet removed)"}</dd>
-              <dt className="text-text-muted">Kind</dt><dd>{selected.member.removedKind || "—"}</dd>
+              <dt className="text-text-muted">State</dt><dd>{selected.member.removedAt ? "removed from combo" : selected.member.blocked ? `blocked (demoted until ${new Date(selected.member.benchUntil).toLocaleString()})` : "failing (not yet removed)"}</dd>
+              <dt className="text-text-muted">Kind</dt><dd>{selected.member.removedKind || selected.member.kind || "—"}</dd>
               <dt className="text-text-muted">Fail streak</dt><dd className="tabular-nums">{selected.member.failStreak ?? 0}</dd>
               <dt className="text-text-muted">Removed at</dt><dd className="tabular-nums">{selected.member.removedAt ? new Date(selected.member.removedAt).toLocaleString() : "—"}</dd>
             </dl>

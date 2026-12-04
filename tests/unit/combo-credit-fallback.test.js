@@ -19,7 +19,9 @@ describe("combo credit fallback", () => {
     const response = await handleComboChat({
       body, models, handleSingleModel,
       log: { info: vi.fn(), warn: vi.fn() },
-      comboName: "credit-fallback", comboStrategy: "fallback",
+      // Unique per case: credit/quota failures now bench the member, so a shared combo
+      // name would carry that bench into the next case and reorder its models.
+      comboName: `credit-fallback-${Math.random().toString(36).slice(2)}`, comboStrategy: "fallback",
     });
 
     expect(response).toBe(shouldContinue ? success : failure);

@@ -73,8 +73,11 @@ export async function DELETE(request, { params }) {
       return NextResponse.json({ error: "Combo not found" }, { status: 404 });
     }
 
-    if (prev?.name) resetComboRotation(prev.name);
-    
+    if (prev?.name) {
+      resetComboRotation(prev.name);
+      clearComboMemberHealth(prev.name, prev.models || []);
+    }
+
     return NextResponse.json({ success: true });
   } catch (error) {
     console.log("Error deleting combo:", error);

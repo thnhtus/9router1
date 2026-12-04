@@ -22,7 +22,7 @@ import {
   extractPromptState,
 } from "./systemoneRouter.js";
 import { makeKv } from "../../src/lib/db/helpers/kvStore.js";
-import { getComboByName, updateCombo } from "../../src/lib/db/repos/combosRepo.js";
+import { getComboByName, getCombos, updateCombo } from "../../src/lib/db/repos/combosRepo.js";
 import { acquire, releaseOnBodyEnd } from "./modelSemaphore.js";
 import { recordBreakerEvent } from "../../src/lib/jevLogs.js";
 import { fireAgentAutomation } from "../../src/lib/agentRunner/automations.js";
@@ -299,8 +299,12 @@ export async function hydrateComboFairness(comboName) {
     if (local && ((raw.seq || 0) <= local.seq || Object.keys(local.streaks || {}).length)) return; // our unsaved state is newer (incl. live streaks)
     // ponytail: streaks are per-process routing state and stay in memory — persisting them
     // polluted shared-DB consumers (tests, other sessions); fairness counts stay persisted.
+    // Bench state IS persisted: a quota/credential hold must survive a restart, and a
+    // shared combo should agree on which members are blocked. Expired windows are dropped.
+    const now = Date.now();
     const members = Object.entries(raw.members || {}).map(([model, m]) => {
-      const { benchUntil, benchFails, ...rest } = m || {}; // bench is process-local routing state
+      const rest = { ...(m || {}) };
+      if (!(rest.benchUntil > now)) { delete rest.benchUntil; delete rest.benchFails; }
       return [model, rest];
     });
     comboFairness.set(comboName, { seq: raw.seq || 0, exploreSeq: raw.exploreSeq || 0, streaks: { ...(local?.streaks || {}) }, members: new Map(members) });
@@ -308,12 +312,8 @@ export async function hydrateComboFairness(comboName) {
 }
 
 function persistFairness(comboName, s) {
-  // benchUntil is process-local (like streaks): persisted, a bench from this instance/session
-  // would demote members in every other instance and leak across restarts for 30 minutes.
-  const members = Object.fromEntries([...s.members].map(([model, m]) => {
-    const { benchUntil, benchFails, ...rest } = m || {};
-    return [model, rest];
-  }));
+  // Bench windows are absolute timestamps; expired ones are ignored on hydrate.
+  const members = Object.fromEntries([...s.members].map(([model, m]) => [model, { ...(m || {}) }]));
   fairnessKv.set(comboName, { seq: s.seq, exploreSeq: s.exploreSeq, members }).catch(() => {});
 }
 
@@ -325,9 +325,13 @@ export function getComboFairness(comboName) {
 export async function getComboHealthMap() {
   let persisted = {};
   try { persisted = await fairnessKv.getAll(); } catch { /* memory only */ }
+  // Health of a deleted combo is dead weight (and hides a since-removed block in the UI).
+  let live = null;
+  try { live = new Set((await getCombos()).map((c) => c.name)); } catch { /* keep every entry */ }
   const out = {};
   const now = Date.now();
   for (const name of new Set([...Object.keys(persisted), ...comboFairness.keys()])) {
+    if (live && !live.has(name)) continue;
     const members = { ...(persisted[name]?.members || {}), ...Object.fromEntries(comboFairness.get(name)?.members || []) };
     const health = {};
     for (const [model, m] of Object.entries(members)) {
@@ -339,7 +343,10 @@ export async function getComboHealthMap() {
         removedKind: m.lastDeadKind || null,
         lastError: m.lastError || null,
         lastErrorAt: m.lastErrorAt || null,
+        kind: m.lastFailKind || null,
+        blocked: benched,
         benchUntil: m.benchUntil || null,
+        benchRemainingMs: benched ? m.benchUntil - now : 0,
       };
     }
     if (Object.keys(health).length) out[name] = health;
@@ -353,6 +360,13 @@ function fairnessState(comboName) {
   return s;
 }
 
+/** Drop every trace of a combo's member health (in-memory + persisted). Used when the combo is deleted. */
+export async function purgeComboHealth(comboName) {
+  if (!comboName) return;
+  comboFairness.delete(comboName);
+  try { await fairnessKv.remove(comboName); } catch { /* memory only */ }
+}
+
 // A member that fails COMBO_DROP_FAILS routings in a row is removed from the combo (DB).
 // Request-scoped rejections (400 validation/context) don't count: the model is reachable.
 export const COMBO_DROP_FAILS = 5;
@@ -364,11 +378,14 @@ export const COMBO_DROP_FAILS = 5;
 // Dead members (kind=model) are NOT benched: they must keep failing so the existing
 // count-to-COMBO_DROP_FAILS removal still triggers and the dashboard can show the drop.
 export const COMBO_BENCH_MS = {
-  // Only faults where re-trying the same member in this turn is wasted work but the model
-  // itself is likely fine soon. MODEL is handled by the drop counter; QUOTA/CREDENTIAL are
-  // account-level and already cooled down by accountFallback (a locked member fails fast).
+  // Faults where re-trying the same member is wasted work but the model itself is likely
+  // fine soon. MODEL is handled by the drop counter. QUOTA/CREDENTIAL hold for minutes so
+  // a locked member stops leading even when Jev is paused and accountFallback has already
+  // cooled the account (it would keep failing fast as the first attempt every turn).
   [ERROR_KIND.TRANSIENT]: 15 * 1000,
   [ERROR_KIND.NETWORK]: 15 * 1000,
+  [ERROR_KIND.QUOTA]: 5 * 60 * 1000,
+  [ERROR_KIND.CREDENTIAL]: 10 * 60 * 1000,
 };
 export const COMBO_BENCH_DEFAULT_MS = 30 * 1000;
 // One recoverable failure is normal traffic; only a repeat means the member is unhealthy.
@@ -390,8 +407,8 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
   const s = fairnessState(comboName);
   const m = s.members.get(model) || {};
   m.lastSeq = s.seq;
-  if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; }
-  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
+  if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; if (errKind) m.lastFailKind = errKind; }
+  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
   if (errText) {
     m.lastError = String(errText).slice(0, 500);
     m.lastErrorAt = new Date().toISOString();
@@ -497,10 +514,11 @@ export function fairnessOrdered(models, comboName, keepHead = null, softHead = n
   const soft = !hard && softHead && models.includes(softHead) ? softHead : null;
   const stale = [], ok = [], err = [];
   let softFailed = false;
+  const now = Date.now();
   for (const m of models) {
     if (m === hard) continue;
     const st = s.members.get(m);
-    const failed = st?.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS;
+    const failed = (st?.benchUntil || 0) > now || (st?.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS);
     if (m === soft) { softFailed = failed; if (failed) err.push(m); continue; }
     if (failed) err.push(m);
     else if (!st || s.seq - st.lastSeq > FAIR_STALE_TURNS) stale.push(m);
@@ -953,7 +971,7 @@ export async function handleComboChat({
                 }
                 lastError = "Zero usable content";
                 lastStatus = 200;
-                if (health) markComboMember(comboName, modelStr, true, false, dropFails);
+                if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
                 trace.failed(i, 200, lastError);
                 continue;
               }
@@ -1029,7 +1047,7 @@ export async function handleComboChat({
         // Drain/close the discarded stream in the background so its usage logging still runs.
         peeked.response.body?.cancel?.().catch(() => {});
         lastError = `empty generation (${reasonLabel})`;
-        if (health) markComboMember(comboName, modelStr, true, false, dropFails);
+        if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
         trace.failed(i, 200, lastError);
         if (!lastStatus) lastStatus = 502;
         continue;
@@ -1129,8 +1147,9 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = 500;
       lastKind = ERROR_KIND.NETWORK;
       // A throw is a transport/internal fault (socket reset, DNS, abort, semaphore),
-      // never a confirmed "model gone" — it must not count toward auto-drop.
-      if (health) markComboMember(comboName, modelStr, true, false, dropFails);
+      // never a confirmed "model gone" — it must not count toward auto-drop, but it does
+      // bench the member after a repeat so it stops leading while Jev is unavailable.
+      if (health) markComboMember(comboName, modelStr, true, false, dropFails, lastKind, lastError);
       trace.failed(i, 500, lastError, lastKind);
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
     }
