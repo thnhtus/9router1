@@ -414,9 +414,17 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
     m.lastErrorAt = new Date().toISOString();
   }
   if (failed && !dead) {
+    const prevBenchUntil = m.benchUntil || 0;
     m.benchFails = (m.benchFails || 0) + 1;
     const benchMs = m.benchFails >= COMBO_BENCH_MIN_FAILS ? benchMsFor(errKind) : 0;
-    if (benchMs > 0) m.benchUntil = Date.now() + benchMs;
+    if (benchMs > 0) {
+      const now = Date.now();
+      m.benchUntil = now + benchMs;
+      if (prevBenchUntil <= now) {
+        const kindTag = errKind ? ` (${errKind})` : "";
+        recordBreakerEvent({ kind: "bench", failStreak: m.benchFails, reason: `${comboName}: ${model}${kindTag}`, until: m.benchUntil }).catch(() => {});
+      }
+    }
   }
   if (dead) { m.failStreak = (m.failStreak || 0) + 1; if (errKind) m.lastDeadKind = errKind; }
   s.members.set(model, m);
@@ -904,7 +912,14 @@ export async function handleComboChat({
   }
   
   // Last resort: pool models run only after every combo model failed (never rotated in).
-  const extra = (fallbackPool || []).filter((m) => !rotatedModels.includes(m));
+  const seenExtra = new Set(rotatedModels);
+  const rawExtra = [];
+  for (const m of (fallbackPool || [])) {
+    if (typeof m !== "string" || !m.trim() || seenExtra.has(m)) continue;
+    seenExtra.add(m);
+    rawExtra.push(m);
+  }
+  const extra = health && rawExtra.length > 1 ? benchOrdered(rawExtra, comboName) : rawExtra;
   if (extra.length) rotatedModels = [...rotatedModels, ...extra];
 
   let lastError = null;

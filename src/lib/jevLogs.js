@@ -112,6 +112,17 @@ export async function listJevDrops(limit = 20) {
   return a.all(`SELECT at, failStreak, reason FROM jevBreakerEvents WHERE kind = 'drop' ORDER BY id DESC LIMIT ?`, [limit]);
 }
 
+/** Combo health transitions (drop, bench, restore) within the last `days` days (newest first). */
+export async function listComboHealthEvents({ days = 30, limit = 100 } = {}) {
+  const a = await getAdapter();
+  const cutoff = new Date(Date.now() - Math.max(1, Number(days) || 30) * 86400000).toISOString();
+  const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  return a.all(
+    `SELECT at, kind, failStreak, reason, until FROM jevBreakerEvents WHERE kind IN ('drop', 'bench', 'restore') AND at >= ? ORDER BY id DESC LIMIT ?`,
+    [cutoff, lim],
+  );
+}
+
 /** Clears the per-request log only; hourly counters and breaker history are kept. */
 export async function clearJevLogs() {
   const a = await getAdapter();

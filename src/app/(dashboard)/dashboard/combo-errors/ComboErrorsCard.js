@@ -8,13 +8,26 @@ export default function ComboErrorsCard() {
   const [stats, setStats] = useState(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState(null); // { member, traces }
+  const [restoringKey, setRestoringKey] = useState(null);
 
-  useEffect(() => {
-    if (document.hidden) return;
+  const load = () => {
     Promise.all([fetch("/api/combos").then((r) => r.json()), fetch("/api/jev-logs?stats=1&hours=24").then((r) => r.json())])
       .then(([c, s]) => { setCombos(c); setStats(s); })
       .catch((e) => setError(e.message || "Failed to load"));
+  };
+
+  useEffect(() => {
+    if (document.hidden) return;
+    load();
   }, []);
+
+  const comboIdByName = useMemo(() => {
+    const map = {};
+    for (const c of combos?.combos || []) {
+      if (c?.name && c?.id) map[c.name] = c.id;
+    }
+    return map;
+  }, [combos]);
 
   const members = useMemo(() => {
     if (!combos?.health) return [];
@@ -32,6 +45,34 @@ export default function ComboErrorsCard() {
   }, [combos]);
 
   const drops = stats?.drops || [];
+  const healthEvents = stats?.healthEvents || [];
+
+  const handleRestore = async (member, e) => {
+    e?.stopPropagation?.();
+    const comboId = comboIdByName[member.combo];
+    if (!comboId) return;
+    const key = `${member.combo}::${member.model}`;
+    setRestoringKey(key);
+    try {
+      const res = await fetch(`/api/combos/${comboId}/health/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: member.model }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `HTTP ${res.status}`);
+      }
+      load();
+      if (selected?.member?.combo === member.combo && selected?.member?.model === member.model) {
+        setSelected(null);
+      }
+    } catch (err) {
+      setError(err.message || "Failed to restore member");
+    } finally {
+      setRestoringKey(null);
+    }
+  };
 
   const openDetail = async (member) => {
     setSelected({ member, traces: null });
@@ -49,6 +90,9 @@ export default function ComboErrorsCard() {
   };
 
   const memberDrops = selected ? drops.filter((d) => d.reason === `${selected.member.combo}: ${selected.member.model}`) : [];
+  const memberHealthEvents = selected
+    ? healthEvents.filter((ev) => (ev.reason || "").startsWith(`${selected.member.combo}: ${selected.member.model}`))
+    : [];
 
   return (
     <Card padding="sm" title="Combo health & drops" subtitle="Members failing in fallback/combos, their failure kind, and auto-removals. Recently failed members are blocked to the back of the order (Jev-independent); edit the combo to clear a block or restore a removed member.">
@@ -73,6 +117,7 @@ export default function ComboErrorsCard() {
                       <th className="pb-2 pr-3 font-medium">Kind</th>
                       <th className="pb-2 pr-3 font-medium">Fail streak</th>
                       <th className="pb-2 pr-3 font-medium">Removed at</th>
+                      <th className="pb-2 font-medium">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -103,7 +148,21 @@ export default function ComboErrorsCard() {
                           )}
                         </td>
                         <td className="py-2 pr-3 tabular-nums text-text-muted whitespace-nowrap">{m.failStreak ?? 0}</td>
-                        <td className="py-2 text-xs text-text-muted tabular-nums whitespace-nowrap">{m.removedAt ? new Date(m.removedAt).toLocaleString() : "—"}</td>
+                        <td className="py-2 pr-3 text-xs text-text-muted tabular-nums whitespace-nowrap">{m.removedAt ? new Date(m.removedAt).toLocaleString() : "—"}</td>
+                        <td className="py-2 whitespace-nowrap">
+                          {!m.removedAt && comboIdByName[m.combo] ? (
+                            <button
+                              type="button"
+                              onClick={(e) => handleRestore(m, e)}
+                              disabled={restoringKey === `${m.combo}::${m.model}`}
+                              className="rounded border border-black/15 px-2 py-0.5 text-xs font-medium hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/10"
+                            >
+                              {restoringKey === `${m.combo}::${m.model}` ? "Restoring…" : "Restore"}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-text-muted">—</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -135,10 +194,22 @@ export default function ComboErrorsCard() {
       <Modal isOpen={!!selected} onClose={() => setSelected(null)} title="Unhealthy member detail" className="sm:max-w-4xl">
         {selected && (
           <div className="flex flex-col gap-4 text-sm">
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="font-mono text-sm break-all">{selected.member.model}</code>
-              {selected.member.removedAt ? <Badge variant="error">removed</Badge> : selected.member.blocked ? <Badge variant="warning">blocked</Badge> : <Badge variant="warning">failing</Badge>}
-              {(selected.member.removedKind || selected.member.kind) && <Badge variant="default">{selected.member.removedKind || selected.member.kind}</Badge>}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="font-mono text-sm break-all">{selected.member.model}</code>
+                {selected.member.removedAt ? <Badge variant="error">removed</Badge> : selected.member.blocked ? <Badge variant="warning">blocked</Badge> : <Badge variant="warning">failing</Badge>}
+                {(selected.member.removedKind || selected.member.kind) && <Badge variant="default">{selected.member.removedKind || selected.member.kind}</Badge>}
+              </div>
+              {!selected.member.removedAt && comboIdByName[selected.member.combo] && (
+                <button
+                  type="button"
+                  onClick={() => handleRestore(selected.member)}
+                  disabled={restoringKey === `${selected.member.combo}::${selected.member.model}`}
+                  className="rounded border border-black/15 px-2.5 py-1 text-xs font-medium hover:bg-black/5 disabled:opacity-50 dark:border-white/15 dark:hover:bg-white/10"
+                >
+                  {restoringKey === `${selected.member.combo}::${selected.member.model}` ? "Restoring…" : "Restore / Unblock"}
+                </button>
+              )}
             </div>
             {(() => {
               // Persisted by combo health (survives restart); falls back to the in-memory trace.
@@ -165,6 +236,24 @@ export default function ComboErrorsCard() {
               <dt className="text-text-muted">Fail streak</dt><dd className="tabular-nums">{selected.member.failStreak ?? 0}</dd>
               <dt className="text-text-muted">Removed at</dt><dd className="tabular-nums">{selected.member.removedAt ? new Date(selected.member.removedAt).toLocaleString() : "—"}</dd>
             </dl>
+
+            <section>
+              <h4 className="mb-1.5 text-xs font-medium text-text">30-day health audit ({memberHealthEvents.length})</h4>
+              {memberHealthEvents.length === 0 ? (
+                <p className="text-xs text-text-muted">No bench/restore/drop events recorded in the last 30 days.</p>
+              ) : (
+                <ul className="space-y-1 text-xs">
+                  {memberHealthEvents.map((ev, i) => (
+                    <li key={i} className="flex flex-wrap items-center gap-x-2 text-text-muted">
+                      <Badge variant={ev.kind === "drop" ? "error" : ev.kind === "bench" ? "warning" : "default"}>{ev.kind}</Badge>
+                      <span className="tabular-nums">{new Date(ev.at).toLocaleString()}</span>
+                      <span>fails {ev.failStreak}</span>
+                      {ev.until && <span className="tabular-nums">until {new Date(ev.until).toLocaleTimeString()}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
 
             <section>
               <h4 className="mb-1.5 text-xs font-medium text-text">Drop events ({memberDrops.length})</h4>

@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-04
 
-**Status**: Draft
+**Status**: Clarified — Ready for Planning & Verification (core benching & health map implemented in `bc5b8316`; dedicated Restore button & 30-day audit log pending)
 
 **Input**: User description: "cho feature tự động chặn failed models trong combo, thay thế nếu jev không hoạt động"
 
@@ -13,6 +13,16 @@
 When running a multi-member combo (pool of AI models/providers), users currently see repeated failures if one member has quota limits, expired credentials, network problems, or is otherwise unable to respond. Because the ordering logic does not classify failure types, permanently-broken members continue to appear at the top of the call queue, especially when Jev (the smart routing agent) is paused, timed out, unavailable, or returns an empty/slow response. The user's experience is "Jev không làm được / model chết vẫn gọi liên tục", which wastes attempts and degrades throughput. The desired behavior is automatic blocking/benchmarking of failing combo members and a clean fallback path so calls still go to healthy providers — even when Jev is unavailable.
 
 Additionally, users need visibility: right now blocked/demoted behavior is opaque, making diagnostics hard (why did this model keep failing? was it blocked?). The feature should expose status + actions (block/unblock, restore on timer, manual overrides) and audit trails for why each member got demoted/blocked.
+
+## Clarifications
+
+### Session 2026-12-06
+
+- Q: How do recoverable error benching and permanent model-drop interact across failure kinds? → A: Recoverable failures (`transient`, `network`, `quota`, `credential`) bench the member after 2 consecutive failures (`COMBO_BENCH_MIN_FAILS = 2`) for a kind-specific hold (`15s` transient/network, `5m` quota, `10m` credential), while `model` (404/gone) skips benching and counts toward permanent combo drop after 5 consecutive failures (`COMBO_DROP_FAILS = 5`), and `request` (400/validation) never benches or drops.
+- Q: What happens if every member in a combo is currently benched? → A: Benching demotes members to the tail of the candidate order rather than hard-excluding them; if all members are benched, the combo still executes in deterministic fallback order (fail-open) and never drops the last remaining member.
+- Q: How does routing behave when Jev is unavailable, and is out-of-combo pool replacement mandatory? → A: When Jev is paused, timed out, or returns empty, deterministic bench-aware ordering (`fairnessOrdered` when shuffle is on, `benchOrdered` when shuffle is off) serves requests with zero Jev wait; out-of-combo pool replacement is strictly opt-in (`fallbackPool` configured by operator) and respects existing provider/tier/quota rules.
+- Q: What visibility and manual restore controls are required in the dashboard? → A: Dashboard surfaces per-member status (`blocked` / `failing` / `removed`), failure `kind`, `failStreak`, `benchUntil` / `benchRemainingMs`, and `lastError`; manual restore clears `benchUntil`, `benchFails`, `failStreak`, and `removedAt` immediately.
+- Q: What are the concrete measurable targets and retention windows for success criteria? → A: Use concrete operational targets: 2 consecutive recoverable failures to bench, 0ms added Jev wait on fallback, 100% non-benched-first selection when healthy candidates exist, <= 5s dashboard health reflection, immediate `failStreak`/`benchFails` reset on recovery/restore, and 30-day audit event retention.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -63,7 +73,7 @@ Users can view which members are blocked, why, how long they will remain blocked
 
 1. **Given** a member is blocked, **When** the user views the member detail, **Then** the UI shows current status, block reason classification, start time, estimated unlock time, and count of consecutive failures.
 2. **Given** a member is blocked, **When** the operator chooses "Restore", **Then** the member moves back into the selection pool on the next call.
-3. **Given** blocking occurs repeatedly across sessions, **When** the operator reviews the log, **Then** historical block events (including timestamps and outcomes) are visible for at least [configured retention, e.g., 30 days].
+3. **Given** blocking occurs repeatedly across sessions, **When** the operator reviews the log, **Then** historical block events (including timestamps and outcomes) are visible for at least 30 days.
 4. **Given** a previously-blocked member subsequently succeeds, **When** viewing its stats, **Then** success/failure ratios reset or account for the new recovery state appropriately (no stale degradation penalty).
 
 ---
@@ -81,20 +91,16 @@ Users can view which members are blocked, why, how long they will remain blocked
 
 ### Functional Requirements
 
-- **FR-001**: System MUST classify each incoming failure into a category (transient, quota/credit, credential/auth, network, protocol mismatch, dead/permanent) and associate it with the responsible member.
-- **FR-002**: System MUST apply different auto-block thresholds per failure category (shorter for transient/net, longer for quota/credential, immediate for dead when confirmed).
-- **FR-003**: System MUST remove blocked members from the active call-picking order and place them behind healthy members until their block window expires or they are manually restored.
+- **FR-001**: System MUST classify each incoming failure into a category (`transient`, `quota`, `credential`, `network`, `model`, `request`) and associate it with the responsible combo member.
+- **FR-002**: System MUST apply category-specific rules: bench recoverable failures after 2 consecutive failures (`15s` for `transient`/`network`, `5m` for `quota`, `10m` for `credential`), count `model` failures toward permanent removal after 5 consecutive failures, and never bench/drop for `request`-scoped rejections.
+- **FR-003**: System MUST demote benched members behind all healthy members in the active call-picking order until their bench window expires, they succeed, or an operator restores them.
 - **FR-004**: System MUST maintain a fallback pick sequence independent of Jev's real-time decision; when Jev is paused/late/unavailable/empty, this sequence serves calls.
 - **FR-005**: System MUST surface a read-only health score/status for each member and allow operators to override block state via unblock/restore action.
 - **FR-006**: System MUST record block/unblock events with timestamp, reason, threshold hit count, and acting user/operator (or auto-generated system action token).
 - **FR-007**: System MUST ensure that no call originates from a member known to be in a blocked or dead state unless no alternative exists and operator has elected to force-send.
 - **FR-008**: System MUST prevent blocking the last usable provider unless explicitly configured by operator; when all providers are blocked, present a graceful degradation pathway (retry-after window or explicit wait).
 - **FR-009**: System MUST support optional pool-level replacement so combo calls can be routed to an external provider list when internal combo members exhaust availability.
-- **FR-010**: System MUST persist member failure tracking state across restarts so blocking windows and thresholds survive process changes.
-
-*Example of marking unclear requirements:*
-
-- None required; scope is sufficiently bounded by default assumptions documented below.
+- **FR-010**: System MUST persist member failure tracking and bench expiration timestamps (`benchUntil`, `benchFails`, `failStreak`, `lastFailKind`) across restarts, dropping expired bench windows on hydration.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -107,14 +113,12 @@ Users can view which members are blocked, why, how long they will remain blocked
 
 ### Measurable Outcomes
 
-- **SC-001**: When a member exhibits class-typical failures above threshold, it transitions to blocked status within one business cycle (defined as ~[configurable] consecutive failures or [time_window]) and remains blocked until the auto-unblock timer fires or operator restores it.
-- **SC-002**: Under degraded Jev conditions (timeout/pause/empty response), at least [X]% of calls complete via fallback routing within the existing SLA/target latency budget compared to baseline behavior without fallback.
-- **SC-003**: No call is served by a member classified as blocked/dead under normal operation, except under operator-forced mode; measurable by monitoring outgoing call metadata for blocked-state invocations.
-- **SC-004**: The dashboard exposes accurate per-member block status and reason within [Y] seconds of the triggering event reaching the system.
-- **SC-005**: After restoration, the member's prior failure counts are accounted for such that its risk profile reflects post-unblock reality (no phantom high-degradation lingering beyond [Z] recovery window).
-- **SC-006**: Total support tickets / operator escalations related to repeated combo member failures decrease by at least [measured]% within [measurement window] after adoption of this feature versus baseline.
-
-*(Metrics placeholders like X/Y/Z may be tuned to site-specific baselines prior to release.)*
+- **SC-001**: When a member exhibits 2 consecutive recoverable failures of a benchable kind (`transient`, `network`, `quota`, `credential`), it transitions to `blocked` status and moves to the tail of the candidate order for the configured kind-specific hold (`15s` / `5m` / `10m`) or until operator restore.
+- **SC-002**: Under degraded Jev conditions (timeout/pause/empty response), 100% of combo requests proceed immediately to deterministic bench-aware fallback ordering with zero additional Jev wait beyond the existing router timeout/circuit-breaker guard.
+- **SC-003**: Whenever at least one healthy (non-benched, non-removed) member exists in the combo, 0% of initial request attempts are routed to a benched member (except when explicitly pinned by an operator override).
+- **SC-004**: The dashboard health view reflects per-member `blocked` status, failure `kind`, and `benchUntil` within 5 seconds (next poll/refresh) of the triggering failure event.
+- **SC-005**: Immediately upon a successful response or manual operator restore, the member's `failStreak`, `benchFails`, and `benchUntil` are cleared so no stale degradation penalty lingers on subsequent turns.
+- **SC-006**: Repeated first-attempt failures on known-bad combo members drop to at most 1 exploration/recovery probe per bench window (`15s`–`10m`) instead of 1 wasted first attempt on every incoming turn.
 
 ## Assumptions
 

@@ -158,4 +158,109 @@ describe("combo backup ordering without Jev", () => {
     await purgeComboHealth(c);
     expect(getComboFairness(c)).toBeNull();
   });
+
+  it("falls back to fallbackPool when primary combo members fail and demotes benched pool models", async () => {
+    const { handleComboChat, markComboMember, clearComboMemberHealth } = await import("../../open-sse/services/combo.js");
+    const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
+
+    // Pre-bench pool/bad so pool/good leads fallbackPool
+    markComboMember("poolCombo", "pool/bad", true, false, 5, ERROR_KIND.QUOTA);
+    markComboMember("poolCombo", "pool/bad", true, false, 5, ERROR_KIND.QUOTA);
+
+    const attempts = [];
+    const res = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["primary/down"],
+      fallbackPool: ["pool/bad", "pool/good", "", null],
+      resolveSmartChoice: null,
+      comboStrategy: "fallback",
+      smartPolicy: "smart",
+      shuffle: false,
+      comboName: "poolCombo",
+      log: noopLog,
+      handleSingleModel: async (_body, model) => {
+        attempts.push(model);
+        return model === "pool/good" ? okJson() : errJson(500, "down");
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(attempts).toEqual(["primary/down", "pool/good"]);
+
+    // Restore primary -> primary answers directly without hitting fallbackPool
+    await clearComboMemberHealth("poolCombo", ["primary/down"]);
+    const attempts2 = [];
+    const res2 = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["primary/down"],
+      fallbackPool: ["pool/good"],
+      resolveSmartChoice: null,
+      comboStrategy: "fallback",
+      smartPolicy: "smart",
+      shuffle: false,
+      comboName: "poolCombo",
+      log: noopLog,
+      handleSingleModel: async (_body, model) => {
+        attempts2.push(model);
+        return okJson();
+      },
+    });
+    expect(res2.status).toBe(200);
+    expect(attempts2).toEqual(["primary/down"]);
+  });
+
+  it("records bench/restore audit events within 30 days and supports POST /api/combos/[id]/health/restore", async () => {
+    const repo = await import("@/lib/db/repos/combosRepo.js");
+    const { markComboMember, getComboHealthMap } = await import("../../open-sse/services/combo.js");
+    const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
+    const { listComboHealthEvents } = await import("@/lib/jevLogs.js");
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { POST } = await import("../../src/app/api/combos/[id]/health/restore/route.js");
+
+    const combo = await repo.createCombo({ name: "restoreCombo", models: ["p1/a", "p2/b"] });
+    markComboMember("restoreCombo", "p1/a", true, false, 5, ERROR_KIND.QUOTA, "429 quota");
+    markComboMember("restoreCombo", "p1/a", true, false, 5, ERROR_KIND.QUOTA, "429 quota");
+    expect((await getComboHealthMap()).restoreCombo?.["p1/a"]?.blocked).toBe(true);
+
+    // Wait a tick for fire-and-forget recordBreakerEvent
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Insert an old (>30d) event to verify 30-day cutoff
+    const a = await getAdapter();
+    a.run(
+      `INSERT INTO jevBreakerEvents(at, kind, failStreak, reason, until) VALUES(?, ?, ?, ?, ?)`,
+      [new Date(Date.now() - 40 * 86400000).toISOString(), "bench", 2, "restoreCombo: p1/a (old)", null],
+    );
+
+    const badReq = new Request("http://localhost/api/combos/1/health/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect((await POST(badReq, { params: Promise.resolve({ id: combo.id }) })).status).toBe(400);
+
+    const missingReq = new Request("http://localhost/api/combos/nope/health/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "p1/a" }),
+    });
+    expect((await POST(missingReq, { params: Promise.resolve({ id: "nonexistent" }) })).status).toBe(404);
+
+    const okReq = new Request(`http://localhost/api/combos/${combo.id}/health/restore`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "p1/a" }),
+    });
+    const okRes = await POST(okReq, { params: Promise.resolve({ id: combo.id }) });
+    expect(okRes.status).toBe(200);
+    const payload = await okRes.json();
+    expect(payload.success).toBe(true);
+    expect(payload.health?.restoreCombo?.["p1/a"]?.blocked).toBe(false);
+    expect(payload.health?.restoreCombo?.["p1/a"]?.benchUntil).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 30));
+    const events = await listComboHealthEvents({ days: 30, limit: 50 });
+    expect(events.some((e) => e.kind === "bench" && e.reason === "restoreCombo: p1/a (quota)")).toBe(true);
+    expect(events.some((e) => e.kind === "restore" && e.reason === "restoreCombo: p1/a")).toBe(true);
+    expect(events.some((e) => (e.reason || "").includes("(old)"))).toBe(false);
+  });
 });
