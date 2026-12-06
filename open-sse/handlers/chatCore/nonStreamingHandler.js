@@ -15,7 +15,7 @@ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { collectMcpCalls } from "../../utils/mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
-import { normalizeFinalAnswer } from "../../services/responseNormalize.js";
+import { normalizeResponseText } from "../../services/responseNormalize.js";
 import { recordCachedResponse } from "../../services/responseCache.js";
 
 /**
@@ -109,11 +109,11 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
  * Claude message, and Responses.
  */
 function normalizeTextValue(value) {
-  if (typeof value === "string") return normalizeFinalAnswer(value);
+  if (typeof value === "string") return normalizeResponseText(value);
   if (Array.isArray(value)) {
     return value.map((part) => (
       part && typeof part === "object" && typeof part.text === "string"
-        ? { ...part, text: normalizeFinalAnswer(part.text) }
+        ? { ...part, text: normalizeResponseText(part.text) }
         : part
     ));
   }

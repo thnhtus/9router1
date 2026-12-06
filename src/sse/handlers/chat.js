@@ -25,7 +25,7 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { settleConfusedReply } from "open-sse/services/confusedReply.js";
-import { noticeTextFromBody, summarizeNotice, noticeResetMs } from "open-sse/services/responseNormalize.js";
+import { noticeTextFromBody, echoedContextFromBody, summarizeNotice, noticeResetMs } from "open-sse/services/responseNormalize.js";
 import { peekStreamForContent, reconstructStream } from "open-sse/services/emptyFailover.js";
 import { networkRouteKey, isRouteDown, markRouteDown, checkFallbackError } from "open-sse/services/accountFallback.js";
 import { disableModels, getDisabledModels } from "@/lib/disabledModelsDb";
@@ -414,26 +414,33 @@ async function detectWallNotice(response) {
 
   if (contentType.includes("application/json")) {
     try {
-      const notice = noticeTextFromBody(await response.clone().json());
-      return { notice, response };
+      const parsed = await response.clone().json();
+      const notice = noticeTextFromBody(parsed);
+      const echo = notice ? "" : echoedContextFromBody(parsed);
+      return { notice, echo, response };
     } catch {
-      return { notice: "", response };
+      return { notice: "", echo: "", response };
     }
   }
 
   // Streams: only inspect bodies we can hand back. `bodyUsed` means someone already read it.
   if (!contentType.includes("text/event-stream") || !response?.body || response.bodyUsed) {
-    return { notice: "", response };
+    return { notice: "", echo: "", response };
   }
 
   const peeked = await peekStreamForContent(response.body, { minNoticeChars: WALL_PEEK_MIN_CHARS });
   if (peeked.outcome === "notice" && peeked.text) {
     try { peeked.reader?.cancel?.(); } catch { /* already closed */ }
-    return { notice: peeked.text, response };
+    return { notice: peeked.text, echo: "", response };
+  }
+  if (peeked.outcome === "echo" && peeked.text) {
+    try { peeked.reader?.cancel?.(); } catch { /* already closed */ }
+    return { notice: "", echo: peeked.text, response };
   }
   const replayBody = reconstructStream(peeked.head, peeked.reader, peeked.pendingRead);
   return {
     notice: "",
+    echo: "",
     response: new Response(replayBody, {
       status: response.status,
       statusText: response.statusText,
@@ -707,11 +714,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       result.response = wall.response;
       if (wall.notice) {
         const wallSummary = summarizeNotice(wall.notice);
-        const connectionId = credentials.connectionId;
+        const connectionId = credentials.connectionId || credentials.id;
         lastError = `[usage wall] ${wallSummary}`;
         lastStatus = HTTP_STATUS.SERVICE_UNAVAILABLE;
         lastHeaders = upstreamResponseHeaders(wall.response?.headers);
-        if (connectionId === "noauth") {
+        if (!connectionId || connectionId === "noauth") {
           log.warn("CHAT", `[${provider}/${model}] usage-wall notice on a no-auth provider: ${wallSummary}`);
           return errorResponse(lastStatus, `[${provider}/${model}] ${lastError}`);
         }
@@ -721,6 +728,20 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         // request skips this account until then; falls back to the standard 429 backoff.
         markAccountUnavailable(connectionId, 429, wallSummary, provider, model, noticeResetMs(wall.notice)).catch(() => {});
         // The loop top returns lastError/lastStatus once no account is left to try.
+        continue;
+      }
+      if (wall.echo) {
+        const echoSummary = summarizeNotice(wall.echo, 200);
+        const connectionId = credentials.connectionId || credentials.id;
+        lastError = `[context echo] Upstream echoed harness context instead of answering: ${echoSummary}`;
+        lastStatus = HTTP_STATUS.BAD_GATEWAY;
+        lastHeaders = upstreamResponseHeaders(wall.response?.headers);
+        if (!connectionId || connectionId === "noauth") {
+          log.warn("CHAT", `[${provider}/${model}] echoed harness context on a no-auth provider: ${echoSummary}`);
+          return errorResponse(lastStatus, `[${provider}/${model}] ${lastError}`);
+        }
+        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CONTEXT ECHO (${echoSummary}) → NEXT ACCOUNT`);
+        excludeConnectionIds.add(connectionId);
         continue;
       }
 

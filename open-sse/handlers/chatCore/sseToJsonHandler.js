@@ -1,6 +1,7 @@
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { createErrorResult } from "../../utils/error.js";
+import { normalizeResponseText } from "../../services/responseNormalize.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { FORMATS } from "../../translator/formats.js";
 import { openAICompletionToClaudeMessage } from "../../translator/concerns/claudeMessage.js";
@@ -380,6 +381,15 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     // Previously this was unconditional, which broke Qwen3.5, Claude extended thinking, etc.
     if (parsed?.choices) {
       for (const choice of parsed.choices) {
+        if (choice?.message && typeof choice.message.content === "string") {
+          choice.message.content = normalizeResponseText(choice.message.content);
+        } else if (choice?.message && Array.isArray(choice.message.content)) {
+          choice.message.content = choice.message.content.map((part) => (
+            part && typeof part === "object" && typeof part.text === "string"
+              ? { ...part, text: normalizeResponseText(part.text) }
+              : part
+          ));
+        }
         if (choice?.message?.reasoning_content && choice.message.content) {
           delete choice.message.reasoning_content;
         }

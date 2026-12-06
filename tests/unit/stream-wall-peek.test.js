@@ -83,4 +83,46 @@ describe("peekStreamForContent — usage wall over SSE", () => {
     expect(out).toBe(frames.join(""));
     expect(out).toContain("Hello!");
   });
+
+  it("detects echoed harness context split across OpenAI, Claude, and Responses SSE frames", async () => {
+    const echoChunks = [
+      "/workspace: /Users/thanhtu1/persona/9router1\n",
+      " range: m00086–m01490\n",
+      " summary: feature 003-auto-response-cache implementation complete.\n",
+      "<system-reminder source=\"graphify\">hint</system-reminder>",
+    ];
+
+    const oaEcho = await peekStreamForContent(sseStream(echoChunks.map(oa).concat(oaStop)), { minNoticeChars: 200 });
+    expect(oaEcho.outcome).toBe("echo");
+
+    const claudeEcho = await peekStreamForContent(
+      sseStream(
+        echoChunks
+          .map((t) => `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } })}\n\n`)
+          .concat(`data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" } })}\n\n`)
+      ),
+      { minNoticeChars: 200 }
+    );
+    expect(claudeEcho.outcome).toBe("echo");
+
+    const respEcho = await peekStreamForContent(
+      sseStream(
+        echoChunks
+          .map((t) => `data: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: t })}\n\n`)
+          .concat(`data: ${JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed" } })}\n\n`)
+      ),
+      { minNoticeChars: 200 }
+    );
+    expect(respEcho.outcome).toBe("echo");
+  });
+
+  it("does not misclassify normal answers starting with Work or workspace: as echo", async () => {
+    const frames1 = [oa("Work on the auth module next."), oaStop];
+    const p1 = await peekStreamForContent(sseStream(frames1), { minNoticeChars: 200 });
+    expect(p1.outcome).toBe("content");
+
+    const frames2 = [oa("workspace: foo\n"), oa("Here is my actual answer."), oaStop];
+    const p2 = await peekStreamForContent(sseStream(frames2), { minNoticeChars: 200 });
+    expect(p2.outcome).toBe("content");
+  });
 });

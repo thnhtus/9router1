@@ -212,3 +212,236 @@ export function noticeResetMs(text, now = Date.now()) {
   }
   return null;
 }
+
+const REMINDER_OPEN_RE = /<system-reminder\b[^>]*>/i;
+const REMINDER_CLOSE_RE = /<\/system-reminder>/i;
+
+function tailPrefixLen(lower, token) {
+  const max = Math.min(token.length - 1, lower.length);
+  for (let n = max; n > 0; n--) {
+    if (lower.slice(-n) === token.slice(0, n)) return n;
+  }
+  return 0;
+}
+
+/**
+ * Streaming-safe `<system-reminder ...>...</system-reminder>` stripper.
+ * Preserves tags inside triple-backtick code fences or immediately preceded by an inline backtick.
+ * Unclosed trailing `<system-reminder>` blocks are discarded on flush().
+ *
+ * @returns {{push(chunk: string): string, flush(): string, sawReminder(): boolean}}
+ */
+export function createSystemReminderStripper() {
+  let carry = "";
+  let inFence = false;
+  let inOpenTag = false;
+  let inReminder = false;
+  let saw = false;
+
+  const findNextOutsideBacktick = (str, lower, fromIndex) => {
+    let idx = fromIndex;
+    while (idx < str.length) {
+      const pos = lower.indexOf("<system-reminder", idx);
+      if (pos === -1) return -1;
+      const prevChar = pos > 0 ? str[pos - 1] : "";
+      const nextChar = str[pos + 16] || "";
+      const isTagBoundary = !nextChar || /[\s>/]/.test(nextChar);
+      if (prevChar !== "`" && isTagBoundary) return pos;
+      idx = pos + 16;
+    }
+    return -1;
+  };
+
+  const holdTail = (str) => {
+    const lower = str.toLowerCase();
+    const openHold = tailPrefixLen(lower, "<system-reminder");
+    const fenceHold = tailPrefixLen(lower, "```");
+    const hold = Math.max(openHold, fenceHold);
+    if (hold > 0) {
+      carry = str.slice(str.length - hold);
+      return str.slice(0, str.length - hold);
+    }
+    return str;
+  };
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== "string" || !chunk) return "";
+      const text = carry + chunk;
+      carry = "";
+      let out = "";
+      let i = 0;
+
+      while (i < text.length) {
+        if (inOpenTag) {
+          const gt = text.indexOf(">", i);
+          if (gt === -1) {
+            carry = text.slice(i);
+            return out;
+          }
+          inOpenTag = false;
+          inReminder = true;
+          i = gt + 1;
+          continue;
+        }
+
+        if (inReminder) {
+          const lower = text.toLowerCase();
+          const closeIdx = lower.indexOf("</system-reminder>", i);
+          if (closeIdx === -1) {
+            const hold = tailPrefixLen(lower.slice(i), "</system-reminder>");
+            carry = hold > 0 ? text.slice(text.length - hold) : "";
+            return out;
+          }
+          inReminder = false;
+          i = closeIdx + "</system-reminder>".length;
+          continue;
+        }
+
+        if (inFence) {
+          const closeFence = text.indexOf("```", i);
+          if (closeFence === -1) {
+            const hold = tailPrefixLen(text.slice(i), "```");
+            if (hold > 0) {
+              out += text.slice(i, text.length - hold);
+              carry = text.slice(text.length - hold);
+            } else {
+              out += text.slice(i);
+            }
+            return out;
+          }
+          out += text.slice(i, closeFence + 3);
+          inFence = false;
+          i = closeFence + 3;
+          continue;
+        }
+
+        // Outside fence & outside reminder: scan for earliest ``` or <system-reminder
+        const fencePos = text.indexOf("```", i);
+        const remPos = findNextOutsideBacktick(text, text.toLowerCase(), i);
+
+        if (fencePos !== -1 && (remPos === -1 || fencePos < remPos)) {
+          out += text.slice(i, fencePos + 3);
+          inFence = true;
+          i = fencePos + 3;
+          continue;
+        }
+
+        if (remPos !== -1) {
+          out += text.slice(i, remPos);
+          // Check if `<system-reminder` might be incomplete at the very end (e.g. `<system-reminder` with no `>` yet)
+          const after = text.slice(remPos + 16);
+          if (!after) {
+            // Could be followed by a non-tag char or attributes; wait for more chars
+            carry = text.slice(remPos);
+            return out;
+          }
+          saw = true;
+          inOpenTag = true;
+          i = remPos + 16;
+          continue;
+        }
+
+        // Neither found: hold back any trailing partial prefix of ``` or <system-reminder
+        out += holdTail(text.slice(i));
+        break;
+      }
+
+      return out;
+    },
+    flush() {
+      const rest = carry;
+      carry = "";
+      if (inOpenTag || inReminder) return "";
+      return rest;
+    },
+    sawReminder() {
+      return saw;
+    },
+  };
+}
+
+/**
+ * Strip `<system-reminder ...>...</system-reminder>` blocks (and unclosed trailing
+ * `<system-reminder ...>` leaks) outside markdown code fences / inline backticks.
+ * Leaves text untouched if no `<system-reminder>` block was removed.
+ */
+export function stripSystemReminders(text) {
+  if (typeof text !== "string" || !text) return text;
+  if (!/<system-reminder\b/i.test(text)) return text;
+  const stripper = createSystemReminderStripper();
+  const cleaned = stripper.push(text) + stripper.flush();
+  if (!stripper.sawReminder()) return text;
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Compose `<final_answer>` stripping and `<system-reminder>` stripping for streaming paths.
+ *
+ * @returns {{push(chunk: string): string, flush(): string, sawEnvelope(): boolean, sawReminder(): boolean}}
+ */
+export function createResponseTextStripper() {
+  const fa = createFinalAnswerStripper();
+  const sr = createSystemReminderStripper();
+  return {
+    push(chunk) {
+      const step1 = fa.push(chunk);
+      return step1 ? sr.push(step1) : "";
+    },
+    flush() {
+      const faTail = fa.flush();
+      const step2 = faTail ? sr.push(faTail) : "";
+      return step2 + sr.flush();
+    },
+    sawEnvelope() {
+      return fa.sawEnvelope();
+    },
+    sawReminder() {
+      return sr.sawReminder();
+    },
+  };
+}
+
+/**
+ * Non-streaming normalization: normalize `<final_answer>` envelopes and strip leaked
+ * `<system-reminder>` blocks.
+ */
+export function normalizeResponseText(text) {
+  if (typeof text !== "string" || !text) return text;
+  return stripSystemReminders(normalizeFinalAnswer(text));
+}
+
+const WORKSPACE_RANGE_MULTILINE_RE =
+  /^\s*\/?\s*workspace\s*:\s*[^\n]+\r?\n\s*\/?\s*range\s*:\s*m\d+\s*[–—-]\s*m?\d+\b/i;
+const WORKSPACE_RANGE_ONELINE_RE =
+  /^\s*\/?\s*workspace\s*:\s*[^\n·]+·\s*range\s*:\s*m\d+\s*[–—-]\s*m?\d+\b/i;
+const RANGE_SUMMARY_RE =
+  /^\s*\/?\s*range\s*:\s*m\d+\s*[–—-]\s*m?\d+\b[\s\S]{0,120}\bsummary\s*:/i;
+
+/**
+ * True when a 2xx reply is echoed harness compaction metadata (`/workspace: ... range: m...`)
+ * and/or only `<system-reminder>` blocks rather than an actual answer.
+ */
+export function isEchoedContextResponse(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 6000) return false;
+  const hadReminder = REMINDER_OPEN_RE.test(trimmed) || REMINDER_CLOSE_RE.test(trimmed);
+  const withoutTags = stripSystemReminders(trimmed.replace(/<\/?final_answer>/gi, "")).trim();
+  if (!withoutTags && hadReminder) return true;
+  if (!withoutTags) return false;
+  return (
+    WORKSPACE_RANGE_MULTILINE_RE.test(withoutTags) ||
+    WORKSPACE_RANGE_ONELINE_RE.test(withoutTags) ||
+    RANGE_SUMMARY_RE.test(withoutTags)
+  );
+}
+
+/**
+ * Echoed context text when a 2xx body is echoed harness context instead of model output,
+ * otherwise "". Used by chat.js and combos to fail over instead of delivering garbage.
+ */
+export function echoedContextFromBody(body) {
+  const text = extractAssistantText(body);
+  return isEchoedContextResponse(text) ? text : "";
+}

@@ -5,7 +5,7 @@
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { ERROR_KIND } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
-import { noticeTextFromBody, summarizeNotice } from "./responseNormalize.js";
+import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { startComboTrace } from "./comboTrace.js";
@@ -996,22 +996,28 @@ export async function handleComboChat({
           // (e.g. Synap402). Check that first, on EVERY seat including the last: the wall
           // must never be delivered as an answer.
           let wallText = "";
+          let echoText = "";
           if (contentType.includes("application/json")) {
             try {
               const peekBody = await result.clone().json();
               const noticeText = noticeTextFromBody(peekBody);
               if (noticeText) {
                 wallText = summarizeNotice(noticeText);
-              } else if (!isLastModel && isZeroContentResponse(peekBody)) {
-                log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
-                if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-                  clearStickyComboSession(comboName, sessionId);
+              } else {
+                const echoed = echoedContextFromBody(peekBody);
+                if (echoed) {
+                  echoText = summarizeNotice(echoed, 200);
+                } else if (!isLastModel && isZeroContentResponse(peekBody)) {
+                  log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
+                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+                    clearStickyComboSession(comboName, sessionId);
+                  }
+                  lastError = "Zero usable content";
+                  lastStatus = 200;
+                  if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+                  trace.failed(i, 200, lastError);
+                  continue;
                 }
-                lastError = "Zero usable content";
-                lastStatus = 200;
-                if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
-                trace.failed(i, 200, lastError);
-                continue;
               }
             } catch {
               // Ignore JSON parse errors
@@ -1028,6 +1034,19 @@ export async function handleComboChat({
             lastKind = ERROR_KIND.QUOTA;
             if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
             trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
+            continue;
+          }
+
+          if (echoText) {
+            if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+              clearStickyComboSession(comboName, sessionId);
+            }
+            log.warn("COMBO", `Model ${modelStr} echoed harness context, falling back to next model`, { echo: echoText });
+            lastError = `Echoed harness context: ${echoText}`;
+            if (!lastStatus) lastStatus = 502;
+            lastKind = ERROR_KIND.TRANSIENT;
+            if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+            trace.failed(i, 200, lastError, ERROR_KIND.TRANSIENT);
             continue;
           }
 
@@ -1052,6 +1071,21 @@ export async function handleComboChat({
           lastKind = ERROR_KIND.QUOTA;
           if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
           trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
+          continue;
+        }
+
+        if (peeked.outcome === "echo") {
+          peeked.response.body?.cancel?.().catch(() => {});
+          if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+            clearStickyComboSession(comboName, sessionId);
+          }
+          const echoText = summarizeNotice(peeked.text, 200);
+          log.warn("COMBO", `Model ${modelStr} streamed echoed harness context, falling back to next model`, { echo: echoText });
+          lastError = `Echoed harness context: ${echoText}`;
+          if (!lastStatus) lastStatus = 502;
+          lastKind = ERROR_KIND.TRANSIENT;
+          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+          trace.failed(i, 200, lastError, ERROR_KIND.TRANSIENT);
           continue;
         }
 
@@ -1231,6 +1265,11 @@ export async function handleComboChat({
  * Panel responses are already translated to the client format by chatCore, so the
  * leaf content→string step reuses the translator's own extractTextContent.
  */
+function sanitizePanelText(text) {
+  if (!text || isEchoedContextResponse(text)) return "";
+  return stripSystemReminders(text).trim();
+}
+
 function extractPanelText(json) {
   if (!json || typeof json !== "object") return "";
 
@@ -1239,19 +1278,19 @@ function extractPanelText(json) {
   if (choice) {
     const msg = choice.message ?? choice.delta ?? {};
     const t = extractTextContent(msg.content);
-    if (t.trim()) return t;
-    if (typeof choice.text === "string" && choice.text.trim()) return choice.text;
+    if (t.trim()) return sanitizePanelText(t);
+    if (typeof choice.text === "string" && choice.text.trim()) return sanitizePanelText(choice.text);
   }
 
   // Claude messages (text blocks share OpenAI's {type:"text"} shape)
   const claudeText = extractTextContent(json.content);
-  if (claudeText.trim()) return claudeText;
+  if (claudeText.trim()) return sanitizePanelText(claudeText);
 
   // Gemini (parts carry .text without a type discriminator)
   const parts = json.candidates?.[0]?.content?.parts;
   if (Array.isArray(parts)) {
     const t = parts.map((p) => p?.text || "").join("");
-    if (t.trim()) return t;
+    if (t.trim()) return sanitizePanelText(t);
   }
 
   // OpenAI Responses API
@@ -1259,7 +1298,7 @@ function extractPanelText(json) {
     const t = json.output
       .flatMap((o) => (Array.isArray(o.content) ? o.content.map((c) => c?.text || "") : []))
       .join("");
-    if (t.trim()) return t;
+    if (t.trim()) return sanitizePanelText(t);
   }
 
   return "";

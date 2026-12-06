@@ -10,7 +10,7 @@ import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatInco
 import { dbg, isDebugEnabled } from "./debugLog.js";
 import { collectMcpCalls } from "./mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
-import { createFinalAnswerStripper } from "../services/responseNormalize.js";
+import { createResponseTextStripper } from "../services/responseNormalize.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -136,8 +136,8 @@ export function createSSEStream(options = {}) {
   let completionFlushTimer = null;
   const mcpSeen = new Set();
   const mcpCalls = new Map();
-  // Strip <final_answer> envelopes even when tags are split across SSE chunks.
-  const faStripper = createFinalAnswerStripper();
+  // Strip <final_answer> envelopes and leaked <system-reminder> blocks even when split across SSE chunks.
+  const faStripper = createResponseTextStripper();
   const stripText = (value) => (typeof value === "string" ? faStripper.push(value) : value);
   const flushFaTail = () => {
     const tail = faStripper.flush();

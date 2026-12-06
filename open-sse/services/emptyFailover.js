@@ -22,7 +22,7 @@ import { toOpenAIFinish } from "../translator/concerns/finishReason.js";
 import { FORMATS } from "../translator/formats.js";
 import { EMPTY_PEEK_DEADLINE_MS } from "../config/runtimeConfig.js";
 import { parseSSELine } from "../utils/streamHelpers.js";
-import { isNoticeOrQuotaResponse } from "./responseNormalize.js";
+import { isNoticeOrQuotaResponse, isEchoedContextResponse } from "./responseNormalize.js";
 
 // OpenAI chat content test. A chunk counts as content only if it carries
 // assistant output the caller can consume:
@@ -150,8 +150,50 @@ const NOTICE_SCAN_LIMIT = 4000;
 // committed immediately, so an ordinary answer pays NO extra latency.
 const NOTICE_HINTS = /synap|notice|allowance|quota|rate\s*limit|too\s*many\s*requests|insufficient|credit|balance|resets?\s*at|not\s+sent|upgrade|plan\b|exhaust|limit\s+(?:hit|reached)/i;
 
+// Hold only while leading text could still complete an echoed harness compaction block
+// (`/workspace: ... \n range: m...`) or an unclosed `<system-reminder>` block. Ordinary
+// answers return false on the very first frame (or as soon as line 2 is normal prose).
+function isSuspiciousEchoPrefix(text) {
+  if (!text || text.length > 1200) return false;
+  const trimmed = text.trimStart();
+  if (!trimmed) return false;
+
+  // Unclosed <system-reminder> at the head of the reply
+  if (/^<(?:s(?:y(?:s(?:t(?:e(?:m(?:-(?:r(?:e(?:m(?:i(?:n(?:d(?:e(?:r)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^<system-reminder\b/i.test(trimmed) && !/<\/system-reminder>/i.test(trimmed)) {
+    return true;
+  }
+
+  // Partial or complete line 1 of `/?workspace: ...` waiting for line 2 `range: m...`
+  const nl = trimmed.indexOf("\n");
+  if (nl === -1) {
+    if (/^\/?(?:w(?:o(?:r(?:k(?:s(?:p(?:a(?:c(?:e)?)?)?)?)?)?)?)?)?$/i.test(trimmed)) return true;
+    if (/^\/?\s*workspace\s*:/i.test(trimmed)) return true;
+    if (/^\/?(?:r(?:a(?:n(?:g(?:e)?)?)?)?)?$/i.test(trimmed)) return true;
+    if (/^\/?\s*range\s*:\s*m\d*/i.test(trimmed)) return true;
+    return false;
+  }
+  const line1 = trimmed.slice(0, nl);
+  const rest = trimmed.slice(nl + 1).trimStart();
+  if (/^\/?\s*workspace\s*:/i.test(line1)) {
+    if (!rest) return true;
+    // Line 2 must be starting `/?range:...`; if line 2 is normal prose, release immediately
+    if (/^\/?(?:r(?:a(?:n(?:g(?:e)?)?)?)?)?$/i.test(rest) || /^\/?\s*range\s*:/i.test(rest)) {
+      return !rest.includes("\n");
+    }
+    return false;
+  }
+  if (/^\/?\s*range\s*:\s*m\d+\s*[–—-]\s*m?\d*\b/i.test(line1)) {
+    return rest.length < 120 && !/\bsummary\s*:/i.test(rest);
+  }
+  return false;
+}
+
 function decisionOutcome(state) {
   if (isNoticeOrQuotaResponse(state.text || "")) return "notice";
+  if (isEchoedContextResponse(state.text || "")) return "echo";
   return contentOutcome(state);
 }
 
@@ -271,6 +313,9 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
     if (isNoticeOrQuotaResponse(state.text || "")) {
       return settle({ outcome: "notice", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
     }
+    if (isEchoedContextResponse(state.text || "")) {
+      return settle({ outcome: "echo", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
+    }
     if (state.sawContent && state.finishReason) {
       return settle({ outcome: decisionOutcome(state), timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text: state.text });
     }
@@ -278,9 +323,10 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
       const text = state.text || "";
       // Ordinary answers name no quota vocabulary at all → commit on the first content frame,
       // exactly as before this wall check existed (no added time-to-first-byte).
-      const suspicious = NOTICE_HINTS.test(text);
+      const suspiciousEcho = isSuspiciousEchoPrefix(text);
+      const suspicious = NOTICE_HINTS.test(text) || suspiciousEcho;
       // A caller can also require a minimum amount of text before committing.
-      const longEnough = minNoticeChars > 0 ? text.length >= minNoticeChars : false;
+      const longEnough = !suspiciousEcho && minNoticeChars > 0 ? text.length >= minNoticeChars : false;
       if (!suspicious || longEnough) {
         return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, text });
       }
