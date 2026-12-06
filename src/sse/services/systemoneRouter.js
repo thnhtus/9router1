@@ -53,22 +53,31 @@ export function addHealth(criteria, comboName) {
   for (const m of Object.keys(criteria)) {
     const st = s.members.get(m);
     const runs = (st?.ok || 0) + (st?.fail || 0);
-    if (!st?.fail) continue;
-    const notes = [`fail rate ${Math.round((st.fail / runs) * 100)}% of ${runs} runs`];
-    if (st.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS) notes.push("failed recently");
-    if (st.fail / runs >= 0.2) notes.push("unreliable");
-    if (st.failStreak) notes.push(`unreachable ${st.failStreak}x in a row`);
+    if (!st?.fail && !st?.deprecated) continue;
+    const notes = [];
+    if (st.deprecated) notes.push("DEPRECATED — do not pick");
+    if (st.fail) {
+      notes.push(`fail rate ${Math.round((st.fail / runs) * 100)}% of ${runs} runs`);
+      if (st.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS) notes.push("failed recently");
+      if (st.fail / runs >= 0.2) notes.push("unreliable");
+      if (st.failStreak) notes.push(`unreachable ${st.failStreak}x in a row`);
+    }
     criteria[m] = [criteria[m], ...notes].filter(Boolean).join("; ");
   }
   return criteria;
 }
 
-/** Members that failed within FAIR_ERR_TURNS turns (e.g. 429 quota): the formula skips them. */
+/** Members that failed within FAIR_ERR_TURNS turns, are benched, or are deprecated: the formula skips them. */
 export function recentFailures(comboName) {
   const s = comboName && getComboFairness(comboName);
   const out = new Set();
   if (!s) return out;
-  for (const [m, st] of s.members) if (st?.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS) out.add(m);
+  const now = Date.now();
+  for (const [m, st] of s.members) {
+    if (st?.deprecated || (st?.benchUntil || 0) > now || (st?.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS)) {
+      out.add(m);
+    }
+  }
   return out;
 }
 

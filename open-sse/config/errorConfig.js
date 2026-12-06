@@ -6,6 +6,7 @@ export const ERROR_TYPES = {
   403: { type: "permission_error", code: "insufficient_quota" },
   404: { type: "invalid_request_error", code: "model_not_found" },
   406: { type: "invalid_request_error", code: "model_not_supported" },
+  410: { type: "invalid_request_error", code: "model_deprecated" },
   429: { type: "rate_limit_error", code: "rate_limit_exceeded" },
   500: { type: "server_error", code: "internal_server_error" },
   502: { type: "server_error", code: "bad_gateway" },
@@ -21,6 +22,7 @@ export const DEFAULT_ERROR_MESSAGES = {
   403: "You exceeded your current quota",
   404: "Model not found",
   406: "Model not supported",
+  410: "Model has been deprecated",
   429: "Rate limit exceeded",
   500: "Internal server error",
   502: "Bad gateway - upstream provider error",
@@ -46,6 +48,7 @@ const COOLDOWN = {
   long: 2 * 60 * 1000,
   short: 5 * 1000,
   auth: 10 * 60 * 1000,
+  deprecated: MAX_RATE_LIMIT_COOLDOWN_MS,
 };
 
 /**
@@ -91,6 +94,19 @@ export const ERROR_RULES = [
   { text: "overloaded",               backoff: true, kind: ERROR_KIND.QUOTA },
   { text: "had not started to answer", backoff: true, cooldownBaseOverride: 60 * 1000, kind: ERROR_KIND.QUOTA },
   { text: "priority credit",          backoff: true, cooldownBaseOverride: 60 * 1000, kind: ERROR_KIND.QUOTA },
+  // Explicit model deprecation/decommission (OpenCode 410 ModelDeprecated, Groq 400
+  // model_decommissioned, OpenAI/Anthropic/Gemini retired-model errors). Kept strictly
+  // model-scoped so parameter deprecations ("temperature is deprecated") stay REQUEST.
+  { text: "modeldeprecated",          cooldownMs: COOLDOWN.deprecated, kind: ERROR_KIND.MODEL, deprecated: true },
+  { text: "model_deprecated",         cooldownMs: COOLDOWN.deprecated, kind: ERROR_KIND.MODEL, deprecated: true },
+  { text: "model_decommissioned",     cooldownMs: COOLDOWN.deprecated, kind: ERROR_KIND.MODEL, deprecated: true },
+  { text: "deprecated_model",         cooldownMs: COOLDOWN.deprecated, kind: ERROR_KIND.MODEL, deprecated: true },
+  {
+    pattern: /\bmodels?(?:[\s/]+[`'"]?[\w./:@-]{1,100}[`'"]?)?\s+(?:has been|have been|was|is)\s+(?:deprecated|decommissioned|retired|discontinued|sunset(?:ted)?)\b/i,
+    cooldownMs: COOLDOWN.deprecated,
+    kind: ERROR_KIND.MODEL,
+    deprecated: true,
+  },
 
   // --- Status-based rules (fallback when text doesn't match) ---
   { status: 401, cooldownMs: COOLDOWN.long, kind: ERROR_KIND.CREDENTIAL },
@@ -98,6 +114,8 @@ export const ERROR_RULES = [
   { status: 403, cooldownMs: COOLDOWN.long, kind: ERROR_KIND.CREDENTIAL },
   // A 404 here means the upstream literally does not know this model — drop-worthy.
   { status: 404, cooldownMs: COOLDOWN.long, kind: ERROR_KIND.MODEL },
+  // 410 Gone means the upstream explicitly retired/deprecated this model — drop immediately.
+  { status: 410, cooldownMs: COOLDOWN.deprecated, kind: ERROR_KIND.MODEL, deprecated: true },
   { status: 429, backoff: true, kind: ERROR_KIND.QUOTA },
 ];
 
@@ -106,6 +124,7 @@ export const COOLDOWN_MS = {
   unauthorized: COOLDOWN.long,
   paymentRequired: COOLDOWN.long,
   notFound: COOLDOWN.long,
+  gone: COOLDOWN.deprecated,
   transient: TRANSIENT_COOLDOWN_MS,
   requestNotAllowed: COOLDOWN.short,
 };

@@ -115,4 +115,61 @@ describe("checkFallbackError — synthetic no-credential 404 is not a dead model
     expect(r.shouldFallback).toBe(true);
     expect(r.cooldownMs).toBeGreaterThan(0);
   });
+
+  it("classifies synthetic 410 with no active credentials as credential, not model", () => {
+    const r = checkFallbackError(410, "No active credentials for provider: opencode");
+    expect(r.kind).toBe(ERROR_KIND.CREDENTIAL);
+    expect(r.shouldFallback).toBe(true);
+    expect(r.deprecated).toBeUndefined();
+  });
+});
+
+describe("checkFallbackError — deprecated & decommissioned models", () => {
+  it("classifies HTTP 410 (empty or OpenCode ModelDeprecated) as model + deprecated", () => {
+    expect(checkFallbackError(410, "")).toEqual({
+      shouldFallback: true,
+      cooldownMs: 30 * 60 * 1000,
+      kind: ERROR_KIND.MODEL,
+      deprecated: true,
+    });
+
+    const opencodePayload = JSON.stringify({
+      type: "error",
+      error: { type: "ModelDeprecated", message: "Model beam-free has been deprecated." },
+      metadata: { model: "beam-free" },
+    });
+    expect(checkFallbackError(410, opencodePayload)).toEqual({
+      shouldFallback: true,
+      cooldownMs: 30 * 60 * 1000,
+      kind: ERROR_KIND.MODEL,
+      deprecated: true,
+    });
+  });
+
+  it.each([
+    [400, JSON.stringify({ error: { code: "model_decommissioned", message: "The model `llama-3.1-70b-versatile` has been decommissioned and is no longer supported." } })],
+    [404, "The model 'gpt-4-0314' has been deprecated."],
+    [404, "models/gemini-1.0-pro is discontinued."],
+    [400, "Model claude-2.0 was retired."],
+    [400, "deprecated_model: please upgrade"],
+  ])("classifies non-410 deprecation payload (%s) as model + deprecated", (status, payload) => {
+    expect(checkFallbackError(status, payload)).toEqual({
+      shouldFallback: true,
+      cooldownMs: 30 * 60 * 1000,
+      kind: ERROR_KIND.MODEL,
+      deprecated: true,
+    });
+  });
+
+  it.each([
+    "Parameter 'max_tokens' is deprecated, use 'max_completion_tokens'.",
+    "For this model, parameter temperature is deprecated.",
+  ])("keeps parameter deprecation 400s request-scoped (no false positive): %s", (msg) => {
+    expect(checkFallbackError(400, msg)).toEqual({
+      shouldFallback: false,
+      cooldownMs: 0,
+      requestScoped: true,
+      kind: ERROR_KIND.REQUEST,
+    });
+  });
 });

@@ -264,3 +264,190 @@ it("reads retryAfter from envelope error.retryAfter for exhaustion response", as
   expect(body.error?.retryAfter).toBe(when);
   expect(res.headers.get("retry-after")).toBeTruthy();
 });
+
+it("immediately drops 410 ModelDeprecated members on first failure in fallback, fusion, and orchestrate", async () => {
+  const repo = await import("@/lib/db/repos/combosRepo.js");
+  const { handleComboChat, handleFusionChat, handleOrchestrateChat, getComboHealthMap, clearComboMemberHealth } = await import("../../open-sse/services/combo.js");
+  const { listJevDrops } = await import("@/lib/jevLogs.js");
+  const noopLog = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+  const ok = () => Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+  const deprecated410 = () => Response.json({
+    type: "error",
+    error: { type: "ModelDeprecated", message: "Model beam-free has been deprecated." },
+    metadata: { model: "beam-free" },
+  }, { status: 410 });
+
+  // 1. Standard fallback combo: drops on 1st failure (even with dropFails=5)
+  await repo.createCombo({ name: "dep-fb", models: ["oc/beam-free", "oc/live-free"] });
+  const r1 = await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["oc/beam-free", "oc/live-free"],
+    comboName: "dep-fb",
+    comboStrategy: "fallback",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => (m === "oc/beam-free" ? deprecated410() : ok()),
+  });
+  expect(r1.status).toBe(200);
+  await new Promise((r) => setTimeout(r, 30));
+  expect((await repo.getComboByName("dep-fb")).models).toEqual(["oc/live-free"]);
+  const fbHealth = (await getComboHealthMap())["dep-fb"]["oc/beam-free"];
+  expect(fbHealth.deprecated).toBe(true);
+  expect(fbHealth.removedAt).toBeTruthy();
+
+  // 2. Fusion combo: drops on 1st failure
+  await repo.createCombo({ name: "dep-fus", models: ["oc/beam-free", "oc/live-free"] });
+  await handleFusionChat({
+    body: { messages: [{ role: "user", content: "Explain fusion routing carefully" }] },
+    models: ["oc/beam-free", "oc/live-free"],
+    comboName: "dep-fus",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => (m === "oc/beam-free" ? deprecated410() : ok()),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect((await repo.getComboByName("dep-fus")).models).toEqual(["oc/live-free"]);
+
+  // 3. Orchestrate combo: drops worker on 1st failure
+  await repo.createCombo({ name: "dep-orch", models: ["p/planner", "oc/beam-free", "oc/live-free"] });
+  await handleOrchestrateChat({
+    body: { messages: [{ role: "user", content: "Step 1 analyze logs, step 2 compare outputs, step 3 write report" }] },
+    models: ["p/planner", "oc/beam-free", "oc/live-free"],
+    comboName: "dep-orch",
+    plannerModel: "p/planner",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async (_b, m, isPanel) => {
+      if (m === "p/planner" && isPanel) {
+        return Response.json({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                subtasks: [
+                  { title: "A", worker: "oc/beam-free", instruction: "do A" },
+                  { title: "B", worker: "oc/live-free", instruction: "do B" },
+                ],
+              }),
+            },
+          }],
+        });
+      }
+      if (m === "oc/beam-free") return deprecated410();
+      return ok();
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect((await repo.getComboByName("dep-orch")).models).toEqual(["p/planner", "oc/live-free"]);
+
+  const drops = await listJevDrops();
+  expect(drops.some((d) => d.reason === "dep-fb: oc/beam-free (deprecated)")).toBe(true);
+
+  // clearComboMemberHealth clears deprecated flag too
+  await clearComboMemberHealth("dep-fb", ["oc/beam-free"]);
+  const clearedFb = (await getComboHealthMap())["dep-fb"]?.["oc/beam-free"];
+  expect(clearedFb?.deprecated ?? false).toBe(false);
+  expect(clearedFb?.removedAt ?? null).toBeNull();
+  expect(clearedFb?.blocked ?? false).toBe(false);
+  expect(clearedFb?.failStreak ?? 0).toBe(0);
+});
+
+it("benches un-droppable deprecated models (dropFails=0, fallbackPool, and last member)", async () => {
+  const repo = await import("@/lib/db/repos/combosRepo.js");
+  const { handleComboChat, getComboHealthMap, getComboBench } = await import("../../open-sse/services/combo.js");
+  const noopLog = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+  const ok = () => Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
+  const deprecated410 = () => Response.json({
+    type: "error",
+    error: { type: "ModelDeprecated", message: "Model beam-free has been deprecated." },
+    metadata: { model: "beam-free" },
+  }, { status: 410 });
+
+  // dropFails=0: never removed from DB, but immediately benched and demoted on next turn
+  await repo.createCombo({ name: "nodrop", models: ["oc/beam-free", "oc/live-free"] });
+  const attempts1 = [];
+  await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["oc/beam-free", "oc/live-free"],
+    comboName: "nodrop",
+    comboStrategy: "fallback",
+    dropFails: 0,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => {
+      attempts1.push(m);
+      return m === "oc/beam-free" ? deprecated410() : ok();
+    },
+  });
+  expect(attempts1).toEqual(["oc/beam-free", "oc/live-free"]);
+  expect((await repo.getComboByName("nodrop")).models).toEqual(["oc/beam-free", "oc/live-free"]);
+  expect(getComboBench("nodrop")["oc/beam-free"]).toBeGreaterThan(0);
+  expect((await getComboHealthMap()).nodrop["oc/beam-free"].deprecated).toBe(true);
+  expect((await getComboHealthMap()).nodrop["oc/beam-free"].blocked).toBe(true);
+
+  const attempts2 = [];
+  await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["oc/beam-free", "oc/live-free"],
+    comboName: "nodrop",
+    comboStrategy: "fallback",
+    dropFails: 0,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => {
+      attempts2.push(m);
+      return m === "oc/beam-free" ? deprecated410() : ok();
+    },
+  });
+  expect(attempts2).toEqual(["oc/live-free"]);
+
+  // fallbackPool member returning 410 is benched behind healthy pool members
+  await repo.createCombo({ name: "pooldep", models: ["p/down"] });
+  const poolAttempts1 = [];
+  await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["p/down"],
+    fallbackPool: ["oc/beam-free", "oc/live-free"],
+    comboName: "pooldep",
+    comboStrategy: "fallback",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => {
+      poolAttempts1.push(m);
+      if (m === "oc/live-free") return ok();
+      if (m === "oc/beam-free") return deprecated410();
+      return Response.json({ error: { message: "down" } }, { status: 500 });
+    },
+  });
+  expect(poolAttempts1).toEqual(["p/down", "oc/beam-free", "oc/live-free"]);
+
+  const poolAttempts2 = [];
+  await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["p/down"],
+    fallbackPool: ["oc/beam-free", "oc/live-free"],
+    comboName: "pooldep",
+    comboStrategy: "fallback",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async (_b, m) => {
+      poolAttempts2.push(m);
+      return m === "oc/live-free" ? ok() : Response.json({ error: { message: "down" } }, { status: 500 });
+    },
+  });
+  expect(poolAttempts2).toEqual(["p/down", "oc/live-free"]);
+
+  // Last remaining member stays in combo.models, marked deprecated
+  await repo.createCombo({ name: "lastone", models: ["oc/beam-free"] });
+  const rLast = await handleComboChat({
+    body: { messages: [{ role: "user", content: "hi" }] },
+    models: ["oc/beam-free"],
+    comboName: "lastone",
+    comboStrategy: "fallback",
+    dropFails: 5,
+    log: noopLog,
+    handleSingleModel: async () => deprecated410(),
+  });
+  expect(rLast.status).toBe(410);
+  await new Promise((r) => setTimeout(r, 30));
+  expect((await repo.getComboByName("lastone")).models).toEqual(["oc/beam-free"]);
+  expect((await getComboHealthMap()).lastone["oc/beam-free"].deprecated).toBe(true);
+});

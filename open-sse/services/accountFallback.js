@@ -34,25 +34,29 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
 
   for (const rule of ERROR_RULES) {
     if (rule.provider && rule.provider !== provider) continue;
-    // Text-based rule: match substring in error message
-    if (rule.text && lowerError && lowerError.includes(rule.text)) {
+    const deprecatedField = rule.deprecated ? { deprecated: true } : {};
+    // Text-based rule: match substring or regex pattern in error message
+    const matchedText =
+      (rule.text && lowerError && lowerError.includes(rule.text)) ||
+      (rule.pattern && lowerError && rule.pattern.test(lowerError));
+    if (matchedText) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
         const cooldownMs = rule.cooldownBaseOverride != null
           ? getQuotaCooldown(newLevel, rule.cooldownBaseOverride)
           : getQuotaCooldown(newLevel);
-        return { shouldFallback: true, cooldownMs, newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT };
+        return { shouldFallback: true, cooldownMs, newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT, ...deprecatedField };
       }
-      return { shouldFallback: true, cooldownMs: rule.cooldownMs, kind: rule.kind || ERROR_KIND.TRANSIENT };
+      return { shouldFallback: true, cooldownMs: rule.cooldownMs, kind: rule.kind || ERROR_KIND.TRANSIENT, ...deprecatedField };
     }
 
     // Status-based rule: match HTTP status code
     if (rule.status && rule.status === status) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT };
+        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel, kind: rule.kind || ERROR_KIND.TRANSIENT, ...deprecatedField };
       }
-      return { shouldFallback: true, cooldownMs: rule.cooldownMs, kind: rule.kind || ERROR_KIND.TRANSIENT };
+      return { shouldFallback: true, cooldownMs: rule.cooldownMs, kind: rule.kind || ERROR_KIND.TRANSIENT, ...deprecatedField };
     }
   }
 
@@ -64,7 +68,7 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
   // ("all 1 accounts locked for <model> | lastError=[400]: ..."), which hides the
   // real cause from the caller and makes unrelated sessions look like they hit the
   // same limit. Hand the upstream error back for this request instead.
-  // Account-scoped statuses keep their rules above (401/402/403/404/429), and the
+  // Account-scoped statuses keep their rules above (401/402/403/404/410/429), and the
   // text rules still win for rate-limit / quota / capacity wording.
   if (status >= 400 && status < 500 && status !== 401 && status !== 402 && status !== 403 && status !== 429) {
     return { shouldFallback: false, cooldownMs: 0, requestScoped: true, kind: ERROR_KIND.REQUEST };

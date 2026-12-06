@@ -27,7 +27,14 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { settleConfusedReply } from "open-sse/services/confusedReply.js";
 import { noticeTextFromBody, summarizeNotice, noticeResetMs } from "open-sse/services/responseNormalize.js";
 import { peekStreamForContent, reconstructStream } from "open-sse/services/emptyFailover.js";
-import { networkRouteKey, isRouteDown, markRouteDown } from "open-sse/services/accountFallback.js";
+import { networkRouteKey, isRouteDown, markRouteDown, checkFallbackError } from "open-sse/services/accountFallback.js";
+import { disableModels, getDisabledModels } from "@/lib/disabledModelsDb";
+import {
+  resolveProviderId,
+  getProviderAlias,
+  isOpenAICompatibleProvider,
+  isAnthropicCompatibleProvider,
+} from "@/shared/constants/providers.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
@@ -54,6 +61,32 @@ import {
   hasSkillPrompt,
 } from "@/lib/piSkills.js";
 import { recordSkillPick } from "@/lib/skillPickStats.js";
+
+// Filter out auto-disabled models from smartAutoPool additions while keeping explicit combo members intact.
+async function filterDisabledPoolModels(pooled, protectedModels) {
+  if (!Array.isArray(pooled) || pooled.length <= (protectedModels?.length || 0)) return pooled;
+  let disabledByAlias;
+  try {
+    disabledByAlias = await getDisabledModels();
+  } catch {
+    return pooled;
+  }
+  if (!disabledByAlias || Object.keys(disabledByAlias).length === 0) return pooled;
+  const protectedSet = new Set(protectedModels || []);
+  return pooled.filter((entry) => {
+    if (protectedSet.has(entry)) return true;
+    const slash = typeof entry === "string" ? entry.indexOf("/") : -1;
+    if (slash <= 0) return true;
+    const prefix = entry.slice(0, slash);
+    const modelId = entry.slice(slash + 1);
+    const providerId = resolveProviderId(prefix);
+    const alias = getProviderAlias(providerId);
+    const disabled = [prefix, providerId, alias].some(
+      (k) => k && Array.isArray(disabledByAlias[k]) && disabledByAlias[k].includes(modelId)
+    );
+    return !disabled;
+  });
+}
 
 // request -> memory block; computed once in handleChat, read by every handleSingleModelChat attempt.
 const memoryPrompts = new WeakMap();
@@ -233,7 +266,8 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
     const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
     const capModels = augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, settings);
     // Cost pool: Jev candidates for "smart"; last-resort fallback (tried only after every combo model fails) for other strategies.
-    const pooled = comboStrategies[modelStr]?.smartPool === false ? capModels : await augmentModelsWithSmartPool(capModels, "smart", settings, modelStr, getComboModels);
+    const rawPooled = comboStrategies[modelStr]?.smartPool === false ? capModels : await augmentModelsWithSmartPool(capModels, "smart", settings, modelStr, getComboModels);
+    const pooled = await filterDisabledPoolModels(rawPooled, capModels);
     const allModels = await filterAdapterModels(keyAccess, pooled, comboModels);
     const fallbackPool = comboStrategy === "smart" ? [] : allModels.filter((m) => !capModels.includes(m));
     const augmentedModels = allModels.filter((m) => !fallbackPool.includes(m));
@@ -725,6 +759,24 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       lastError = result.error;
       lastStatus = result.status;
       continue;
+    }
+
+    // Deprecated/decommissioned model: auto-disable in disabledModels (reversible in UI)
+    // and return immediately without rotating across other accounts of the same provider.
+    const providerId = resolveProviderId(provider);
+    const classified = checkFallbackError(result.status, result.error, 0, providerId);
+    if (classified.deprecated) {
+      const storageAlias = (isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId))
+        ? providerId
+        : getProviderAlias(providerId);
+      if (storageAlias && model) {
+        disableModels(storageAlias, [model]).catch(() => {});
+        log.warn("MODEL", `Auto-disabled deprecated model ${storageAlias}/${model} (${result.status})`);
+      }
+      if (credentials.connectionId !== "noauth") {
+        await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs);
+      }
+      return result.response;
     }
 
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.

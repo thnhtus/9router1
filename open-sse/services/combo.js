@@ -336,7 +336,7 @@ export async function getComboHealthMap() {
     const health = {};
     for (const [model, m] of Object.entries(members)) {
       const benched = (m?.benchUntil || 0) > now;
-      if (!m?.failStreak && !m?.removedAt && !m?.lastError && !benched) continue;
+      if (!m?.failStreak && !m?.removedAt && !m?.lastError && !benched && !m?.deprecated) continue;
       health[model] = {
         failStreak: m.failStreak || 0,
         removedAt: m.removedAt || null,
@@ -344,6 +344,7 @@ export async function getComboHealthMap() {
         lastError: m.lastError || null,
         lastErrorAt: m.lastErrorAt || null,
         kind: m.lastFailKind || null,
+        deprecated: Boolean(m.deprecated),
         blocked: benched,
         benchUntil: m.benchUntil || null,
         benchRemainingMs: benched ? m.benchUntil - now : 0,
@@ -387,6 +388,7 @@ export const COMBO_BENCH_MS = {
   [ERROR_KIND.QUOTA]: 5 * 60 * 1000,
   [ERROR_KIND.CREDENTIAL]: 10 * 60 * 1000,
 };
+export const COMBO_BENCH_DEPRECATED_MS = 24 * 60 * 60 * 1000;
 export const COMBO_BENCH_DEFAULT_MS = 30 * 1000;
 // One recoverable failure is normal traffic; only a repeat means the member is unhealthy.
 export const COMBO_BENCH_MIN_FAILS = 2;
@@ -403,12 +405,12 @@ export function benchMsFor(errKind) {
  * kind-specific window once it repeats (COMBO_BENCH_MIN_FAILS), so ordering demotes it
  * without Jev having to notice. One blip must not skip a member: a single 5xx is normal.
  */
-export function markComboMember(comboName, model, failed = false, dead = failed, dropFails = COMBO_DROP_FAILS, errKind = null, errText = null) {
+export function markComboMember(comboName, model, failed = false, dead = failed, dropFails = COMBO_DROP_FAILS, errKind = null, errText = null, { deprecated = false } = {}) {
   const s = fairnessState(comboName);
   const m = s.members.get(model) || {};
   m.lastSeq = s.seq;
   if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; if (errKind) m.lastFailKind = errKind; }
-  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
+  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; delete m.deprecated; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
   if (errText) {
     m.lastError = String(errText).slice(0, 500);
     m.lastErrorAt = new Date().toISOString();
@@ -426,10 +428,24 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
       }
     }
   }
-  if (dead) { m.failStreak = (m.failStreak || 0) + 1; if (errKind) m.lastDeadKind = errKind; }
+  if (dead) {
+    m.failStreak = (m.failStreak || 0) + 1;
+    if (errKind) m.lastDeadKind = errKind;
+    if (deprecated) {
+      m.deprecated = true;
+      const prevBenchUntil = m.benchUntil || 0;
+      const now = Date.now();
+      m.benchUntil = now + COMBO_BENCH_DEPRECATED_MS;
+      m.benchFails = Math.max(m.benchFails || 0, COMBO_BENCH_MIN_FAILS);
+      if (dropFails <= 0 && prevBenchUntil <= now) {
+        recordBreakerEvent({ kind: "bench", failStreak: m.failStreak, reason: `${comboName}: ${model} (deprecated)`, until: m.benchUntil }).catch(() => {});
+      }
+    }
+  }
   s.members.set(model, m);
   persistFairness(comboName, s);
-  return dropFails > 0 && m.failStreak >= dropFails ? dropComboMember(comboName, model, m) : null;
+  const effectiveDropFails = dropFails > 0 ? (deprecated ? 1 : dropFails) : 0;
+  return effectiveDropFails > 0 && m.failStreak >= effectiveDropFails ? dropComboMember(comboName, model, m) : null;
 }
 
 /** Members currently benched (recently failed), with the remaining window in ms. */
@@ -480,16 +496,23 @@ async function doDrop(comboName, model, m) {
   try {
     if (!model.includes("/") && await getComboByName(model)) return false; // nested combo
     const combo = await getComboByName(comboName);
-    if (!combo?.models?.includes(model) || combo.models.length <= 1) return false; // pool/adapter model or last one
+    if (!combo?.models?.includes(model) || combo.models.length <= 1) {
+      if (m.deprecated) {
+        recordBreakerEvent({ kind: "bench", failStreak: m.failStreak, reason: `${comboName}: ${model} (deprecated)`, until: m.benchUntil || null }).catch(() => {});
+      }
+      return false; // pool/adapter model or last one
+    }
     await updateCombo(combo.id, { models: combo.models.filter((x) => x !== model) });
     const streak = m.failStreak;
-    const kindTag = m.lastDeadKind ? ` (${m.lastDeadKind})` : "";
+    const kindTag = m.deprecated ? " (deprecated)" : (m.lastDeadKind ? ` (${m.lastDeadKind})` : "");
     m.removedAt = new Date().toISOString();
     m.failStreak = 0;
+    delete m.benchUntil;
+    delete m.benchFails;
     persistFairness(comboName, fairnessState(comboName));
     console.warn(`[COMBO] removed ${model} from "${comboName}" after ${streak} failed routings in a row${kindTag}`);
     recordBreakerEvent({ kind: "drop", failStreak: streak, reason: `${comboName}: ${model}${kindTag}` }).catch(() => {});
-    fireAgentAutomation("combo-fail", { combo: comboName, model, streak, kind: m.lastDeadKind || "", err: m.lastError || "" }).catch(() => {});
+    fireAgentAutomation("combo-fail", { combo: comboName, model, streak, kind: m.deprecated ? "deprecated" : (m.lastDeadKind || ""), err: m.lastError || "" }).catch(() => {});
     return true;
   } catch { return false; }
 }
@@ -503,7 +526,7 @@ export async function clearComboMemberHealth(comboName, models = []) {
   let changed = false;
   for (const model of models) {
     const m = s.members.get(model);
-    if (m && (m.failStreak || m.removedAt || m.lastDeadKind || m.benchUntil || m.benchFails)) { m.failStreak = 0; delete m.removedAt; delete m.lastDeadKind; delete m.benchUntil; delete m.benchFails; changed = true; }
+    if (m && (m.failStreak || m.removedAt || m.lastDeadKind || m.benchUntil || m.benchFails || m.deprecated)) { m.failStreak = 0; delete m.removedAt; delete m.lastDeadKind; delete m.benchUntil; delete m.benchFails; delete m.deprecated; changed = true; }
   }
   if (changed) persistFairness(comboName, s);
 }
@@ -1100,7 +1123,7 @@ export async function handleComboChat({
 
       // Check if should fallback to next model
       const { provider } = parseModel(modelStr);
-      const { shouldFallback, cooldownMs, requestScoped, kind } = checkFallbackError(upstreamStatus || result.status, errorText, 0, provider);
+      const { shouldFallback, cooldownMs, requestScoped, kind, deprecated } = checkFallbackError(upstreamStatus || result.status, errorText, 0, provider);
       // Ponytail note: `kind` is intentionally used to avoid dropping members on
       // rotatable failures (auth quench, quota exhaustion, transient network).
       // Only a genuine "model gone" (kind="model") counts as a permanent death,
@@ -1150,7 +1173,7 @@ export async function handleComboChat({
       const isDropWorthy = !requestScoped && shouldFallback && kind === ERROR_KIND.MODEL;
       // kind always rides along (even when the member isn't drop-worthy): the bench window
       // differs per failure class — a network blip cools off in 30s, quota/auth for minutes.
-      if (health) markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, requestScoped ? null : kind, errorText);
+      if (health) markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, requestScoped ? null : kind, errorText, { deprecated: Boolean(deprecated) });
       trace.failed(i, result.status, errorText, kind);
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
@@ -1382,19 +1405,31 @@ function isFreshUserTurn(body) {
   return last?.role === "user" && !(Array.isArray(last.content) && last.content.some((c) => c?.type === "tool_result"));
 }
 
-// Same rule as the main combo path: only "model gone" (404) drops a panel/worker.
+// Same rule as the main combo path: only "model gone" (404/410/deprecated) drops a panel/worker.
 // 5xx/429/503 are rotatable or transient; a drop is permanent, so never drop on them.
 // A 404 "No active credentials" is a config gap, not a deleted model: classify the text too.
-const isDeadStatus = (code, text = "") => code === 404 && checkFallbackError(404, text).kind === ERROR_KIND.MODEL;
-const markPanel = (comboName, model, ok, code, dropFails, text = "") => {
-  if (!comboName) return;
-  const dead = !ok && isDeadStatus(code, text);
+const isDeadStatus = (code, text = "") => checkFallbackError(code, text).kind === ERROR_KIND.MODEL;
+const markPanel = (comboName, model, ok, code, dropFails, text = "", upstreamStatus = null) => {
+  const effectiveCode = upstreamStatus || code;
+  const classified = ok ? null : checkFallbackError(effectiveCode, text);
+  if (!comboName) return classified;
+  const dead = !ok && classified?.kind === ERROR_KIND.MODEL;
+  const deprecated = !ok && Boolean(classified?.deprecated);
   // Bench (not drop) on the rotatable classes so a flapping panel model stops leading.
-  const kind = ok ? null : checkFallbackError(code, text).kind || null;
-  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : kind, ok ? null : text);
+  const kind = ok ? null : classified?.kind || null;
+  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : kind, ok ? null : text, { deprecated });
+  return classified;
 };
-const errText = async (res) => {
-  try { const j = await res?.clone?.().json?.(); return j?.error?.message || j?.message || ""; } catch { return ""; }
+const errInfo = async (res) => {
+  try {
+    const j = await res?.clone?.().json?.();
+    const raw = j?.error?.message || j?.message || j?.error || "";
+    const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+    const upstreamStatus = Number(j?.error?.upstream_status) || null;
+    return { text, upstreamStatus };
+  } catch {
+    return { text: "", upstreamStatus: null };
+  }
 };
 
 export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, dropFails = COMBO_DROP_FAILS }) {
@@ -1457,7 +1492,13 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
     if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); markPanel(comboName, model, false, 504, dropFails); continue; }
     if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); markPanel(comboName, model, false, 500, dropFails); continue; }
-    if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); if (res.status === 429 || res.status === 503) markPanelCooldown(model); markPanel(comboName, model, false, res.status, dropFails, await errText(res)); continue; }
+    if (!res.ok) {
+      log.warn("FUSION", `Panel ${model} failed`, { status: res.status });
+      const { text, upstreamStatus } = await errInfo(res);
+      const classified = markPanel(comboName, model, false, res.status, dropFails, text, upstreamStatus);
+      if (res.status === 429 || res.status === 503 || classified?.kind === ERROR_KIND.MODEL) markPanelCooldown(model);
+      continue;
+    }
     markPanel(comboName, model, true, 200, dropFails);
     try {
       const json = await res.clone().json();
@@ -1710,7 +1751,12 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   else if (Array.isArray(base.input)) base.input = flattenToolHistory(base.input);
   const askPlanner = async (prompt) => {
     const res = await withTimeout(handleSingleModel(appendUserTurn(base, prompt), planner, true), cfg.plannerTimeoutMs);
-    if (!res?.ok) { markPanel(comboName, planner, false, res?.__timeout ? 504 : res?.status ?? 500, dropFails, await errText(res)); return ""; }
+    if (!res?.ok) {
+      const code = res?.__timeout ? 504 : res?.status ?? 500;
+      const { text, upstreamStatus } = res?.__timeout || res?.__error ? { text: "", upstreamStatus: null } : await errInfo(res);
+      markPanel(comboName, planner, false, code, dropFails, text, upstreamStatus);
+      return "";
+    }
     markPanel(comboName, planner, true, 200, dropFails);
     try { return extractPanelText(await res.clone().json()); } catch { return ""; }
   };
@@ -1758,9 +1804,10 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
         if (!res?.ok) {
           const code = res?.__timeout ? 504 : res?.status ?? 500;
           log.warn("ORCHESTRATE", `Worker ${worker} failed on "${s.title}"`, { status: code });
-          if (code === 429 || code === 503) markPanelCooldown(worker);
-          trace.failed(i, code, res?.__timeout ? "timeout" : res?.__error?.message);
-          markPanel(comboName, worker, false, code, dropFails, await errText(res));
+          const { text, upstreamStatus } = res?.__timeout || res?.__error ? { text: "", upstreamStatus: null } : await errInfo(res);
+          const classified = markPanel(comboName, worker, false, code, dropFails, text, upstreamStatus);
+          if (code === 429 || code === 503 || classified?.kind === ERROR_KIND.MODEL) markPanelCooldown(worker);
+          trace.failed(i, code, res?.__timeout ? "timeout" : (res?.__error?.message || text || undefined));
           return null;
         }
         markPanel(comboName, worker, true, 200, dropFails);

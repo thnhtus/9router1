@@ -33,7 +33,7 @@ export default function ComboErrorsCard() {
     if (!combos?.health) return [];
     return Object.entries(combos.health).flatMap(([combo, ms]) =>
       Object.entries(ms || {})
-        .filter(([, st]) => st?.failStreak > 0 || st?.removedAt || st?.blocked)
+        .filter(([, st]) => st?.failStreak > 0 || st?.removedAt || st?.blocked || st?.deprecated)
         .map(([model, st]) => ({ combo, model, ...st }))
     )
       // Sort: removed first, then highest fail-streak first.
@@ -89,7 +89,8 @@ export default function ComboErrorsCard() {
     }
   };
 
-  const memberDrops = selected ? drops.filter((d) => d.reason === `${selected.member.combo}: ${selected.member.model}`) : [];
+  const dropPrefix = selected ? `${selected.member.combo}: ${selected.member.model}` : "";
+  const memberDrops = selected ? drops.filter((d) => d.reason === dropPrefix || (d.reason || "").startsWith(`${dropPrefix} (`)) : [];
   const memberHealthEvents = selected
     ? healthEvents.filter((ev) => (ev.reason || "").startsWith(`${selected.member.combo}: ${selected.member.model}`))
     : [];
@@ -139,9 +140,9 @@ export default function ComboErrorsCard() {
                           )}
                         </td>
                         <td className="py-2 pr-3">
-                          {m.removedKind || m.kind ? (
-                            <span className="inline-flex rounded bg-red-500/10 px-1 py-0.5 text-[10px] font-mono uppercase text-red-600 dark:text-red-400" title={`Last failure kind: ${m.removedKind || m.kind}`}>
-                              {m.removedKind || m.kind}
+                          {m.deprecated || m.removedKind || m.kind ? (
+                            <span className="inline-flex rounded bg-red-500/10 px-1 py-0.5 text-[10px] font-mono uppercase text-red-600 dark:text-red-400" title={`Last failure kind: ${m.deprecated ? "deprecated" : (m.removedKind || m.kind)}`}>
+                              {m.deprecated ? "deprecated" : (m.removedKind || m.kind)}
                             </span>
                           ) : (
                             <span className="text-xs tabular-nums text-text-muted">—</span>
@@ -198,7 +199,7 @@ export default function ComboErrorsCard() {
               <div className="flex flex-wrap items-center gap-2">
                 <code className="font-mono text-sm break-all">{selected.member.model}</code>
                 {selected.member.removedAt ? <Badge variant="error">removed</Badge> : selected.member.blocked ? <Badge variant="warning">blocked</Badge> : <Badge variant="warning">failing</Badge>}
-                {(selected.member.removedKind || selected.member.kind) && <Badge variant="default">{selected.member.removedKind || selected.member.kind}</Badge>}
+                {(selected.member.deprecated || selected.member.removedKind || selected.member.kind) && <Badge variant="default">{selected.member.deprecated ? "deprecated" : (selected.member.removedKind || selected.member.kind)}</Badge>}
               </div>
               {!selected.member.removedAt && comboIdByName[selected.member.combo] && (
                 <button
@@ -232,7 +233,7 @@ export default function ComboErrorsCard() {
               <dt className="text-text-muted">Combo</dt><dd className="font-mono break-all">{selected.member.combo}</dd>
               <dt className="text-text-muted">Model</dt><dd className="font-mono break-all">{selected.member.model}</dd>
               <dt className="text-text-muted">State</dt><dd>{selected.member.removedAt ? "removed from combo" : selected.member.blocked ? `blocked (demoted until ${new Date(selected.member.benchUntil).toLocaleString()})` : "failing (not yet removed)"}</dd>
-              <dt className="text-text-muted">Kind</dt><dd>{selected.member.removedKind || selected.member.kind || "—"}</dd>
+              <dt className="text-text-muted">Kind</dt><dd>{selected.member.deprecated ? "deprecated" : (selected.member.removedKind || selected.member.kind || "—")}</dd>
               <dt className="text-text-muted">Fail streak</dt><dd className="tabular-nums">{selected.member.failStreak ?? 0}</dd>
               <dt className="text-text-muted">Removed at</dt><dd className="tabular-nums">{selected.member.removedAt ? new Date(selected.member.removedAt).toLocaleString() : "—"}</dd>
             </dl>
