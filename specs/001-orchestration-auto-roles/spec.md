@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-04
 
-**Status**: Draft
+**Status**: Clarified — Implemented (Verification & Issue Sync Pending)
 
 **Input**: User description: "trong 9router1 có orchestrator model chưa … tự động dán nhãn (auto-label), chia roles dựa trên ranking của LLM" — i.e. remove the manual step of tagging every model with a role, and let orchestration choose which model answers which subtask based on public benchmark ranking rather than the planner's guess.
 
@@ -16,6 +16,16 @@ Today a user who wants role-aware routing must hand-type a role for each model i
 - A cheap general model can end up answering a hard coding subtask, because nothing enforces the ranking that the product already computes.
 
 The product already knows, per model, its percentile rank per capability category, a fit score per difficulty band, and a price tier. This feature turns that existing knowledge into labels and into assignment decisions.
+
+## Clarifications
+
+### Session 2026-12-06
+
+- Q: Should unknown-priced models receive the `cheap-fast` label? → A: No; `cheap-fast` is restricted to known `free` or `cheap` tiers, while unknown-priced models remain assignment-eligible when no cheaper eligible worker exists.
+- Q: What is the catalog freshness window before ranking-driven assignment degrades? → A: 7 days (`CATALOG_FRESH_MS = 7 * 86400000 ms`); when the catalog is absent or stale, assignment degrades transparently to legacy planner-proposed ordering with zero extra latency.
+- Q: How does restoring a suppressed auto-label behave? → A: Suppressing removes auto labels and blocks re-derivation on refresh; restoring immediately recomputes and surfaces eligible auto labels from the current catalog (verified in commit `275e9dee`).
+- Q: How is an unset orchestration planner chosen and surfaced in the UI? → A: It auto-selects the highest-fit `reasoning` model in the combo (else highest-fit catalogued model, else first worker) and displays `"Auto — <model>"` on the combo card alongside stale-ranking warnings.
+- Q: Which combo strategies use role-aware auto-assignment in v1? → A: `orchestrate` strategy only; `fusion` and `smart` strategies keep existing roster selection and are out of scope for v1. Unit tests live in `tests/unit/llm-stats-auto-roles.test.js` and `tests/unit/combo-orchestrate.test.js`.
 
 ## User Scenarios & Testing *(mandatory)*
 

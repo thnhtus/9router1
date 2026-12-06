@@ -37,6 +37,8 @@ FR-005 carried a marker asking whether unknown-priced models earn `cheap-fast`.
 
 **Validation run 2 (after `/speckit.plan` Phase 0, research R5)**: all 16 items pass.
 
+**Validation run 3 (2026-12-06, `/speckit.clarify`)**: **16/16 items passing**. Formal `## Clarifications` → `### Session 2026-12-06` added to `spec.md` (5 Q→A decisions covering unknown price tier, 7-day freshness window, suppressed auto-label restore, auto planner UI display, and `orchestrate`-only strategy boundary).
+
 - FR-005 resolved by decision from code evidence (`src/lib/llmStats.js:154-163` gives unknown price its own
   tier rather than calling it cheap): `cheap-fast` requires a *known* free or cheap tier; unknown-priced
   models stay assignment-eligible but unlabelled. The dependent Assumptions bullet was rewritten in the
