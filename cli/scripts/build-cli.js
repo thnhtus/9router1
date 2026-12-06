@@ -250,10 +250,18 @@ function buildCliPackage() {
   // the bundle's node_modules or every importer throws MODULE_NOT_FOUND at runtime. Output
   // tracing normally copies it; this is the same belt-and-braces guard used for sql.js.
   ensureModuleInBundle("open");
+  ensureModuleInBundle("quickjs-emscripten-core");
+  ensureModuleInBundle("@jitl/quickjs-wasmfile-release-sync");
+  ensureModuleInBundle("sucrase");
   const betterDir = path.join(cliAppDir, "node_modules", "better-sqlite3");
   if (fs.existsSync(betterDir)) {
     fs.rmSync(betterDir, { recursive: true, force: true });
     console.log("✅ Stripped better-sqlite3 (lives in ~/.9router/runtime)");
+  }
+  const ivmDir = path.join(cliAppDir, "node_modules", "isolated-vm");
+  if (fs.existsSync(ivmDir)) {
+    fs.rmSync(ivmDir, { recursive: true, force: true });
+    console.log("✅ Stripped isolated-vm (cross-platform CLI uses quickjs WASM)");
   }
   console.log("");
 

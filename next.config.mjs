@@ -27,7 +27,7 @@ const nextConfig = {
   // package dir — bundling breaks those paths ("Failed to load native module").
   // isolated-vm is a native addon loaded via dynamic import from the Code Mode
   // sandbox; bundling it breaks the prebuilt .node binding lookup.
-  serverExternalPackages: ["isolated-vm", "better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@aws-sdk/credential-providers", "wreq-js", "@langchain/langgraph", "@langchain/langgraph-checkpoint-sqlite", "@langchain/core", "zod", "@modelcontextprotocol/sdk"],
+  serverExternalPackages: ["isolated-vm", "quickjs-emscripten-core", "@jitl/quickjs-wasmfile-release-sync", "sucrase", "better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@aws-sdk/credential-providers", "wreq-js", "@langchain/langgraph", "@langchain/langgraph-checkpoint-sqlite", "@langchain/core", "zod", "@modelcontextprotocol/sdk"],
   turbopack: {
     root: tracingRoot
   },

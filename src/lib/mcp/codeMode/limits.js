@@ -10,7 +10,7 @@ function clampInt(value, min, max, fallback) {
 export const CODE_MODE_DEFAULTS = Object.freeze({
   enabled: false,
   expose: "both",
-  sandbox: "isolated-vm",
+  sandbox: "quickjs",
   timeoutMs: 30000,
   maxOutputChars: 50000,
   maxCallsPerRun: 64,
@@ -27,6 +27,8 @@ export const API_MAX_CHARS = clampInt(process.env.MCP_CODE_MODE_API_MAX_CHARS, 4
 export const MAX_CONCURRENCY = clampInt(process.env.MCP_CODE_MODE_MAX_CONCURRENCY, 1, 32, 4);
 export const WORKER_HEAP_MB = clampInt(process.env.MCP_CODE_MODE_WORKER_HEAP_MB, 32, 512, 128);
 export const ISOLATE_MEMORY_MB = clampInt(process.env.MCP_CODE_MODE_ISOLATE_MEMORY_MB, 16, 1024, 128);
+export const QUICKJS_MEMORY_MB = clampInt(process.env.MCP_CODE_MODE_QUICKJS_MEMORY_MB, 16, 512, 128);
+export const CHILD_HEAP_MB = clampInt(process.env.MCP_CODE_MODE_CHILD_HEAP_MB, 64, 512, 192);
 export const ISOLATE_TIMEOUT_MS = clampInt(process.env.MCP_CODE_MODE_ISOLATE_TIMEOUT_MS, 100, 300000, 1000);
 export const MAX_CODE_CHARS = clampInt(process.env.MCP_CODE_MODE_MAX_CODE_CHARS, 1000, 200000, 200000);
 export const RUNS_PER_MINUTE = clampInt(process.env.MCP_CODE_MODE_RUNS_PER_MIN, 1, 1000, 20);
@@ -42,7 +44,7 @@ export function normalizeCodeModeConfig(raw) {
   const [tMin, tMax] = CODE_MODE_BOUNDS.timeoutMs;
   const [oMin, oMax] = CODE_MODE_BOUNDS.maxOutputChars;
   const [cMin, cMax] = CODE_MODE_BOUNDS.maxCallsPerRun;
-  const sandbox = ["vm", "isolated-vm", "docker"].includes(o.sandbox) ? o.sandbox : CODE_MODE_DEFAULTS.sandbox;
+  const sandbox = ["quickjs", "vm", "isolated-vm", "docker"].includes(o.sandbox) ? o.sandbox : CODE_MODE_DEFAULTS.sandbox;
   return {
     enabled: o.enabled === true,
     expose: o.expose === "code_only" ? "code_only" : "both",

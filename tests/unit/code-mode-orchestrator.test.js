@@ -85,6 +85,19 @@ describe("code-mode orchestrator", () => {
     expect(last.content[0].text).toContain("Rate limited");
   });
 
+  it("runs TypeScript code through the default quickjs sandbox", async () => {
+    const qjsProfile = { slug: "demo", name: "Demo", codeMode: { enabled: true, expose: "both" } };
+    const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "ts-hi" }] }));
+    const r = await handleCodeModeCall({
+      profile: qjsProfile, toolName: RUN_CODE_TOOL,
+      args: { code: "const r: { content: Array<{ text: string }> } = await mcp.demo.echo({ v: 'x' }); return text(r);" },
+      getApi: api, callTool, sessionId: "sess-ts",
+    });
+    expect(r.isError).toBe(false);
+    expect(r.content[0].text).toContain("[ok] 1 call(s)");
+    expect(r.content[0].text).toContain("ts-hi");
+  });
+
   it("summarises config with defaults applied", () => {
     const s = codeModeSummary(profile);
     expect(s.enabled).toBe(true);

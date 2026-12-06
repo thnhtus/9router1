@@ -122,4 +122,152 @@ describe("code-mode sandbox (isolated-vm)", () => {
     expect(r.ok).toBe(true);
     expect(r.output).toContain("echo:1");
   });
+
+  it("runs TypeScript inside isolated-vm too", async () => {
+    const r = await runInSandbox({
+      code: "interface Res { out: string } const a: Res = { out: text(await mcp.demo.echo({ v: 'ts' })) }; return a.out;",
+      nsSpec: nsSpec(), limits, callTool, backend: "isolated-vm",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("echo:ts");
+  });
+});
+
+describe("code-mode sandbox (quickjs child process)", () => {
+  it("is available on this host", async () => {
+    const a = await sandboxAvailability();
+    expect(a.quickjs.available).toBe(true);
+  });
+
+  it("runs plain JS, returns value and captures console", async () => {
+    const r = await runInSandbox({
+      code: "console.log('hello-qjs'); return 2 + 3;",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("5");
+    expect(r.output).toContain("hello-qjs");
+  });
+
+  it("runs TypeScript (interface, type, annotations, as, enum, generics)", async () => {
+    const tsCode = `
+      interface EchoInput { v: string; }
+      type Out = { msg: string };
+      enum Tag { OK = "ok" }
+      const id = <T,>(x: T): T => x;
+      const input = { v: id<string>(Tag.OK) } as EchoInput;
+      const res = await mcp.demo.echo(input);
+      const out: Out = { msg: text(res) };
+      return out.msg;
+    `;
+    const r = await runInSandbox({
+      code: tsCode,
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("echo:ok");
+    expect(r.calls).toBe(1);
+  });
+
+  it("supports concurrent tool calls via Promise.all", async () => {
+    const r = await runInSandbox({
+      code: "const [a, b] = await Promise.all([mcp.demo.echo({ v: 1 }), mcp.demo.echo({ v: 2 })]); return text(a) + ',' + text(b);",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("echo:1,echo:2");
+    expect(r.calls).toBe(2);
+  });
+
+  it("propagates tool errors with code", async () => {
+    const r = await runInSandbox({
+      code: "try { await mcp.demo.fail({}); } catch (e) { return e.code + ':' + e.message; }",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("TOOL_ERROR:upstream boom");
+  });
+
+  it("has no require/process/fetch/Buffer inside QuickJS", async () => {
+    const r = await runInSandbox({
+      code: "return JSON.stringify([typeof require, typeof process, typeof fetch, typeof Buffer]);",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain('["undefined","undefined","undefined","undefined"]');
+  });
+
+  it("isolates child process with empty env", async () => {
+    process.env.__CM_TEST_SECRET = "TOP_SECRET_VALUE";
+    try {
+      const r = await runInSandbox({
+        code: "return typeof process === 'undefined' ? 'no-process' : JSON.stringify(process.env);",
+        nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+      });
+      expect(r.ok).toBe(true);
+      expect(r.output).toContain("no-process");
+      expect(r.output).not.toContain("TOP_SECRET_VALUE");
+    } finally {
+      delete process.env.__CM_TEST_SECRET;
+    }
+  });
+
+  it("blocks calls not in nsSpec", async () => {
+    const r = await runInSandbox({
+      code: "try { await mcp.call('evil__x', {}); } catch (e) { return 'code=' + e.code; }",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("code=TOOL_NOT_ALLOWED");
+  });
+
+  it("maps syntax errors for invalid JS/TS", async () => {
+    const r = await runInSandbox({
+      code: "const x: string = (;",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(false);
+    expect(r.error.code).toBe("SYNTAX_ERROR");
+  });
+
+  it("times out infinite loops", async () => {
+    const t0 = Date.now();
+    const r = await runInSandbox({
+      code: "while (true) {}",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 600 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(false);
+    expect(["TIMEOUT", "SANDBOX_OOM"]).toContain(r.error.code);
+    expect(Date.now() - t0).toBeLessThan(5000);
+  });
+
+  it("enforces maxCallsPerRun", async () => {
+    const r = await runInSandbox({
+      code: "for (let i = 0; i < 20; i++) { try { await mcp.demo.echo({ v: i }); } catch (e) { return 'stopped:' + e.code; } } return 'no-stop';",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000, maxCallsPerRun: 3 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("stopped:LIMIT_CALLS");
+  });
+
+  it("truncates large output", async () => {
+    const r = await runInSandbox({
+      code: "console.log('x'.repeat(9000)); return 'done';",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000, maxOutputChars: 1000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.truncated).toBe(true);
+    expect(r.output.length).toBeLessThanOrEqual(1100);
+  });
+
+  it("applies redaction to output", async () => {
+    const r = await runInSandbox({
+      code: "return 'token=SECRET_ABC_123';",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+      redact: (s) => s.replace(/SECRET_ABC_123/g, "[redacted]"),
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("[redacted]");
+    expect(r.output).not.toContain("SECRET_ABC_123");
+  });
 });

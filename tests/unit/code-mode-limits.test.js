@@ -2,11 +2,11 @@ import { describe, it, expect } from "vitest";
 import { normalizeCodeModeConfig, CODE_MODE_DEFAULTS, clampInt } from "@/lib/mcp/codeMode/limits.js";
 
 describe("code-mode limits", () => {
-  it("defaults expose=both and sandbox=isolated-vm", () => {
+  it("defaults expose=both and sandbox=quickjs", () => {
     const c = normalizeCodeModeConfig(undefined);
     expect(c.enabled).toBe(false);
     expect(c.expose).toBe("both");
-    expect(c.sandbox).toBe("isolated-vm");
+    expect(c.sandbox).toBe("quickjs");
     expect(c.timeoutMs).toBe(30000);
     expect(c.maxCallsPerRun).toBe(64);
   });
@@ -21,10 +21,16 @@ describe("code-mode limits", () => {
     expect(c.maxCallsPerRun).toBe(1);
   });
 
+  it("accepts all supported sandbox backends", () => {
+    for (const s of ["quickjs", "isolated-vm", "vm", "docker"]) {
+      expect(normalizeCodeModeConfig({ sandbox: s }).sandbox).toBe(s);
+    }
+  });
+
   it("drops unknown keys and bad types", () => {
     const c = normalizeCodeModeConfig({ expose: "weird", sandbox: "js", timeoutMs: "abc", extra: 1 });
     expect(c.expose).toBe("both");
-    expect(c.sandbox).toBe("isolated-vm");
+    expect(c.sandbox).toBe("quickjs");
     expect(c.timeoutMs).toBe(CODE_MODE_DEFAULTS.timeoutMs);
     expect(c.extra).toBeUndefined();
   });

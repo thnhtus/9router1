@@ -6,7 +6,7 @@ import { Modal, Button, Input, Toggle } from "@/shared/components";
 const DEFAULTS = {
   enabled: false,
   expose: "both",
-  sandbox: "isolated-vm",
+  sandbox: "quickjs",
   timeoutMs: 30000,
   maxOutputChars: 50000,
   maxCallsPerRun: 64,
@@ -18,7 +18,8 @@ const EXPOSE_OPTIONS = [
 ];
 
 const SANDBOX_OPTIONS = [
-  { value: "isolated-vm", label: "isolated-vm (recommended, real security boundary)" },
+  { value: "quickjs", label: "QuickJS WASM — isolated child process (recommended, cross-platform)" },
+  { value: "isolated-vm", label: "isolated-vm — in-process V8 isolate (optional native addon)" },
   { value: "vm", label: "worker_threads + vm (localhost only, not a security boundary)" },
 ];
 
@@ -158,7 +159,7 @@ export default function CodeModeModal({ isOpen, onClose, profile, onSaved }) {
             </select>
           </Field>
 
-          <Field label="Sandbox backend" hint="vm is fallback only: it does not stop code from reaching the network.">
+          <Field label="Sandbox backend" hint="QuickJS runs in a separate OS process with no native build requirement; vm is localhost fallback only.">
             <select className={selectClass} value={cfg.sandbox} onChange={(e) => patch("sandbox", e.target.value)}>
               {SANDBOX_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>

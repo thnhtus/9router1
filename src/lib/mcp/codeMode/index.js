@@ -36,11 +36,11 @@ export function reservedToolDefs() {
     {
       name: RUN_CODE_TOOL,
       description:
-        "Execute JavaScript in an isolated sandbox with `mcp` bound to this profile's tools. Use for chaining, filtering and reducing tool output before it reaches your context. Syntax: `await mcp.<ns>.<fn>({...})`, `text(result)` for text content, `console.log` is captured. `return` a value to include it in the output.",
+        "Execute JavaScript or TypeScript in an isolated sandbox with `mcp` bound to this profile's tools. Use for chaining, filtering and reducing tool output before it reaches your context. Syntax: `await mcp.<ns>.<fn>({...})`, `text(result)` for text content, `console.log` is captured. `return` a value to include it in the output.",
       inputSchema: {
         type: "object",
         properties: {
-          code: { type: "string", description: "JavaScript body of an async function. May use await and must not define `mcp`." },
+          code: { type: "string", description: "JavaScript or TypeScript body of an async function. May use await and must not define `mcp`." },
         },
         required: ["code"],
       },
