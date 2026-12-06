@@ -440,7 +440,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Response cache (opt-in, fail-open): identical non-streaming requests return a stored JSON body.
   const cacheBody = translatedBody || body;
-  const cacheBypass = shouldBypassResponseCache({ clientRequestedStreaming: stream, body: cacheBody });
+  const cacheBypass = shouldBypassResponseCache({ clientRequestedStreaming, body: cacheBody });
   if (cacheBypass.bypass) {
     noteCacheBypass(cacheBypass.reason);
     if (cacheBypass.reason !== "disabled") {

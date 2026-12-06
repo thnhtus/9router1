@@ -240,4 +240,34 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
     expect(r2.success).toBe(true);
     expect(executeMock).toHaveBeenCalledTimes(2);
   });
+
+  it("caches non-streaming client requests for forceStream providers (handleForcedSSEToJson)", async () => {
+    const sse = () => new Response(
+      'data: {"id":"cmpl-oc","object":"chat.completion.chunk","created":1700000000,"model":"big-pickle","choices":[{"index":0,"delta":{"role":"assistant","content":"pong"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"cmpl-oc","object":"chat.completion.chunk","created":1700000000,"model":"big-pickle","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+      "data: [DONE]\n\n",
+      { status: 200, headers: { "content-type": "text/event-stream" } }
+    );
+    executeMock.mockImplementation(async () => ({ response: sse(), url: "https://opencode.ai/inference/v1/chat/completions" }));
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const opts = () => ({
+      ...makeOptions({ stream: false }),
+      modelInfo: { provider: "opencode", model: "big-pickle" },
+      body: { model: "big-pickle", stream: false, messages: [{ role: "user", content: "ping" }] },
+    });
+
+    const r1 = await handleChatCore(opts());
+    expect(r1.success).toBe(true);
+    expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+    const b1 = await r1.response.json();
+    expect(b1.choices[0].message.content).toBe("pong");
+    expect(executeMock).toHaveBeenCalledTimes(1);
+
+    const r2 = await handleChatCore(opts());
+    expect(r2.success).toBe(true);
+    expect(r2.response.headers.get("x-9router-cache")).toBe("hit");
+    expect(await r2.response.json()).toEqual(b1);
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
 });

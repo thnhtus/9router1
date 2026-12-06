@@ -12,6 +12,7 @@ import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
 import { saveRequestDetail, appendRequestLog } from "@/lib/usageDb.js";
+import { recordCachedResponse } from "../../services/responseCache.js";
 
 function textFromResponsesMessageItem(item) {
   if (!item?.content || !Array.isArray(item.content)) return "";
@@ -192,12 +193,30 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, tokenSavers, reqTag, log }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
 
   trackDone();
+
+  const makeJsonResult = (payload) => {
+    const restored = restoreToolNames(payload, toolNameMap);
+    const cacheHeaders = {};
+    if (responseCacheKey) {
+      const stored = recordCachedResponse(responseCacheKey, { body: restored, status: 200 });
+      cacheHeaders["x-9router-cache"] = stored ? "miss" : "bypass";
+      log?.debug?.("RESPONSE_CACHE", `${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
+    } else if (responseCacheBypassReason && responseCacheBypassReason !== "disabled") {
+      cacheHeaders["x-9router-cache"] = "bypass";
+    }
+    return {
+      success: true,
+      response: new Response(JSON.stringify(restored), {
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", ...cacheHeaders }
+      })
+    };
+  };
 
   const ctx = {
     provider, model, connectionId, sessionId,
@@ -239,7 +258,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
       // Client is Responses API → return as-is
       if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
-        return { success: true, response: new Response(JSON.stringify(restoreToolNames(jsonResponse, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+        return makeJsonResult(jsonResponse);
       }
 
       // Build client-format response.
@@ -299,7 +318,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         finalResp = openAICompletionToClaudeMessage(finalResp);
       }
 
-      return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalResp, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+      return makeJsonResult(finalResp);
     } catch (err) {
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
@@ -379,7 +398,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         ? openAICompletionToClaudeMessage(parsed)
         : parsed;
 
-    return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
+    return makeJsonResult(finalBody);
   } catch (err) {
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Failed to convert streaming response to JSON");
