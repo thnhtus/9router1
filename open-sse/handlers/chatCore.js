@@ -18,6 +18,7 @@ import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/
 import { bumpTokenSaverHourly } from "@/lib/db/repos/tokenSaverRepo.js";
 import { bumpPromptInstructions } from "@/lib/db/repos/promptInstructionRepo.js";
 import { getExecutor } from "../executors/index.js";
+
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { buildRequestDetail, extractRequestConfig } from "./chatCore/requestDetail.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
@@ -38,6 +39,13 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import {
+  buildResponseCacheKey,
+  shouldBypassResponseCache,
+  noteCacheBypass,
+  getCachedResponse,
+  buildCachedJsonResponse,
+} from "../services/responseCache.js";
 import { SMART_SIGNAL } from "../services/systemoneRouter.js";
 
 /**
@@ -430,6 +438,43 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
+  // Response cache (opt-in, fail-open): identical non-streaming requests return a stored JSON body.
+  const cacheBody = translatedBody || body;
+  const cacheBypass = shouldBypassResponseCache({ clientRequestedStreaming: stream, body: cacheBody });
+  if (cacheBypass.bypass) {
+    noteCacheBypass(cacheBypass.reason);
+    if (cacheBypass.reason !== "disabled") {
+      log?.debug?.("RESPONSE_CACHE", `bypass reason=${cacheBypass.reason} provider=${provider} model=${model}`);
+    }
+  }
+  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody });
+  const cacheBypassReason = cacheBypass.bypass
+    ? cacheBypass.reason
+    : (!cacheKey ? noteCacheBypass("no_identity") : null);
+  if (cacheKey) {
+    const cached = getCachedResponse(cacheKey);
+    if (cached) {
+      log?.info?.("RESPONSE_CACHE", `hit provider=${provider} model=${model}`);
+      if (log?.line) log.line(reqTag, "♻️", `CACHE HIT · ${provider}/${model}`);
+      trackPendingRequest(model, provider, connectionId, false);
+      appendRequestLog({ model, provider, connectionId, status: "200 CACHE_HIT" }).catch(() => { });
+      saveRequestDetail(buildRequestDetail({
+        provider, model, connectionId,
+        latency: { ttft: 0, total: Date.now() - requestStartTime },
+        tokens: { prompt_tokens: 0, completion_tokens: 0 },
+        request: extractRequestConfig(body, stream),
+        providerRequest: translatedBody || null,
+        response: { success: true, thinking: null, usage: null, cached: true },
+        pxpipe: pxpipeSummary,
+        tokenSavers,
+        sessionId: sessionSeed,
+        status: "cached"
+      })).catch(() => { });
+      finishAgentRequest({ status: "completed" });
+      return { success: true, response: buildCachedJsonResponse(cached) };
+    }
+  }
+
   const streamController = createStreamController({
     onDisconnect: (reason) => {
       trackPendingRequest(model, provider, connectionId, false);
@@ -608,7 +653,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 

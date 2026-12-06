@@ -1,0 +1,151 @@
+---
+openapi: 3.1.0
+info:
+  title: 9router Automatic Response Cache (behavior contract)
+  version: 0.1.0
+  description: |
+    Documents the externally observable behavior of the response-cache feature.
+    The endpoint shape is unchanged; the feature adds deterministic replay and
+    cache signaling headers for eligible non-streaming chat completion requests.
+servers:
+  - url: http://localhost:20128
+paths:
+  /v1/chat/completions:
+    post:
+      summary: Create chat completion (cache-aware)
+      description: |
+        For eligible non-streaming requests, an identical repeat within TTL MAY
+        be served from the response cache. A cache HIT returns the stored JSON
+        body and does NOT invoke the upstream provider. Streaming and
+        tool-calling requests are never cached.
+      operationId: createChatCompletionCached
+      parameters:
+        - in: header
+          name: Authorization
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+            examples:
+              cacheable:
+                summary: Eligible (non-stream, no tools)
+                value:
+                  model: openai/gpt-4o-mini
+                  stream: false
+                  messages:
+                    - role: user
+                      content: "ping"
+              bypass_stream:
+                summary: Bypass (streaming)
+                value:
+                  model: openai/gpt-4o-mini
+                  stream: true
+                  messages:
+                    - role: user
+                      content: "ping"
+      responses:
+        "200":
+          description: |
+            Completion returned. `x-9router-cache` signals cache outcome:
+            `hit` (served from cache), `miss` (eligible but not cached),
+            `bypass` (not eligible / disabled). Header may be absent when the
+            feature is disabled.
+          headers:
+            x-9router-cache:
+              description: Cache outcome for this request.
+              schema:
+                type: string
+                enum: [hit, miss, bypass]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+        "4XX":
+          description: Client/authorization error (never cached).
+        "5XX":
+          description: Upstream/provider error (never cached).
+components:
+  schemas:
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+        stream:
+          type: boolean
+          default: false
+        messages:
+          type: array
+          items:
+            type: object
+            properties:
+              role:
+                type: string
+              content: {}
+        tools:
+          type: array
+          description: Presence makes the request non-cacheable in v1.
+          items:
+            type: object
+        tool_choice: {}
+    ChatCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                type: object
+                properties:
+                  role:
+                    type: string
+                  content: {}
+                  tool_calls:
+                    type: array
+                    description: If present, this response MUST NOT be stored.
+                    items:
+                      type: object
+              finish_reason:
+                type: string
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            completion_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+x-cache-rules:
+  cacheable:
+    - stream is false
+    - no tool-calling signals in request or response
+    - response status 200
+    - RESPONSE_CACHE_ENABLED=true
+  never-cache:
+    - streaming (SSE)
+    - tool_calls / function_call / agentic MCP tool loop
+    - non-2xx or error body
+    - feature disabled
+  key:
+    - sha256 of normalized {v,provider,model,sourceFormat,identity,body}
+    - body omits volatile stream/stream_options
+    - identity is a non-secret account/connection id (tenant-isolated)

@@ -16,6 +16,7 @@ import { collectMcpCalls } from "../../utils/mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { normalizeFinalAnswer } from "../../services/responseNormalize.js";
+import { recordCachedResponse } from "../../services/responseCache.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -289,7 +290,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason }) {
   trackDone();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
@@ -418,10 +419,20 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     console.error("[RequestDetail] Failed to save:", err.message);
   });
 
+  const finalResponse = restoreToolNames(translatedResponse, toolNameMap);
+  const cacheHeaders = {};
+  if (responseCacheKey) {
+    const stored = recordCachedResponse(responseCacheKey, { body: finalResponse, status: 200 });
+    cacheHeaders["x-9router-cache"] = stored ? "miss" : "bypass";
+    log?.debug?.("RESPONSE_CACHE", `${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
+  } else if (responseCacheBypassReason && responseCacheBypassReason !== "disabled") {
+    cacheHeaders["x-9router-cache"] = "bypass";
+  }
+
   return {
     success: true,
-    response: new Response(JSON.stringify(restoreToolNames(translatedResponse, toolNameMap)), {
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", ...upstreamResponseHeaders(providerResponse.headers) }
+    response: new Response(JSON.stringify(finalResponse), {
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", ...upstreamResponseHeaders(providerResponse.headers), ...cacheHeaders }
     })
   };
 }
