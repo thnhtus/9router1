@@ -19,6 +19,9 @@ async function hasValidCliToken(request) {
   return token === await getCliToken();
 }
 
+// Exact OAuth callback path authenticated by single-use 256-bit state token.
+const isMcpOAuthCallback = (pathname) => pathname === "/api/mcp-hub/oauth/callback";
+
 // Public API paths — no auth required (LLM API has its own key auth inside handler).
 const PUBLIC_API_PATHS = [
   "/api/health",
@@ -29,6 +32,7 @@ const PUBLIC_API_PATHS = [
   "/api/auth/status",
   "/api/auth/oidc",
   "/api/auth/saml",
+  "/api/mcp-hub/oauth/callback",
   "/api/version",
   "/api/settings/require-login",
 ];
@@ -259,7 +263,7 @@ export async function proxy(request) {
   }
 
   // Local-only gate for spawn-capable / host-secret routes.
-  if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
+  if (!isMcpOAuthCallback(pathname) && LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
     if (!(await canAccessLocalOnlyRoute(request))) {
       return NextResponse.json({ error: "Local only: CLI token required" }, { status: 403 });
     }

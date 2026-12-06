@@ -59,26 +59,23 @@ export function normalizeSecretsObject(secrets) {
   return out;
 }
 
-export function encryptSecrets(secrets, overrideSecret) {
-  const normalized = normalizeSecretsObject(secrets);
-  if (Object.keys(normalized.env).length === 0 && Object.keys(normalized.headers).length === 0) {
-    return null;
-  }
+export function encryptJsonBlob(obj, overrideSecret) {
+  if (!obj || typeof obj !== "object") return null;
   const key = deriveKey(overrideSecret);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv(ALGO, key, iv);
-  const plaintext = JSON.stringify(normalized);
+  const plaintext = JSON.stringify(obj);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
-export function decryptSecrets(blob, overrideSecret) {
-  if (!blob || typeof blob !== "string") return { env: {}, headers: {} };
+export function decryptJsonBlob(blob, overrideSecret) {
+  if (!blob || typeof blob !== "string") return null;
   try {
     const parts = blob.split(":");
     const [ivHex, tagHex, dataHex] = parts[0] === "v1" ? parts.slice(1) : parts;
-    if (!ivHex || !tagHex || !dataHex) return { env: {}, headers: {} };
+    if (!ivHex || !tagHex || !dataHex) return null;
     const key = deriveKey(overrideSecret);
     const decipher = crypto.createDecipheriv(ALGO, key, Buffer.from(ivHex, "hex"));
     decipher.setAuthTag(Buffer.from(tagHex, "hex"));
@@ -86,10 +83,24 @@ export function decryptSecrets(blob, overrideSecret) {
       decipher.update(Buffer.from(dataHex, "hex")),
       decipher.final(),
     ]).toString("utf8");
-    return normalizeSecretsObject(JSON.parse(decrypted));
+    const parsed = JSON.parse(decrypted);
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
-    return { env: {}, headers: {} };
+    return null;
   }
+}
+
+export function encryptSecrets(secrets, overrideSecret) {
+  const normalized = normalizeSecretsObject(secrets);
+  if (Object.keys(normalized.env).length === 0 && Object.keys(normalized.headers).length === 0) {
+    return null;
+  }
+  return encryptJsonBlob(normalized, overrideSecret);
+}
+
+export function decryptSecrets(blob, overrideSecret) {
+  const parsed = decryptJsonBlob(blob, overrideSecret);
+  return parsed ? normalizeSecretsObject(parsed) : { env: {}, headers: {} };
 }
 
 /**
@@ -137,26 +148,31 @@ export function maskSecretsForClient(secrets) {
   return { env, headers };
 }
 
-/** Scrub secrets out of MCP tool results so delegated tokens never echo back to a client. */
-export function redactToolResult(result, secrets) {
+/** Scrub secrets out of MCP tool results so delegated/OAuth tokens never echo back to a client. */
+export function redactToolResult(result, secrets, extraValues = []) {
   if (!result || typeof result !== "object" || !Array.isArray(result.content)) return result;
   return {
     ...result,
     content: result.content.map((item) =>
       item && item.type === "text" && typeof item.text === "string"
-        ? { ...item, text: redactSecretsInText(item.text, secrets) }
+        ? { ...item, text: redactSecretsInText(item.text, secrets, extraValues) }
         : item
     ),
   };
 }
 
-export function redactSecretsInText(text, secrets) {
+export function redactSecretsInText(text, secrets, extraValues = []) {
   if (typeof text !== "string" || !text) return text || "";
-  const normalized = normalizeSecretsObject(secrets);
-  const values = [
-    ...Object.values(normalized.env),
-    ...Object.values(normalized.headers),
-  ].filter((v) => typeof v === "string" && v.length >= MIN_REDACT_LEN);
+  const fromSecrets = Array.isArray(secrets)
+    ? secrets
+    : (() => {
+        const normalized = normalizeSecretsObject(secrets);
+        return [...Object.values(normalized.env), ...Object.values(normalized.headers)];
+      })();
+  const fromExtra = Array.isArray(extraValues) ? extraValues : [];
+  const values = [...new Set([...fromSecrets, ...fromExtra])].filter(
+    (v) => typeof v === "string" && v.length >= MIN_REDACT_LEN
+  );
 
   // Replace longest secrets first to avoid partial overlap leaks
   values.sort((a, b) => b.length - a.length);

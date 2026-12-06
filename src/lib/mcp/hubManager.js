@@ -5,9 +5,17 @@ import crypto from "node:crypto";
 import {
   listMcpServers,
   getMcpServerById,
+  resolveServerAuthMode,
   updateMcpServerRuntimeState,
   ensureBuiltinMemoryServer,
 } from "@/lib/db/repos/mcpServersRepo.js";
+import { clearOAuthTokens } from "@/lib/db/repos/mcpOAuthRepo.js";
+import {
+  createHubOAuthProvider,
+  getOAuthRedactionValues,
+  McpOAuthRequiredError,
+  withRefreshLock,
+} from "./oauthProvider.js";
 import {
   getMcpProfileBySlug,
   ensureDefaultMcpProfile,
@@ -169,7 +177,8 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
   const p = (async () => {
     const base = record || await getMcpServerById(serverId, { includeSecrets: true });
     if (!base) throw new Error(`MCP server not found: ${serverId}`);
-    if (base.config?.directOAuth) {
+    const authMode = resolveServerAuthMode(base.config);
+    if (authMode === "direct_oauth") {
       throw new Error(`"${base.name}" is configured as Direct OAuth and authenticates directly in each harness (not through 9Router Hub)`);
     }
 
@@ -186,7 +195,36 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
       await existing.close().catch(() => {});
     }
 
+    let authProvider = null;
+    let getRedactionValues = null;
+    if (authMode === "hub_oauth") {
+      if (!effectiveRecord.oauthMeta?.hasTokens) {
+        throw new McpOAuthRequiredError(
+          base.id,
+          base.slug,
+          `OAuth authentication required for "${base.name}". Click Connect OAuth in Dashboard → MCP Hub.`
+        );
+      }
+      const rawProvider = createHubOAuthProvider(effectiveRecord, { mode: "background" });
+      authProvider = {
+        get redirectUrl() { return rawProvider.redirectUrl; },
+        get clientMetadata() { return rawProvider.clientMetadata; },
+        state: () => rawProvider.state(),
+        clientInformation: () => rawProvider.clientInformation(),
+        saveClientInformation: (info) => rawProvider.saveClientInformation(info),
+        tokens: () => rawProvider.tokens(),
+        saveTokens: (t) => withRefreshLock(base.id, () => rawProvider.saveTokens(t)),
+        saveCodeVerifier: (v) => rawProvider.saveCodeVerifier(v),
+        codeVerifier: () => rawProvider.codeVerifier(),
+        invalidateCredentials: (s) => withRefreshLock(base.id, () => rawProvider.invalidateCredentials(s)),
+        redirectToAuthorization: (u) => withRefreshLock(base.id, () => rawProvider.redirectToAuthorization(u)),
+      };
+      getRedactionValues = () => getOAuthRedactionValues(base.id);
+    }
+
     const client = new UpstreamMcpClient(effectiveRecord, {
+      authProvider,
+      getRedactionValues,
       onClose: () => {
         // Keep entry in map so stderrLog and status='stopped' remain inspectable
       },
@@ -256,20 +294,36 @@ export async function restartServer(serverId) {
   return startServer(serverId);
 }
 
-function profileSecrets(routeMap, credential = null) {
+async function profileSecrets(routeMap, credential = null) {
   const values = delegatedRedactionValues(credential);
   const seen = new Set();
   for (const route of routeMap.values()) {
     if (!route?.server || seen.has(route.server.id)) continue;
     seen.add(route.server.id);
     const secrets = route.server.secrets;
-    if (!secrets || typeof secrets !== "object") continue;
-    for (const v of Object.values(secrets)) {
-      if (typeof v === "string" && v.length >= 8) values.push(v);
+    if (secrets && typeof secrets === "object") {
+      for (const bucket of [secrets.env, secrets.headers]) {
+        if (!bucket || typeof bucket !== "object") continue;
+        for (const v of Object.values(bucket)) {
+          if (typeof v === "string" && v.length >= 8) values.push(v);
+        }
+      }
+    }
+    if (resolveServerAuthMode(route.server.config) === "hub_oauth") {
+      const oauthVals = await getOAuthRedactionValues(route.server.id).catch(() => []);
+      for (const v of oauthVals) values.push(v);
     }
   }
   // Secret helpers expect the { env, headers } shape.
   return { env: {}, headers: Object.fromEntries(values.map((v, i) => [`s${i}`, v])) };
+}
+
+async function handleUpstreamAuthFailure(server, err) {
+  const isOAuthErr = err?.code === "OAUTH_REAUTH_REQUIRED" || /Unauthorized/i.test(String(err?.message || ""));
+  if (!isOAuthErr || resolveServerAuthMode(server?.config) !== "hub_oauth") return;
+  const msg = `OAuth session expired or revoked for "${server.name}". Reconnect OAuth in Dashboard → MCP Hub.`;
+  await clearOAuthTokens(server.id, { status: "needs_auth", lastError: msg }).catch(() => {});
+  await stopServer(server.id).catch(() => {});
 }
 
 export async function refreshServerTools(serverId) {
@@ -506,14 +560,20 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
           e.code = "TOOL_NOT_ALLOWED";
           throw e;
         }
-        const client = await ensureConnected(route.server.id, { credential: activeCredential });
-        const raw = await client.callTool(route.originalName, callArgs && typeof callArgs === "object" ? callArgs : {});
-        bumpMcpCalls(new Map([[`${route.server.slug}\n${route.originalName}`, 1]]));
-        return filterToolResult(raw, {
-          enabled: route.server.options?.smartFilterOutput !== false,
-          maxOutputChars: route.server.options?.maxOutputChars || 50000,
-        });
+        try {
+          const client = await ensureConnected(route.server.id, { credential: activeCredential });
+          const raw = await client.callTool(route.originalName, callArgs && typeof callArgs === "object" ? callArgs : {});
+          bumpMcpCalls(new Map([[`${route.server.slug}\n${route.originalName}`, 1]]));
+          return filterToolResult(raw, {
+            enabled: route.server.options?.smartFilterOutput !== false,
+            maxOutputChars: route.server.options?.maxOutputChars || 50000,
+          });
+        } catch (err) {
+          await handleUpstreamAuthFailure(route.server, err);
+          throw err;
+        }
       };
+      const secretBag = await profileSecrets(routeMap, activeCredential);
       const payload = await handleCodeModeCall({
         profile,
         toolName,
@@ -522,7 +582,7 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
         callTool: callToolExposed,
         sessionId,
         clientName: sess?.clientName || null,
-        redact: (text) => redactSecretsInText(text, profileSecrets(routeMap, activeCredential)),
+        redact: (text) => redactSecretsInText(text, secretBag),
       });
       return { status: 200, payload: jsonRpcResult(id, payload) };
     }
@@ -551,12 +611,13 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
     try {
       const client = await ensureConnected(target.server.id, { credential: activeCredential });
       const rawResult = await client.callTool(target.originalName, args);
+      const secretBag = await profileSecrets(routeMap, activeCredential);
       const filtered = redactToolResult(
         filterToolResult(rawResult, {
           enabled: target.server.options?.smartFilterOutput !== false,
           maxOutputChars: target.server.options?.maxOutputChars || 50000,
         }),
-        profileSecrets(routeMap, activeCredential)
+        secretBag
       );
 
       // Record call metric into existing mcpCallHourly table (fire-and-forget)
@@ -564,7 +625,9 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
 
       return { status: 200, payload: jsonRpcResult(id, filtered) };
     } catch (err) {
-      const text = redactSecretsInText(`Upstream "${target.server.slug}" error: ${err.message}`, profileSecrets(routeMap, activeCredential));
+      await handleUpstreamAuthFailure(target.server, err);
+      const secretBag = await profileSecrets(routeMap, activeCredential);
+      const text = redactSecretsInText(`Upstream "${target.server.slug}" error: ${err.message}`, secretBag);
       return {
         status: 200,
         payload: jsonRpcResult(id, {

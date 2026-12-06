@@ -39,8 +39,20 @@ function getServerStatusMeta(server) {
   if (!server.enabled) {
     return { key: "disabled", label: "Disabled", dot: "bg-muted-foreground/40", text: "text-muted-foreground" };
   }
-  if (server.config?.directOAuth) {
+  if (server.config?.directOAuth || server.config?.authMode === "direct_oauth") {
     return { key: "oauth", label: "Direct OAuth", dot: "bg-primary", text: "text-primary" };
+  }
+  if (server.config?.authMode === "hub_oauth") {
+    const os = server.oauthMeta?.status;
+    if (os === "needs_auth") {
+      return { key: "needs_auth", label: "Needs auth", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
+    if (os === "pending") {
+      return { key: "starting", label: "Authorizing", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
+    if (!server.oauthMeta?.hasTokens) {
+      return { key: "needs_auth", label: "OAuth required", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
   }
   const rt = server.runtime?.status || "stopped";
   if (rt === "connected") {
@@ -95,6 +107,7 @@ export default function McpHubClient() {
   const [codeModeProfile, setCodeModeProfile] = useState(null);
   const [editingProfile, setEditingProfile] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const [oauthPopupUrl, setOauthPopupUrl] = useState(null);
 
   const fetchHubData = useCallback(async () => {
     const [stRes, srvRes, profRes] = await Promise.all([
@@ -348,6 +361,94 @@ export default function McpHubClient() {
     }
   };
 
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handleCallback = (payload) => {
+      if (!payload || payload.type !== "mcp_oauth_callback") return;
+      setOauthPopupUrl(null);
+      if (payload.ok) {
+        setQuickSyncResult({ ok: true, text: `OAuth connected for ${payload.serverSlug || "server"}` });
+      } else if (payload.error) {
+        setError(`OAuth failed: ${payload.error}`);
+      }
+      loadAll({ silent: true });
+    };
+    const onMessage = (e) => {
+      if (e.origin !== window.location.origin) return;
+      handleCallback(e.data);
+    };
+    const onStorage = (e) => {
+      if (e.key !== "mcp_oauth_callback" || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue);
+        handleCallback(parsed?.data);
+      } catch {}
+    };
+    window.addEventListener("message", onMessage);
+    window.addEventListener("storage", onStorage);
+    let ch = null;
+    try {
+      ch = new BroadcastChannel("mcp_oauth_callback");
+      ch.onmessage = (e) => handleCallback(e.data);
+    } catch {}
+    return () => {
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("storage", onStorage);
+      try { ch?.close(); } catch {}
+    };
+  }, [loadAll]);
+
+  const handleConnectOAuth = async (server) => {
+    setBusyId(`${server.id}:oauth-connect`);
+    setError("");
+    setOauthPopupUrl(null);
+    try {
+      const res = await fetch(`/api/mcp-hub/servers/${server.id}/oauth/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to start OAuth flow");
+      if (data.alreadyConnected) {
+        await loadAll({ silent: true });
+        return;
+      }
+      const popup = window.open(
+        data.authorizationUrl,
+        "mcp_oauth_popup",
+        "width=600,height=720,menubar=no,toolbar=no"
+      );
+      if (!popup) {
+        setOauthPopupUrl({ serverName: server.name, url: data.authorizationUrl });
+      }
+      await loadAll({ silent: true });
+    } catch (err) {
+      setError(`${server.name}: ${err.message}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDisconnectOAuth = async (server) => {
+    setBusyId(`${server.id}:oauth-disconnect`);
+    setError("");
+    try {
+      const res = await fetch(`/api/mcp-hub/servers/${server.id}/oauth/disconnect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Disconnect failed");
+      await loadAll({ silent: true });
+    } catch (err) {
+      setError(`${server.name}: ${err.message}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSyncSingleOAuth = async (server) => {
     setBusyId(`${server.id}:sync-oauth`);
     setError("");
@@ -383,6 +484,31 @@ export default function McpHubClient() {
 
   return (
     <div className="mx-auto w-full max-w-[1280px] space-y-6">
+      {oauthPopupUrl && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-foreground">
+          <span>
+            Popup blocked for <strong>{oauthPopupUrl.serverName}</strong>. Open the OAuth login link manually:
+          </span>
+          <div className="flex items-center gap-2">
+            <a
+              href={oauthPopupUrl.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="rounded-md bg-primary px-2.5 py-1 font-medium text-primary-foreground hover:opacity-90"
+            >
+              Open OAuth Login
+            </a>
+            <button
+              type="button"
+              onClick={() => copy(oauthPopupUrl.url)}
+              className="rounded-md border border-border px-2 py-1 text-muted-foreground hover:text-foreground"
+            >
+              {copied ? "Copied" : "Copy URL"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 1. Divided KPI Strip + Live Gateway Endpoint (one cohesive surface, zero tile clutter) */}
       <section className="rounded-xl border border-border bg-card">
         {/* Top joined Gateway Endpoint row */}
@@ -915,7 +1041,7 @@ export default function McpHubClient() {
                                 aria-label={`Enable ${srv.name}`}
                               />
 
-                              {srv.config?.directOAuth ? (
+                              {srv.config?.directOAuth || srv.config?.authMode === "direct_oauth" ? (
                                 <button
                                   type="button"
                                   disabled={!srv.enabled || busyId === `${srv.id}:sync-oauth`}
@@ -928,6 +1054,20 @@ export default function McpHubClient() {
                                     {busyId === `${srv.id}:sync-oauth` ? "progress_activity" : "sync"}
                                   </span>
                                   <span>Sync</span>
+                                </button>
+                              ) : srv.config?.authMode === "hub_oauth" && (!srv.oauthMeta?.hasTokens || srv.oauthMeta?.status === "needs_auth") ? (
+                                <button
+                                  type="button"
+                                  disabled={!srv.enabled || busyId === `${srv.id}:oauth-connect`}
+                                  onClick={() => handleConnectOAuth(srv)}
+                                  title="Sign in via OAuth popup"
+                                  aria-label={`Connect OAuth for ${srv.name}`}
+                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300"
+                                >
+                                  <span className={`material-symbols-outlined text-[14px]! leading-none ${busyId === `${srv.id}:oauth-connect` ? "animate-spin" : ""}`}>
+                                    {busyId === `${srv.id}:oauth-connect` ? "progress_activity" : "login"}
+                                  </span>
+                                  <span>{srv.oauthMeta?.status === "needs_auth" ? "Reconnect" : "Connect"}</span>
                                 </button>
                               ) : isConnected ? (
                                 <>
@@ -1209,6 +1349,8 @@ export default function McpHubClient() {
         busyId={busyId}
         onAction={handleServerAction}
         onSyncOAuth={handleSyncSingleOAuth}
+        onConnectOAuth={handleConnectOAuth}
+        onDisconnectOAuth={handleDisconnectOAuth}
         onToggleEnabled={handleToggleServer}
         onEdit={(srv) => { setEditingServer(srv); setServerModalOpen(true); }}
         onDelete={(srv) => setConfirmDelete({ kind: "server", id: srv.id, name: srv.name })}

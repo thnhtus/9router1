@@ -36,8 +36,20 @@ function getStatusMeta(server) {
   if (!server?.enabled) {
     return { label: "Disabled", dot: "bg-muted-foreground/40", text: "text-muted-foreground" };
   }
-  if (server.config?.directOAuth) {
+  if (server.config?.directOAuth || server.config?.authMode === "direct_oauth") {
     return { label: "Direct OAuth", dot: "bg-primary", text: "text-primary" };
+  }
+  if (server.config?.authMode === "hub_oauth") {
+    const os = server.oauthMeta?.status;
+    if (os === "needs_auth") {
+      return { label: "Needs auth", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
+    if (os === "pending") {
+      return { label: "Authorizing", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
+    if (!server.oauthMeta?.hasTokens) {
+      return { label: "OAuth required", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    }
   }
   const rt = server.runtime?.status || "stopped";
   if (rt === "connected") {
@@ -62,6 +74,8 @@ export default function ServerDetailDrawer({
   busyId = null,
   onAction,
   onSyncOAuth,
+  onConnectOAuth,
+  onDisconnectOAuth,
   onToggleEnabled,
   onEdit,
   onDelete,
@@ -294,7 +308,7 @@ export default function ServerDetailDrawer({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {server.config?.directOAuth ? (
+              {server.config?.directOAuth || server.config?.authMode === "direct_oauth" ? (
                 <Button
                   size="xs"
                   variant="outline"
@@ -306,6 +320,16 @@ export default function ServerDetailDrawer({
                 </Button>
               ) : (
                 <>
+                  {server.config?.authMode === "hub_oauth" && (!server.oauthMeta?.hasTokens || server.oauthMeta?.status === "needs_auth") && (
+                    <Button
+                      size="xs"
+                      disabled={!server.enabled}
+                      loading={busyId === `${server.id}:oauth-connect`}
+                      onClick={() => onConnectOAuth?.(server)}
+                    >
+                      {server.oauthMeta?.status === "needs_auth" ? "Reconnect OAuth" : "Connect OAuth"}
+                    </Button>
+                  )}
                   {isConnected ? (
                     <>
                       <Button
@@ -401,13 +425,73 @@ export default function ServerDetailDrawer({
 
           {tab === "overview" ? (
             <div className="space-y-5">
-              {server.config?.directOAuth && (
+              {(server.config?.directOAuth || server.config?.authMode === "direct_oauth") && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-primary/25 bg-primary/[0.06] px-3.5 py-2.5 text-xs text-foreground">
                   <div className="min-w-0">
                     <div className="font-medium text-primary">Direct OAuth (delegated to harnesses)</div>
                     <p className="mt-0.5 text-muted-foreground">
                       This server does not authenticate through 9Router Hub. Sync it directly into Claude Code, Codex, Hermes, AGY, CommandCode, Cursor, or Pi so each harness runs its own native browser OAuth flow.
                     </p>
+                  </div>
+                </div>
+              )}
+
+              {server.config?.authMode === "hub_oauth" && (
+                <div className={`rounded-lg border px-3.5 py-3 text-xs ${
+                  server.oauthMeta?.status === "needs_auth"
+                    ? "border-amber-500/35 bg-amber-500/[0.06]"
+                    : server.oauthMeta?.hasTokens
+                      ? "border-emerald-500/30 bg-emerald-500/[0.05]"
+                      : "border-border bg-muted/25"
+                }`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-foreground">
+                        Hub OAuth — {server.oauthMeta?.status === "needs_auth"
+                          ? "Needs reconnection"
+                          : server.oauthMeta?.hasTokens
+                            ? "Connected"
+                            : server.oauthMeta?.status === "pending"
+                              ? "Waiting for authorization"
+                              : "Not connected"}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {server.oauthMeta?.issuer ? `Issuer: ${server.oauthMeta.issuer}` : "Sign in once via 9Router Hub to enable Code Mode & all harnesses."}
+                        {server.oauthMeta?.scope ? ` · Scope: ${server.oauthMeta.scope}` : ""}
+                        {server.oauthMeta?.expiresAt ? ` · Expires ${formatDateTime(server.oauthMeta.expiresAt)}` : ""}
+                      </div>
+                      {server.oauthMeta?.lastError && (
+                        <div className="mt-1 font-mono text-[11px] text-red-600 dark:text-red-400">
+                          {server.oauthMeta.lastError}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant={server.oauthMeta?.hasTokens && server.oauthMeta?.status !== "needs_auth" ? "outline" : "default"}
+                        disabled={!server.enabled}
+                        loading={busyId === `${server.id}:oauth-connect`}
+                        onClick={() => onConnectOAuth?.(server)}
+                      >
+                        {server.oauthMeta?.status === "needs_auth"
+                          ? "Reconnect OAuth"
+                          : server.oauthMeta?.hasTokens
+                            ? "Re-auth"
+                            : "Connect OAuth"}
+                      </Button>
+                      {(server.oauthMeta?.hasTokens || server.oauthMeta?.status === "needs_auth") && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          loading={busyId === `${server.id}:oauth-disconnect`}
+                          onClick={() => onDisconnectOAuth?.(server)}
+                          className="text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400"
+                        >
+                          Disconnect
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}

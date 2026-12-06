@@ -121,7 +121,7 @@ export function validateStdioConfig(config) {
   return { command, args, cwd };
 }
 
-function createSsrfCheckedFetch({ allowLocalNetwork = false, headers = {} } = {}) {
+export function createSsrfCheckedFetch({ allowLocalNetwork = false, headers = {} } = {}) {
   return async (input, init = {}) => {
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     await validateUpstreamUrl(urlStr, { allowLocalNetwork });
@@ -135,11 +135,14 @@ function createSsrfCheckedFetch({ allowLocalNetwork = false, headers = {} } = {}
 }
 
 export class UpstreamMcpClient {
-  constructor(serverRecord, { onClose, onError, onToolsChanged } = {}) {
+  constructor(serverRecord, { onClose, onError, onToolsChanged, authProvider = null, getRedactionValues = null } = {}) {
     this.server = serverRecord;
     this.onClose = onClose;
     this.onError = onError;
     this.onToolsChanged = onToolsChanged;
+    this.authProvider = authProvider;
+    this.getRedactionValues = typeof getRedactionValues === "function" ? getRedactionValues : null;
+    this._cachedOAuthRedactions = [];
 
     this.client = null;
     this.transport = null;
@@ -154,11 +157,22 @@ export class UpstreamMcpClient {
 
   appendStderr(chunk) {
     const raw = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    const safe = redactSecretsInText(raw, this.server.secrets);
+    const safe = redactSecretsInText(raw, this.server.secrets, this._cachedOAuthRedactions);
     this.stderrLog += safe;
     if (this.stderrLog.length > STDERR_BUFFER_MAX_BYTES) {
       this.stderrLog = this.stderrLog.slice(this.stderrLog.length - STDERR_BUFFER_MAX_BYTES);
     }
+  }
+
+  async _refreshRedactionCache() {
+    if (!this.getRedactionValues) return [];
+    try {
+      const vals = await this.getRedactionValues();
+      if (Array.isArray(vals)) this._cachedOAuthRedactions = vals;
+    } catch {
+      // keep previous cache
+    }
+    return this._cachedOAuthRedactions;
   }
 
   async connect() {
@@ -212,11 +226,13 @@ export class UpstreamMcpClient {
           transport = new StreamableHTTPClientTransport(parsedUrl, {
             fetch: customFetch,
             requestInit,
+            ...(this.authProvider ? { authProvider: this.authProvider } : {}),
           });
         } else {
           transport = new SSEClientTransport(parsedUrl, {
             fetch: customFetch,
             requestInit,
+            ...(this.authProvider ? { authProvider: this.authProvider } : {}),
           });
         }
       } else {
@@ -232,14 +248,16 @@ export class UpstreamMcpClient {
       };
 
       transport.onerror = (err) => {
-        const msg = redactSecretsInText(err?.message || String(err), this.server.secrets);
+        const msg = redactSecretsInText(err?.message || String(err), this.server.secrets, this._cachedOAuthRedactions);
         this.lastError = msg;
         this.appendStderr(`[transport error] ${msg}\n`);
         this.onError?.(msg);
       };
 
+      await this._refreshRedactionCache();
       const connectTimeoutMs = Math.min(Math.max(Number(this.server.options?.callTimeoutMs) || 30000, 5000), 60000);
       await client.connect(transport, { timeout: connectTimeoutMs });
+      await this._refreshRedactionCache();
 
       this.client = client;
       this.transport = transport;
@@ -250,10 +268,12 @@ export class UpstreamMcpClient {
       await this.refreshTools();
       return this.tools;
     } catch (err) {
-      const msg = redactSecretsInText(err?.message || String(err), this.server.secrets);
+      const extra = await this._refreshRedactionCache();
+      const msg = redactSecretsInText(err?.message || String(err), this.server.secrets, extra);
       this.status = "error";
       this.lastError = msg;
       await this.close({ preserveError: true }).catch(() => {});
+      if (err?.code === "OAUTH_REAUTH_REQUIRED") throw err;
       throw new Error(msg);
     }
   }

@@ -4,7 +4,7 @@
 import { NextResponse } from "next/server";
 import { inspectAllHarnesses, syncHarnesses } from "@/lib/mcp/harnessSync.js";
 import { getMcpProfileBySlug, ensureDefaultMcpProfile } from "@/lib/db/repos/mcpProfilesRepo.js";
-import { listMcpServers } from "@/lib/db/repos/mcpServersRepo.js";
+import { listMcpServers, resolveServerAuthMode } from "@/lib/db/repos/mcpServersRepo.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,7 +18,7 @@ function resolveLoopbackBaseUrl(request) {
 function toDirectOAuthList(servers, { profile = null, onlyServerIds = null } = {}) {
   const idFilter = Array.isArray(onlyServerIds) && onlyServerIds.length > 0 ? new Set(onlyServerIds) : null;
   let list = (servers || []).filter(
-    (s) => s && s.enabled && (s.transport === "http" || s.transport === "sse") && s.config?.directOAuth && s.config?.url
+    (s) => s && s.enabled && (s.transport === "http" || s.transport === "sse") && resolveServerAuthMode(s.config) === "direct_oauth" && s.config?.url
   );
   if (idFilter) {
     list = list.filter((s) => idFilter.has(s.id));

@@ -8,9 +8,39 @@ import {
   mergeSecretsPatch,
 } from "@/lib/mcp/secretStore.js";
 
+import {
+  deleteOAuthRecord,
+  getAllOAuthRowsMap,
+  getOAuthRecord,
+  maskOAuthMeta,
+  updateOAuthManualClient,
+} from "./mcpOAuthRepo.js";
+
 const TABLE = "mcpServers";
 const VALID_TRANSPORTS = new Set(["stdio", "http", "sse", "builtin"]);
+const VALID_AUTH_MODES = new Set(["none", "hub_oauth", "direct_oauth"]);
 export const MCP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export function resolveServerAuthMode(config) {
+  const c = config && typeof config === "object" ? config : {};
+  if (VALID_AUTH_MODES.has(c.authMode)) return c.authMode;
+  if (c.directOAuth) return "direct_oauth";
+  return "none";
+}
+
+function normalizeServerConfig(transport, config) {
+  const c = config && typeof config === "object" ? { ...config } : {};
+  if (transport !== "http" && transport !== "sse") {
+    delete c.authMode;
+    delete c.directOAuth;
+    return c;
+  }
+  const authMode = resolveServerAuthMode(c);
+  c.authMode = authMode;
+  if (authMode === "direct_oauth") c.directOAuth = true;
+  else delete c.directOAuth;
+  return c;
+}
 
 const now = () => new Date().toISOString();
 
@@ -68,17 +98,20 @@ export function normalizeServerOptions(options) {
   };
 }
 
-function rowToServer(row, { includeSecrets = false } = {}) {
+function rowToServer(row, { includeSecrets = false, oauthRow = null } = {}) {
   if (!row) return null;
   const decrypted = decryptSecrets(row.secretsEncrypted);
+  const config = normalizeServerConfig(row.transport, parseJson(row.config, {}));
+  const authMode = resolveServerAuthMode(config);
   const base = {
     id: row.id,
     slug: row.slug,
     name: row.name,
     transport: row.transport,
     enabled: Boolean(row.enabled),
-    config: parseJson(row.config, {}),
+    config,
     secretsMeta: maskSecretsForClient(decrypted),
+    oauthMeta: maskOAuthMeta(oauthRow, authMode),
     toolFilter: normalizeToolFilter(parseJson(row.toolFilter, {})),
     options: normalizeServerOptions(parseJson(row.options, {})),
     cachedTools: parseJson(row.cachedTools, []),
@@ -96,19 +129,25 @@ function rowToServer(row, { includeSecrets = false } = {}) {
 export async function listMcpServers(opts = {}) {
   const db = await getAdapter();
   const rows = db.all(`SELECT * FROM ${TABLE} ORDER BY createdAt ASC`);
-  return rows.map((r) => rowToServer(r, opts));
+  const oauthMap = await getAllOAuthRowsMap();
+  return rows.map((r) => rowToServer(r, { ...opts, oauthRow: oauthMap.get(r.id) || null }));
 }
 
 export async function getMcpServerById(id, opts = {}) {
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]);
-  return rowToServer(row, opts);
+  if (!row) return null;
+  const oauthRec = await getOAuthRecord(row.id);
+  const oauthMap = oauthRec ? await getAllOAuthRowsMap() : null;
+  return rowToServer(row, { ...opts, oauthRow: oauthMap?.get(row.id) || null });
 }
 
 export async function getMcpServerBySlug(slug, opts = {}) {
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM ${TABLE} WHERE slug = ?`, [slug]);
-  return rowToServer(row, opts);
+  if (!row) return null;
+  const oauthMap = await getAllOAuthRowsMap();
+  return rowToServer(row, { ...opts, oauthRow: oauthMap.get(row.id) || null });
 }
 
 export async function createMcpServer(data) {
@@ -126,9 +165,13 @@ export async function createMcpServer(data) {
   const id = uuidv4();
   const ts = now();
   const secretsEncrypted = encryptSecrets(data.secrets);
-  const config = data.config && typeof data.config === "object" ? data.config : {};
+  const config = normalizeServerConfig(data.transport, data.config);
   const toolFilter = normalizeToolFilter(data.toolFilter);
   const options = normalizeServerOptions(data.options);
+
+  if (resolveServerAuthMode(config) === "hub_oauth" && options.delegatedAuth?.enabled) {
+    throw new Error("Invalid auth config: Hub OAuth cannot be enabled together with Delegated Auth");
+  }
 
   db.run(
     `INSERT INTO ${TABLE}(id, slug, name, transport, enabled, config, secretsEncrypted, toolFilter, options, cachedTools, lastError, lastConnectedAt, createdAt, updatedAt)
@@ -150,6 +193,9 @@ export async function createMcpServer(data) {
       ts,
     ]
   );
+  if (data.oauthManualClient !== undefined) {
+    await updateOAuthManualClient(id, data.oauthManualClient);
+  }
   return getMcpServerById(id);
 }
 
@@ -172,13 +218,20 @@ export async function updateMcpServer(id, data) {
   if (!nextName) throw new Error("Server name is required");
 
   const nextEnabled = data.enabled !== undefined ? (data.enabled ? 1 : 0) : existing.enabled;
-  const nextConfig = data.config !== undefined ? data.config : parseJson(existing.config, {});
+  const nextConfig = normalizeServerConfig(
+    nextTransport,
+    data.config !== undefined ? data.config : parseJson(existing.config, {})
+  );
   const nextToolFilter = data.toolFilter !== undefined
     ? normalizeToolFilter(data.toolFilter)
     : normalizeToolFilter(parseJson(existing.toolFilter, {}));
   const nextOptions = data.options !== undefined
     ? normalizeServerOptions({ ...parseJson(existing.options, {}), ...data.options })
     : normalizeServerOptions(parseJson(existing.options, {}));
+
+  if (resolveServerAuthMode(nextConfig) === "hub_oauth" && nextOptions.delegatedAuth?.enabled) {
+    throw new Error("Invalid auth config: Hub OAuth cannot be enabled together with Delegated Auth");
+  }
 
   let nextSecretsEnc = existing.secretsEncrypted;
   if (data.secrets !== undefined) {
@@ -204,6 +257,9 @@ export async function updateMcpServer(id, data) {
       id,
     ]
   );
+  if (data.oauthManualClient !== undefined) {
+    await updateOAuthManualClient(id, data.oauthManualClient);
+  }
   return getMcpServerById(id);
 }
 
@@ -224,6 +280,7 @@ export async function updateMcpServerRuntimeState(id, { cachedTools, lastError, 
 
 export async function deleteMcpServer(id) {
   const db = await getAdapter();
+  await deleteOAuthRecord(id).catch(() => {});
   const res = db.run(`DELETE FROM ${TABLE} WHERE id = ?`, [id]);
   return (res?.changes ?? 0) > 0;
 }

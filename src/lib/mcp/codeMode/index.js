@@ -215,11 +215,12 @@ function recordRun(data) {
  * Loaded lazily so this module stays importable without the hub (tests, previews).
  */
 export async function createProfileBridge(profile, { credential = null } = {}) {
-  const [{ getProfileAggregatedTools, ensureConnected }, { bumpMcpCalls }, { filterToolResult }, { redactSecretsInText }] = await Promise.all([
+  const [{ getProfileAggregatedTools, ensureConnected }, { bumpMcpCalls }, { filterToolResult }, { redactSecretsInText }, { getOAuthRedactionValues }] = await Promise.all([
     import("../hubManager.js"),
     import("@/lib/db/repos/mcpCallRepo.js"),
     import("../outputFilter.js"),
     import("../secretStore.js"),
+    import("../oauthProvider.js"),
   ]);
 
   const { tools, routeMap } = await getProfileAggregatedTools(profile.slug, { connectMissing: true, credential });
@@ -228,9 +229,14 @@ export async function createProfileBridge(profile, { credential = null } = {}) {
   for (const route of routeMap.values()) {
     if (!route?.server || seen.has(route.server.id)) continue;
     seen.add(route.server.id);
-    for (const v of Object.values(route.server.secrets || {})) {
-      if (typeof v === "string" && v.length >= 8) secrets.push(v);
+    for (const bucket of [route.server.secrets?.env, route.server.secrets?.headers]) {
+      if (!bucket || typeof bucket !== "object") continue;
+      for (const v of Object.values(bucket)) {
+        if (typeof v === "string" && v.length >= 8) secrets.push(v);
+      }
     }
+    const oauthVals = await getOAuthRedactionValues(route.server.id).catch(() => []);
+    for (const v of oauthVals) secrets.push(v);
   }
 
   const getApi = ({ server } = {}) => buildProfileApi(profile, tools, routeMap, { server });

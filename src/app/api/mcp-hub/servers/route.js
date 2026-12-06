@@ -3,6 +3,7 @@ import {
   listMcpServers,
   createMcpServer,
   normalizeSlug,
+  resolveServerAuthMode,
 } from "@/lib/db/repos/mcpServersRepo.js";
 import {
   ensureBootstrapped,
@@ -63,10 +64,13 @@ export async function POST(request) {
       secrets: body.secrets,
       toolFilter: body.toolFilter,
       options: body.options,
+      oauthManualClient: body.oauthManualClient,
     });
 
+    const authMode = resolveServerAuthMode(created.config);
+    const needsOAuthLogin = authMode === "hub_oauth" && !created.oauthMeta?.hasTokens;
     let startError = null;
-    if (body.connectNow && created.enabled && !created.config?.directOAuth) {
+    if (body.connectNow && created.enabled && authMode !== "direct_oauth" && !needsOAuthLogin) {
       try {
         await startServer(created.id);
       } catch (e) {

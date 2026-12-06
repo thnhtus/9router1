@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -437,6 +437,35 @@ export const TABLES = {
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_cmr_created ON codeModeRuns(createdAt DESC)",
       "CREATE INDEX IF NOT EXISTS idx_cmr_profile ON codeModeRuns(profileSlug, createdAt DESC)",
+    ],
+  },
+  mcpOAuthTokens: {
+    columns: {
+      serverId: "TEXT PRIMARY KEY",
+      credentialsEncrypted: "TEXT",
+      status: "TEXT NOT NULL DEFAULT 'unauthenticated'",
+      issuer: "TEXT",
+      scope: "TEXT",
+      expiresAt: "TEXT",
+      lastRefreshedAt: "TEXT",
+      lastError: "TEXT",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_moauth_status ON mcpOAuthTokens(status)",
+    ],
+  },
+  mcpOAuthStates: {
+    columns: {
+      state: "TEXT PRIMARY KEY",
+      serverId: "TEXT NOT NULL",
+      codeVerifierEncrypted: "TEXT NOT NULL",
+      redirectUri: "TEXT NOT NULL",
+      createdAt: "TEXT NOT NULL",
+      expiresAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_moauth_state_exp ON mcpOAuthStates(expiresAt)",
     ],
   },
   skillsHub: {

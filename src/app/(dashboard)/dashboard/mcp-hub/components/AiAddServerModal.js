@@ -117,16 +117,21 @@ export default function AiAddServerModal({ isOpen, onClose, onAdded, onEditDraft
       }
     }
     const hasSecrets = Object.keys(secrets.env).length > 0 || Object.keys(secrets.headers).length > 0;
-    const isDirectOAuth = Boolean(d.requiresOAuth || d.config?.directOAuth);
+    const isDirectOAuth = Boolean(d.config?.directOAuth || d.config?.authMode === "direct_oauth");
+    const isHubOAuth = !isDirectOAuth && Boolean(d.requiresOAuth || d.config?.authMode === "hub_oauth");
     return {
       slug: String(d.slug || "").trim().toLowerCase(),
       name: String(d.name || d.slug || "").trim(),
       transport: d.transport,
       enabled: true,
-      config: isDirectOAuth ? { ...d.config, directOAuth: true } : d.config,
+      config: isDirectOAuth
+        ? { ...d.config, authMode: "direct_oauth", directOAuth: true }
+        : isHubOAuth
+          ? { ...d.config, authMode: "hub_oauth" }
+          : d.config,
       options: d.options,
       ...(hasSecrets ? { secrets } : {}),
-      connectNow: connectNow && !isDirectOAuth,
+      connectNow: connectNow && !isDirectOAuth && !isHubOAuth,
     };
   };
 
@@ -138,13 +143,18 @@ export default function AiAddServerModal({ isOpen, onClose, onAdded, onEditDraft
       preview: "",
       removed: false,
     }));
-    const isDirectOAuth = Boolean(d.requiresOAuth || d.config?.directOAuth);
+    const isDirectOAuth = Boolean(d.config?.directOAuth || d.config?.authMode === "direct_oauth");
+    const isHubOAuth = !isDirectOAuth && Boolean(d.requiresOAuth || d.config?.authMode === "hub_oauth");
     onEditDraft?.({
       name: d.name,
       slug: d.slug,
       transport: d.transport,
       enabled: true,
-      config: isDirectOAuth ? { ...d.config, directOAuth: true } : d.config,
+      config: isDirectOAuth
+        ? { ...d.config, authMode: "direct_oauth", directOAuth: true }
+        : isHubOAuth
+          ? { ...d.config, authMode: "hub_oauth" }
+          : d.config,
       options: d.options,
       draftSecrets,
     });

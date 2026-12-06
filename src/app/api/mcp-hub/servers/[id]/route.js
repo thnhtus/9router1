@@ -3,6 +3,7 @@ import {
   getMcpServerById,
   updateMcpServer,
   deleteMcpServer,
+  resolveServerAuthMode,
 } from "@/lib/db/repos/mcpServersRepo.js";
 import { removeServerFromAllProfiles } from "@/lib/db/repos/mcpProfilesRepo.js";
 import {
@@ -52,14 +53,15 @@ export async function PATCH(request, { params }) {
 
     const updated = await updateMcpServer(id, body);
     const rt = getServerRuntime(id);
+    const authMode = resolveServerAuthMode(updated.config);
 
-    // If server was disabled or switched to directOAuth while running, stop it;
+    // If server was disabled or switched to direct_oauth while running, stop it;
     // if config/secrets changed while running, restart it.
-    if ((!updated.enabled || updated.config?.directOAuth) && rt.status === "connected") {
+    if ((!updated.enabled || authMode === "direct_oauth") && rt.status === "connected") {
       await stopServer(id);
     } else if (
       updated.enabled &&
-      !updated.config?.directOAuth &&
+      authMode !== "direct_oauth" &&
       rt.status === "connected" &&
       (body.config !== undefined || body.secrets !== undefined || body.transport !== undefined)
     ) {
