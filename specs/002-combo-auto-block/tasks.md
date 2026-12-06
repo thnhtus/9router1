@@ -65,4 +65,4 @@ description: "Task list for Combo Auto-Block Failed Models (002-combo-auto-block
 
 - [x] T015 [P] Run ESLint on all touched files: `npx eslint open-sse/services/combo.js src/lib/jevLogs.js src/app/api/jev-logs/route.js "src/app/api/combos/[id]/health/restore/route.js" "src/app/(dashboard)/dashboard/combo-errors/ComboErrorsCard.js" tests/unit/combo-backup-bench.test.js`
 - [x] T016 Run unit tests: `cd tests && npx vitest run unit/combo-backup-bench.test.js unit/combo-credit-fallback.test.js` (11/11 passed)
-- [ ] T017 Execute live verification from `specs/002-combo-auto-block/quickstart.md` against running instance on `:20128` (no new port)
+- [x] T017 Execute live verification from `specs/002-combo-auto-block/quickstart.md` against running instance on `:20128` (`POST /api/combos/[id]/health/restore` 400/404/200, `GET /api/jev-logs?stats=1&hours=24` `healthEvents` restore record, `/dashboard/combos` 200)

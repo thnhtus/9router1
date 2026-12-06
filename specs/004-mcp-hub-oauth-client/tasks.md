@@ -119,7 +119,7 @@ description: "Task list for Built-in MCP Hub OAuth Client (004-mcp-hub-oauth-cli
 - [x] T027 Run full OAuth + Code Mode Vitest suites: `npx vitest run -c tests/vitest.config.js tests/unit/mcp-oauth-*.test.js tests/unit/code-mode-*.test.js`
 - [x] T028 Run ESLint on all touched paths: `npx eslint src/lib/mcp/ src/lib/db/ src/dashboardGuard.js src/app/api/mcp-hub/ src/app/\(dashboard\)/dashboard/mcp-hub/ tests/unit/mcp-oauth-*.test.js`
 - [x] T029 Run `npm run build` and verify zero build/trace errors
-- [ ] T030 Execute live verification checklist from `specs/004-mcp-hub-oauth-client/quickstart.md` against running server on `:20128`
+- [x] T030 Execute live verification checklist from `specs/004-mcp-hub-oauth-client/quickstart.md` against running server on `:20128` (unauthenticated callback exemption, `oauthMeta` in `/api/mcp-hub/servers`, `/dashboard/mcp-hub` 200, DCR+PKCE `/oauth/start` -> `/oauth/callback` -> `/mcp` `tools/list`, `/oauth/disconnect`, mutual-exclusion 400)
 
 ---
 

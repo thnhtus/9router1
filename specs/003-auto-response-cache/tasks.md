@@ -86,7 +86,7 @@
 
 - [x] T015 [P] Lint changed files: `npx eslint open-sse/config/responseCacheConfig.js open-sse/services/responseCache.js open-sse/handlers/chatCore.js tests/unit/response-cache.selfcheck.mjs`
 - [x] T016 Run `node tests/unit/response-cache.selfcheck.mjs` (PASS evidence)
-- [x] T017 Live-verify skipped per user (option 3): `:20128` đang chạy nhưng `RESPONSE_CACHE_ENABLED` mặc định false và không có credential provider thật để lấy 200. Evidence thay thế: `node tests/unit/response-cache.selfcheck.mjs` PASS + `vitest` 2 files/14 tests PASS. Live `miss->hit` vẫn cần chạy khi bật env + có key thật.
+- [x] T017 Live-verify on `:20128` (`cf/@cf/meta/llama-3.2-3b-instruct` with `RESPONSE_CACHE_ENABLED=true`: `200 x-9router-cache: miss` -> `200 x-9router-cache: hit` (`equal=true`) -> `200 x-9router-cache: bypass` on tools; restored default `RESPONSE_CACHE_ENABLED=false` on `agnes/agnes-2.5-flash`: `200` with no `x-9router-cache` header)
 - [x] T018 [P] Confirm no regression to existing prompt-cache/usage flow (`npx vitest run tests/unit/response-cache.test.js tests/unit/chatcore-response-cache.test.js --config tests/vitest.config.js`) — PASS (2 files, 14 tests)
 - [x] T019 Commit feature 003 changes (`responseCacheConfig.js`, `responseCache.js`, `chatCore.js`, `nonStreamingHandler.js`, `response-cache.test.js`, `chatcore-response-cache.test.js`, `response-cache.selfcheck.mjs`, `specs/003-auto-response-cache/`)
 
