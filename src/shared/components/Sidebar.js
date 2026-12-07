@@ -38,40 +38,60 @@ const ICON = "material-symbols-outlined text-[18px]! leading-none";
 // Dark: brightness carries state (muted → full ink); light: neutral pill. Colour stays on data, not chrome.
 const ROW = "h-8 gap-2.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.04] data-active:bg-black/[0.06] dark:data-active:bg-white/[0.07] text-sidebar-foreground/60 hover:text-sidebar-foreground data-active:text-sidebar-foreground [&>.material-symbols-outlined]:text-sidebar-foreground/45 hover:[&>.material-symbols-outlined]:text-sidebar-foreground/80 data-active:[&>.material-symbols-outlined]:text-sidebar-foreground";
 
-const navItems = [
-  { href: "/dashboard/endpoint", label: "Endpoint & Key", icon: "api" },
-  { href: "/dashboard/providers", label: "Providers", icon: "dns" },
-  { href: "/dashboard/provider-sniffer", label: "Provider Sniffer", icon: "radar" },
-  // { href: "/dashboard/basic-chat", label: "Basic Chat", icon: "chat" }, // Hidden
-  { href: "/dashboard/combos", label: "Combo & Vision Adapter", icon: "layers" },
-  { href: "/dashboard/usage", label: "Usage", icon: "bar_chart" },
-  // { href: "/dashboard/agents", label: "Agents", icon: "smart_toy" }, // Hidden
-  { href: "/dashboard/quota", label: "Quota Tracker", icon: "data_usage" },
-  { href: "/dashboard/token-saver", label: "Token Saver", icon: "savings" },
-  { href: "/dashboard/prompt-instructions", label: "Prompt Instructions", icon: "edit_note" },
-  { href: "/dashboard/jev-router", label: "Jev Router", icon: "psychology" },
-  { href: "/dashboard/model-stats", label: "Model Stats", icon: "leaderboard" },
-  { href: "/dashboard/knowledge-graph", label: "Knowledge Graph", icon: "hub" },
-  // { href: "/dashboard/pxpipe", label: "PXPIPE", icon: "image" },
-  { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
-  { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
-  { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
-  { href: "/dashboard/skills", label: "Skills Hub", icon: "extension" },
-  // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
-  // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
-  // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden
-];
-
-const debugItems = [
-  { href: "/dashboard/console-log", label: "Console Log", icon: "receipt_long" },
-  { href: "/dashboard/combo-errors", label: "Error Monitor", icon: "monitoring" },
-  { href: "/dashboard/profile", label: "Settings", icon: "settings" },
-  { href: "/dashboard/translator", label: "Translator", icon: "translate" },
-];
-
-const systemItems = [
-  // { href: "/dashboard/proxy-pools", label: "Proxy Pools", icon: "lan" }, // Hidden — unused
-  { href: "/dashboard/memory", label: "Agent Memory", icon: "memory" },
+// Grouped by job: core → insights → agents → system → debug.
+const navSections = [
+  {
+    label: null,
+    items: [
+      { href: "/dashboard/endpoint", label: "Endpoint & Key", icon: "api" },
+      { href: "/dashboard/providers", label: "Providers", icon: "dns" },
+      { href: "/dashboard/provider-sniffer", label: "Provider Sniffer", icon: "radar" },
+      { href: "/dashboard/combos", label: "Combo & Vision Adapter", icon: "layers" },
+      // { href: "/dashboard/basic-chat", label: "Basic Chat", icon: "chat" }, // Hidden
+    ],
+  },
+  {
+    label: "Insights",
+    items: [
+      { href: "/dashboard/usage", label: "Usage", icon: "bar_chart" },
+      { href: "/dashboard/quota", label: "Quota Tracker", icon: "data_usage" },
+      { href: "/dashboard/model-stats", label: "Model Stats", icon: "leaderboard" },
+      { href: "/dashboard/token-saver", label: "Token Saver", icon: "savings" },
+      { href: "/dashboard/prompt-instructions", label: "Prompt Instructions", icon: "edit_note" },
+      { href: "/dashboard/jev-router", label: "Jev Router", icon: "psychology" },
+      { href: "/dashboard/knowledge-graph", label: "Knowledge Graph", icon: "hub" },
+    ],
+  },
+  {
+    label: "Agents",
+    items: [
+      { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
+      { href: "/dashboard/delegation", label: "Delegation", icon: "shield_person" },
+      { href: "/dashboard/cli-agents", label: "CLI Agents", icon: "smart_toy" },
+      { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
+      { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
+      { href: "/dashboard/skills", label: "Skills Hub", icon: "extension" },
+      // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
+      // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
+      // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden
+    ],
+  },
+  {
+    label: "System",
+    items: [
+      // { href: "/dashboard/proxy-pools", label: "Proxy Pools", icon: "lan" }, // Hidden — unused
+      { href: "/dashboard/memory", label: "Agent Memory", icon: "memory" },
+      { href: "/dashboard/profile", label: "Settings", icon: "settings" },
+    ],
+  },
+  {
+    label: "Debug",
+    items: [
+      { href: "/dashboard/console-log", label: "Console Log", icon: "receipt_long" },
+      { href: "/dashboard/combo-errors", label: "Error Monitor", icon: "monitoring" },
+      { href: "/dashboard/translator", label: "Translator", icon: "translate" },
+    ],
+  },
 ];
 
 export default function Sidebar() {
@@ -85,6 +105,7 @@ export default function Sidebar() {
   const [isUpdating, setIsUpdating] = useState(false);
   const [shutdownCountdown, setShutdownCountdown] = useState(0);
   const [enableTranslator, setEnableTranslator] = useState(false);
+  const [delegationAlertsCount, setDelegationAlertsCount] = useState(0);
   const { copied, copy } = useCopyToClipboard(2000);
 
   const INSTALL_CMD = UPDATER_CONFIG.installCmdLatest;
@@ -93,6 +114,25 @@ export default function Sidebar() {
     useSettingsStore.getState().fetchSettings().then((data) => {
       if (data?.enableTranslator) setEnableTranslator(true);
     });
+  }, []);
+
+  useEffect(() => {
+    const fetchCount = () => {
+      fetch("/api/delegation/alerts?acknowledged=0&limit=1", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && typeof d.unacknowledgedCount === "number") {
+            setDelegationAlertsCount(d.unacknowledgedCount);
+          }
+        })
+        .catch(() => {});
+    };
+    const init = setTimeout(fetchCount, 0);
+    const t = setInterval(fetchCount, 30000);
+    return () => {
+      clearTimeout(init);
+      clearInterval(t);
+    };
   }, []);
 
   // Lazy check for new npm version in background after initial render
@@ -223,48 +263,60 @@ export default function Sidebar() {
         </SidebarHeader>
 
         <SidebarContent className="[scrollbar-width:none]!">
-          <SidebarGroup>
-            <SidebarMenu>{navItems.map((i) => item(i.href, i.label, i.icon))}</SidebarMenu>
-          </SidebarGroup>
-
-          <SidebarGroup className="pt-4">
-            <SidebarGroupLabel className="h-7 text-[12px] font-normal text-sidebar-foreground/40">System</SidebarGroupLabel>
-            <SidebarMenu>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  isActive={mediaActive && !mediaOpen}
-                  tooltip="Media Providers"
-                  aria-expanded={mediaOpen}
-                  className={cn(ROW, mediaActive && "text-sidebar-foreground")}
-                  onClick={() => setMediaOpen((v) => !v)}
-                >
-                  <span className={cn(ICON, mediaActive && "fill-1")}>perm_media</span>
-                  <span>Media Providers</span>
-                  <span aria-hidden="true" className={cn(ICON, "ml-auto text-[16px]! transition-transform duration-200", mediaOpen && "rotate-180")}>expand_more</span>
-                </SidebarMenuButton>
-                {mediaOpen && (
-                  <SidebarMenuSub>
-                    {mediaItems.map((k) => (
-                      <SidebarMenuSubItem key={k.id}>
-                        <SidebarMenuSubButton
-                          isActive={pathname.startsWith(k.href)}
-                          className="text-sidebar-foreground/55 hover:bg-black/[0.04] dark:hover:bg-white/[0.04] hover:text-sidebar-foreground data-active:bg-black/[0.06] dark:data-active:bg-white/[0.07] data-active:font-medium data-active:text-sidebar-foreground [&>.material-symbols-outlined]:text-current!"
-                          render={<Link href={k.href} onClick={closeMobile} />}
-                        >
-                          <span className={cn(ICON, "text-[16px]!")}>{k.icon}</span>
-                          <span>{k.label}</span>
-                        </SidebarMenuSubButton>
-                      </SidebarMenuSubItem>
-                    ))}
-                  </SidebarMenuSub>
+          {navSections.map((section, idx) => (
+            <SidebarGroup key={section.label || "main"} className={idx > 0 ? "pt-3" : undefined}>
+              {section.label && (
+                <SidebarGroupLabel className="h-7 text-[12px] font-normal text-sidebar-foreground/40">
+                  {section.label}
+                </SidebarGroupLabel>
+              )}
+              <SidebarMenu>
+                {section.label === "System" && (
+                  <SidebarMenuItem>
+                    <SidebarMenuButton
+                      isActive={mediaActive && !mediaOpen}
+                      tooltip="Media Providers"
+                      aria-expanded={mediaOpen}
+                      className={cn(ROW, mediaActive && "text-sidebar-foreground")}
+                      onClick={() => setMediaOpen((v) => !v)}
+                    >
+                      <span className={cn(ICON, mediaActive && "fill-1")}>perm_media</span>
+                      <span>Media Providers</span>
+                      <span aria-hidden="true" className={cn(ICON, "ml-auto text-[16px]! transition-transform duration-200", mediaOpen && "rotate-180")}>expand_more</span>
+                    </SidebarMenuButton>
+                    {mediaOpen && (
+                      <SidebarMenuSub>
+                        {mediaItems.map((k) => (
+                          <SidebarMenuSubItem key={k.id}>
+                            <SidebarMenuSubButton
+                              isActive={pathname.startsWith(k.href)}
+                              className="text-sidebar-foreground/55 hover:bg-black/[0.04] dark:hover:bg-white/[0.04] hover:text-sidebar-foreground data-active:bg-black/[0.06] dark:data-active:bg-white/[0.07] data-active:font-medium data-active:text-sidebar-foreground [&>.material-symbols-outlined]:text-current!"
+                              render={<Link href={k.href} onClick={closeMobile} />}
+                            >
+                              <span className={cn(ICON, "text-[16px]!")}>{k.icon}</span>
+                              <span>{k.label}</span>
+                            </SidebarMenuSubButton>
+                          </SidebarMenuSubItem>
+                        ))}
+                      </SidebarMenuSub>
+                    )}
+                  </SidebarMenuItem>
                 )}
-              </SidebarMenuItem>
-              {systemItems.map((i) => item(i.href, i.label, i.icon))}
-              {debugItems
-                .filter((i) => i.href !== "/dashboard/translator" || enableTranslator)
-                .map((i) => item(i.href, i.label, i.icon))}
-            </SidebarMenu>
-          </SidebarGroup>
+                {section.items
+                  .filter((i) => i.href !== "/dashboard/translator" || enableTranslator)
+                  .map((i) =>
+                    item(
+                      i.href,
+                      i.label,
+                      i.icon,
+                      i.href === "/dashboard/delegation" && delegationAlertsCount > 0
+                        ? String(delegationAlertsCount)
+                        : undefined,
+                    ),
+                  )}
+              </SidebarMenu>
+            </SidebarGroup>
+          ))}
         </SidebarContent>
 
         <SidebarRail />
