@@ -3,6 +3,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { validateSlug, normalizeToolFilter } from "./mcpServersRepo.js";
 import { normalizeCodeModeConfig } from "../../mcp/codeMode/limits.js";
+import { normalizeScopePolicy } from "../../mcp/scopePolicy.js";
 
 const TABLE = "mcpProfiles";
 const now = () => new Date().toISOString();
@@ -44,6 +45,7 @@ function rowToProfile(row) {
     description: row.description || "",
     serverRules: normalizeServerRules(parseJson(row.serverRules, [])),
     codeMode: normalizeCodeModeConfig(parseJson(row.codeMode, {})),
+    scopePolicy: normalizeScopePolicy(parseJson(row.scopePolicy, {})),
     isDefault: Boolean(row.isDefault),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -101,10 +103,11 @@ export async function createMcpProfile(data) {
   const ts = now();
   const rules = normalizeServerRules(data.serverRules);
   assertCodeModeShape(data.codeMode);
+  const nextScopePolicy = normalizeScopePolicy(data.scopePolicy, { strict: true });
   db.run(
-    `INSERT INTO ${TABLE}(id, slug, name, description, serverRules, codeMode, isDefault, createdAt, updatedAt)
-     VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-    [id, slug, name, String(data.description || "").trim(), stringifyJson(rules), stringifyJson(normalizeCodeModeConfig(data.codeMode)), ts, ts]
+    `INSERT INTO ${TABLE}(id, slug, name, description, serverRules, codeMode, scopePolicy, isDefault, createdAt, updatedAt)
+     VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    [id, slug, name, String(data.description || "").trim(), stringifyJson(rules), stringifyJson(normalizeCodeModeConfig(data.codeMode)), stringifyJson(nextScopePolicy), ts, ts]
   );
   return getMcpProfileById(id);
 }
@@ -136,10 +139,13 @@ export async function updateMcpProfile(id, data) {
   const nextCodeMode = data.codeMode !== undefined
     ? normalizeCodeModeConfig(data.codeMode)
     : normalizeCodeModeConfig(parseJson(existing.codeMode, {}));
+  const nextScopePolicy = data.scopePolicy !== undefined
+    ? normalizeScopePolicy(data.scopePolicy, { strict: true })
+    : normalizeScopePolicy(parseJson(existing.scopePolicy, {}));
 
   db.run(
-    `UPDATE ${TABLE} SET slug = ?, name = ?, description = ?, serverRules = ?, codeMode = ?, updatedAt = ? WHERE id = ?`,
-    [nextSlug, nextName, nextDesc, stringifyJson(nextRules), stringifyJson(nextCodeMode), now(), id]
+    `UPDATE ${TABLE} SET slug = ?, name = ?, description = ?, serverRules = ?, codeMode = ?, scopePolicy = ?, updatedAt = ? WHERE id = ?`,
+    [nextSlug, nextName, nextDesc, stringifyJson(nextRules), stringifyJson(nextCodeMode), stringifyJson(nextScopePolicy), now(), id]
   );
   return getMcpProfileById(id);
 }

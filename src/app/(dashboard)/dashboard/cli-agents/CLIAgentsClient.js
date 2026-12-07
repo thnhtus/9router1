@@ -3,17 +3,25 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button, Input, Badge, Toggle, Modal } from "@/shared/components";
 
-const ACTIVE = new Set(["queued", "running"]);
+const ACTIVE = new Set(["queued", "running", "soft_interrupting"]);
 
 const STATUS_TONE = {
   running: "info",
   queued: "warning",
+  soft_interrupting: "warning",
   succeeded: "success",
   failed: "error",
   timeout: "error",
   stopped: "default",
   interrupted: "warning",
 };
+
+function parseLinesInput(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 function fmtTime(ts) {
   if (!ts) return "—";
@@ -44,9 +52,25 @@ export default function CLIAgentsClient() {
   const [provider, setProvider] = useState("");
   const [prompt, setPrompt] = useState("");
   const [cwd, setCwd] = useState("");
+  const [launchMode, setLaunchMode] = useState("bounded"); // bounded | quick
+  const [delegationLevel, setDelegationLevel] = useState("partial"); // full | partial | advise-only
+  const [goal, setGoal] = useState("");
+  const [inScopeText, setInScopeText] = useState("");
+  const [outOfScopeText, setOutOfScopeText] = useState("");
+  const [constraintsText, setConstraintsText] = useState("");
+  const [ambiguityProtocol, setAmbiguityProtocol] = useState("stop-and-ask");
+  const [autoInterrupt, setAutoInterrupt] = useState(false);
+  const [parentRunId, setParentRunId] = useState(null);
+  const [launchWarnings, setLaunchWarnings] = useState([]);
   const [spawning, setSpawning] = useState(false);
   const [detailId, setDetailId] = useState(null);
   const [detail, setDetail] = useState(null);
+  const [diffData, setDiffData] = useState(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [rollingBackPath, setRollingBackPath] = useState(null);
+  const [expandedPatch, setExpandedPatch] = useState({});
+  const [interventions, setInterventions] = useState([]);
+  const [softInterrupting, setSoftInterrupting] = useState(false);
   const logRef = useRef(null);
 
   const spawnable = agents.filter((a) => a.spawnable);
@@ -125,23 +149,164 @@ export default function CLIAgentsClient() {
     };
   }, [detailId]);
 
+  const loadDiff = useCallback(async (id) => {
+    if (!id) return;
+    setLoadingDiff(true);
+    try {
+      const res = await fetch(`/api/cli-agents/runs/${id}/diff`, { cache: "no-store" });
+      if (res.ok) setDiffData(await res.json());
+    } catch {
+      // ignore transient diff errors
+    } finally {
+      setLoadingDiff(false);
+    }
+  }, []);
+
+  const loadInterventions = useCallback(async (id) => {
+    if (!id) return;
+    try {
+      const res = await fetch(`/api/cli-agents/runs/${id}/interventions`, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setInterventions(data.interventions || []);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (detailId) {
+        loadDiff(detailId);
+        loadInterventions(detailId);
+      } else {
+        setDiffData(null);
+        setInterventions([]);
+      }
+    }, 0);
+    return () => clearTimeout(t);
+  }, [detailId, detail?.status, loadDiff, loadInterventions]);
+
+  const softInterruptRun = async (id) => {
+    setSoftInterrupting(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/cli-agents/runs/${id}/soft-interrupt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Operator requested soft-interrupt from dashboard" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to soft-interrupt run");
+      if (data.run) setDetail(data.run);
+      if (data.diffSummary) setDiffData((prev) => ({ ...(prev || {}), ...data.diffSummary, available: data.diffSummary.vcs === "git" }));
+      await Promise.all([loadRuns(), loadInterventions(id), loadDiff(id)]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSoftInterrupting(false);
+    }
+  };
+
+  const redelegateNarrowed = (run) => {
+    const contract = run.delegationContract || {};
+    const safeFiles = (diffData?.files || [])
+      .filter((f) => !f.rolledBack && f.scopeClass === "in-scope")
+      .map((f) => f.path);
+    const blockedFiles = (diffData?.files || [])
+      .filter((f) => f.scopeClass === "forbidden" || f.scopeClass === "out-of-scope")
+      .map((f) => f.path);
+    const nextInScope = (contract.inScope?.length ? contract.inScope : safeFiles).filter((p) => !blockedFiles.includes(p));
+    const nextOutOfScope = Array.from(new Set([...(contract.outOfScope || []), ...blockedFiles]));
+    const latestReport = interventions.find((i) => i.stateReport)?.stateReport || "";
+
+    setLaunchMode("bounded");
+    setProvider(run.provider || provider);
+    if (run.cwd) setCwd(run.cwd);
+    setDelegationLevel("partial");
+    setAmbiguityProtocol("stop-and-ask");
+    setParentRunId(run.id);
+    setGoal(
+      latestReport
+        ? `${contract.goal || "Continue narrowed task"}\n\nPrevious state report:\n${latestReport.slice(0, 800)}`
+        : (contract.goal || ""),
+    );
+    setInScopeText(nextInScope.join("\n"));
+    setOutOfScopeText(nextOutOfScope.join("\n"));
+    setConstraintsText((contract.constraints || []).join("\n"));
+    setDetailId(null);
+    setDetail(null);
+  };
+
+  const rollbackFile = async (runId, filePath) => {
+    setRollingBackPath(filePath);
+    setError("");
+    try {
+      const res = await fetch(`/api/cli-agents/runs/${runId}/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths: [filePath] }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to roll back file");
+      await loadDiff(runId);
+      const rRes = await fetch(`/api/cli-agents/runs/${runId}`, { cache: "no-store" });
+      if (rRes.ok) setDetail(await rRes.json());
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRollingBackPath(null);
+    }
+  };
+
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [detail?.logTail]);
 
+  const selectedAgent = agents.find((a) => a.id === provider) || null;
+  const maxPromptChars = stats?.maxPromptChars || 24000;
+  const canSpawn = launchMode === "quick"
+    ? Boolean(provider && prompt.trim())
+    : Boolean(provider && goal.trim());
+
   const spawn = async () => {
-    if (!provider || !prompt.trim()) return;
+    if (!canSpawn) return;
     setSpawning(true);
     setError("");
+    setLaunchWarnings([]);
     try {
+      const payload = launchMode === "quick"
+        ? { provider, prompt, cwd: cwd.trim() || undefined }
+        : {
+            provider,
+            cwd: cwd.trim() || undefined,
+            delegationLevel,
+            parentRunId: parentRunId || undefined,
+            delegationContract: {
+              goal: goal.trim(),
+              inScope: parseLinesInput(inScopeText),
+              outOfScope: parseLinesInput(outOfScopeText),
+              constraints: parseLinesInput(constraintsText),
+              ambiguityProtocol,
+              autoInterruptOnViolation: autoInterrupt,
+            },
+          };
       const res = await fetch("/api/cli-agents/runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, prompt, cwd: cwd.trim() || undefined }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to spawn agent");
-      setPrompt("");
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        setLaunchWarnings(data.warnings);
+      }
+      if (launchMode === "quick") setPrompt("");
+      else {
+        setGoal("");
+        setParentRunId(null);
+      }
       await loadRuns();
       if (data.run?.id) setDetailId(data.run.id);
     } catch (err) {
@@ -292,17 +457,144 @@ export default function CLIAgentsClient() {
               Working directory (optional, must be under home or tmp)
               <Input value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="~/projects/app" />
             </label>
-            <Button onClick={spawn} loading={spawning} disabled={!provider || !prompt.trim()}>Spawn</Button>
+            <div className="flex items-center gap-1 rounded-md border bg-muted/40 p-0.5 text-xs">
+              <button
+                type="button"
+                className={`rounded px-2.5 py-1.5 font-medium transition ${launchMode === "bounded" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}
+                onClick={() => setLaunchMode("bounded")}
+              >
+                Bounded Delegation
+              </button>
+              <button
+                type="button"
+                className={`rounded px-2.5 py-1.5 font-medium transition ${launchMode === "quick" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}
+                onClick={() => setLaunchMode("quick")}
+              >
+                Quick Prompt
+              </button>
+            </div>
+            <Button onClick={spawn} loading={spawning} disabled={!canSpawn}>Spawn</Button>
           </div>
-          <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-            Prompt
-            <textarea
-              className="min-h-24 w-full resize-y rounded-md border bg-background p-2 text-sm text-foreground"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Describe the task for the agent…"
-            />
-          </label>
+
+          {selectedAgent?.capabilities && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span>Capabilities:</span>
+              <Badge variant={selectedAgent.capabilities.postureEnforcement === "native" ? "success" : "warning"}>
+                Posture: {selectedAgent.capabilities.postureEnforcement}
+              </Badge>
+              <Badge variant={selectedAgent.capabilities.softInterrupt ? "success" : "default"}>
+                Soft-interrupt: {selectedAgent.capabilities.softInterrupt ? "native" : "stop + diff fallback"}
+              </Badge>
+              {parentRunId && (
+                <Badge variant="info">
+                  Re-delegating from {parentRunId}
+                </Badge>
+              )}
+            </div>
+          )}
+
+          {launchMode === "quick" ? (
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              <span className="flex items-center justify-between">
+                <span>Prompt</span>
+                <span className="tabular-nums">{prompt.length}/{maxPromptChars}</span>
+              </span>
+              <textarea
+                className="min-h-24 w-full resize-y rounded-md border bg-background p-2 text-sm text-foreground"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Describe the task for the agent…"
+              />
+            </label>
+          ) : (
+            <div className="grid gap-3 rounded-md border bg-muted/20 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  Delegation Level
+                  <select
+                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                    value={delegationLevel}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setDelegationLevel(next);
+                      setAmbiguityProtocol(next === "full" ? "assume-and-flag" : "stop-and-ask");
+                    }}
+                  >
+                    <option value="advise-only">Advise-only (read-only analysis)</option>
+                    <option value="partial">Partial (guarded posture + checkpoints)</option>
+                    <option value="full">Full (auto-edits within scope)</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  Ambiguity Protocol
+                  <select
+                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                    value={ambiguityProtocol}
+                    onChange={(e) => setAmbiguityProtocol(e.target.value)}
+                  >
+                    <option value="stop-and-ask">Stop and ask before guessing</option>
+                    <option value="assume-and-flag">Assume safest option & flag in summary</option>
+                  </select>
+                </label>
+              </div>
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                1. Goal
+                <textarea
+                  className="min-h-16 w-full resize-y rounded-md border bg-background p-2 text-sm text-foreground"
+                  value={goal}
+                  onChange={(e) => setGoal(e.target.value)}
+                  placeholder="Business/engineering outcome to achieve…"
+                />
+              </label>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  2. Out-of-Scope / Do-Not-Touch (one glob per line — takes precedence)
+                  <textarea
+                    className="min-h-20 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    value={outOfScopeText}
+                    onChange={(e) => setOutOfScopeText(e.target.value)}
+                    placeholder={"src/auth/**\npackage.json"}
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  3. In-Scope Paths (one glob per line; empty = unbounded)
+                  <textarea
+                    className="min-h-20 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    value={inScopeText}
+                    onChange={(e) => setInScopeText(e.target.value)}
+                    placeholder={"src/routes/products.js\ntests/unit/**"}
+                  />
+                </label>
+              </div>
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                4. Constraints (one per line)
+                <textarea
+                  className="min-h-16 w-full resize-y rounded-md border bg-background p-2 text-xs text-foreground"
+                  value={constraintsText}
+                  onChange={(e) => setConstraintsText(e.target.value)}
+                  placeholder={"Do not add new dependencies\nPreserve existing error shapes"}
+                />
+              </label>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <Toggle
+                  checked={autoInterrupt}
+                  onChange={setAutoInterrupt}
+                  label="Auto soft-interrupt when out-of-scope or forbidden files are touched"
+                />
+                {!inScopeText.trim() && (
+                  <span className="text-xs text-amber-600 dark:text-amber-400">
+                    Unbounded scope: no In-Scope allowlist specified
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {launchWarnings.length > 0 && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+              Launch warnings: {launchWarnings.map((w) => (w === "non_vcs_workspace" ? "Workspace is not a git repository (diff/rollback disabled)" : w === "unbounded_scope" ? "Unbounded In-Scope paths" : w)).join(" · ")}
+            </div>
+          )}
           {error && <p className="text-xs text-destructive">{error}</p>}
         </div>
       </Card>
@@ -519,7 +811,15 @@ export default function CLIAgentsClient() {
         footer={
           <div className="flex items-center justify-end gap-2">
             {detail && ACTIVE.has(detail.status) && (
-              <Button variant="outline" onClick={() => stopRun(detail.id)}>Stop</Button>
+              <>
+                <Button variant="outline" loading={softInterrupting} onClick={() => softInterruptRun(detail.id)}>
+                  Soft-Interrupt
+                </Button>
+                <Button variant="outline" onClick={() => stopRun(detail.id)}>Stop</Button>
+              </>
+            )}
+            {detail && !ACTIVE.has(detail.status) && (
+              <Button variant="outline" onClick={() => redelegateNarrowed(detail)}>Re-delegate Narrowed</Button>
             )}
             <Button variant="ghost" onClick={() => deleteRun(detailId)}>Delete</Button>
             <Button variant="outline" onClick={() => { setDetailId(null); setDetail(null); }}>Done</Button>
@@ -555,6 +855,100 @@ export default function CLIAgentsClient() {
               <p className="mb-1 text-[11px] uppercase tracking-wide text-muted-foreground">Prompt</p>
               <pre className="custom-scrollbar max-h-40 overflow-auto rounded-md border bg-muted/40 p-3 text-xs whitespace-pre-wrap break-all">{detail.prompt}</pre>
             </div>
+            <div className="rounded-md border p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Workspace Diff Verification</p>
+                  {diffData?.available && (
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <Badge variant="success">{diffData.counts?.inScope || 0} in-scope</Badge>
+                      <Badge variant="warning">{diffData.counts?.outOfScope || 0} out-of-scope</Badge>
+                      <Badge variant="error">{diffData.counts?.forbidden || 0} forbidden</Badge>
+                    </div>
+                  )}
+                </div>
+                <Button size="sm" variant="ghost" onClick={() => loadDiff(detail.id)} loading={loadingDiff}>Refresh diff</Button>
+              </div>
+              {diffData && !diffData.available && (
+                <p className="text-xs text-muted-foreground">{diffData.reason || "Diff verification unavailable for this workspace."}</p>
+              )}
+              {diffData?.available && diffData.files?.length === 0 && (
+                <p className="text-xs text-muted-foreground">No workspace changes attributed to this run.</p>
+              )}
+              {diffData?.available && diffData.files?.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  {diffData.files.map((f) => (
+                    <div key={f.path} className="rounded border bg-muted/20 p-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Badge variant={f.scopeClass === "forbidden" ? "error" : f.scopeClass === "out-of-scope" ? "warning" : "success"}>
+                            {f.scopeClass}
+                          </Badge>
+                          <span className="font-mono break-all text-foreground">{f.path}</span>
+                          <span className="text-muted-foreground">({f.changeType})</span>
+                          {f.preExistingDirty && <Badge variant="default">pre-existing dirty</Badge>}
+                          {f.rolledBack && <Badge variant="info">rolled back</Badge>}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {f.patch && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setExpandedPatch((p) => ({ ...p, [f.path]: !p[f.path] }))}
+                            >
+                              {expandedPatch[f.path] ? "Hide diff" : "View diff"}
+                            </Button>
+                          )}
+                          {!f.rolledBack && !ACTIVE.has(detail.status) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              loading={rollingBackPath === f.path}
+                              onClick={() => rollbackFile(detail.id, f.path)}
+                            >
+                              Rollback
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      {expandedPatch[f.path] && f.patch && (
+                        <pre className="custom-scrollbar mt-2 max-h-48 overflow-auto rounded border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                          {f.patch}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {interventions.length > 0 && (
+              <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3">
+                <p className="mb-2 text-[11px] uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                  Interventions & State Reports ({interventions.length})
+                </p>
+                <div className="flex flex-col gap-2">
+                  {interventions.map((iv) => (
+                    <div key={iv.id} className="rounded border bg-background p-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Badge variant={iv.triggerType === "auto-violation" || iv.triggerType === "loop-warning" ? "error" : "warning"}>
+                            {iv.triggerType}
+                          </Badge>
+                          {iv.degraded && <Badge variant="default">degraded fallback</Badge>}
+                          <span className="text-muted-foreground">{fmtTime(iv.createdAt)}</span>
+                        </div>
+                      </div>
+                      {iv.reason && <p className="mt-1 text-foreground">{iv.reason}</p>}
+                      {iv.stateReport && (
+                        <pre className="custom-scrollbar mt-2 max-h-40 overflow-auto rounded border bg-muted/30 p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                          {iv.stateReport}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div>
               <p className="mb-1 text-[11px] uppercase tracking-wide text-muted-foreground">Output</p>
               <pre

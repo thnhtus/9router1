@@ -19,6 +19,22 @@ export async function register() {
       installResponseCacheStore(createResponseCacheStoreAdapter());
       const settings = await getSettings();
       applyResponseCacheSettings(settings);
+
+      const { installDelegationAlertSink } = await import("open-sse/services/delegationDetector.js");
+      const { createDelegationAlert, pruneOldDelegationAlerts } = await import("@/lib/db/repos/delegationAlertsRepo.js");
+      const { fireAgentAutomation } = await import("@/lib/agentRunner/automations.js");
+      installDelegationAlertSink(async (record, _ctx, cfg) => {
+        await createDelegationAlert(record);
+        if (cfg?.fireAutomation) {
+          await fireAgentAutomation("delegation-alert", {
+            alertType: record.alertType,
+            sessionKey: record.sessionKey,
+            summary: record.summary,
+            targets: (record.affectedTargets || []).join(", "),
+          });
+        }
+      });
+      pruneOldDelegationAlerts(settings?.delegationMonitor?.retentionDays || 14).catch(() => {});
     } catch {}
   }
 }

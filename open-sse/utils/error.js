@@ -53,6 +53,61 @@ export async function writeStreamError(writer, statusCode, message) {
 }
 
 /**
+ * Extract a human-readable message from a parsed upstream error value.
+ * Handles common shapes:
+ *   { error: { message, code } }      - nested object (most providers)
+ *   { message }                       - top-level message
+ *   { error: "..." }                  - string error (may itself be escaped JSON)
+ *   [{ error: { message } }]          - array batch (Vertex/Gemini)
+ *   plain string
+ */
+export function extractUpstreamMessage(value, fallback = "") {
+  if (value == null) return fallback;
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (!s) return fallback;
+    // string may itself be escaped JSON like "{\"error\":{\"message\":\"...\"}}"
+    if (s.startsWith("{") || s.startsWith("[")) {
+      try {
+        const inner = JSON.parse(s);
+        const pulled = extractUpstreamMessage(inner, "");
+        if (pulled) return pulled;
+      } catch { /* not JSON, fall through */ }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const pulled = extractUpstreamMessage(item, "");
+      if (pulled) return pulled;
+    }
+    return fallback;
+  }
+  if (typeof value === "object") {
+    const err = value.error;
+    if (err && typeof err === "object") {
+      if (typeof err.message === "string" && err.message) return err.message;
+      // object error with no message (e.g. {code,type}) — fall through to stringify
+    }
+    if (typeof err === "string" && err.trim()) {
+      const pulled = extractUpstreamMessage(err, "");
+      if (pulled) return pulled;
+      return err;
+    }
+    if (typeof value.message === "string" && value.message) return value.message;
+    // no readable message field; stringify the error payload if present, else whole object
+    const target = err ?? value;
+    try {
+      const s = JSON.stringify(target);
+      if (s && s !== "{}" && s !== "null") return s;
+    } catch { /* ignore */ }
+    return fallback;
+  }
+  return String(value);
+}
+
+
+/**
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
@@ -77,18 +132,14 @@ export async function parseUpstreamError(response, executor = null) {
     } catch { /* fall through to default parsing */ }
   }
 
-  let message = "";
-  try {
-    const json = JSON.parse(bodyText);
-    message = json.error?.message || json.message || json.error || bodyText;
-  } catch {
-    message = bodyText;
-  }
+  let parsedBody = bodyText;
+  try { parsedBody = JSON.parse(bodyText); } catch { /* keep raw text */ }
 
-  const messageStr = typeof message === "string" ? message : JSON.stringify(message);
-  const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+  const message = extractUpstreamMessage(parsedBody, bodyText)
+    || DEFAULT_ERROR_MESSAGES[response.status]
+    || `Upstream error: ${response.status}`;
 
-  return { statusCode: response.status, message: finalMessage };
+  return { statusCode: response.status, message };
 }
 
 /**
@@ -139,12 +190,12 @@ export function unavailableResponse(statusCode, message, retryAfter, retryAfterH
 /**
  * Format provider error with context
  * @param {Error} error - Original error
- * @param {string} provider - Provider name
- * @param {string} model - Model name
+ * @param {string} _provider - Provider name (kept for call-site compatibility)
+ * @param {string} _model - Model name (kept for call-site compatibility)
  * @param {number|string} statusCode - HTTP status code or error code
  * @returns {string} Formatted error message
  */
-export function formatProviderError(error, provider, model, statusCode) {
+export function formatProviderError(error, _provider, _model, statusCode) {
   const code = statusCode || error.code || "FETCH_FAILED";
   const message = error.message || "Unknown error";
   // Expose low-level cause (e.g. UND_ERR_SOCKET, ECONNRESET, ETIMEDOUT) for diagnosing fetch failures

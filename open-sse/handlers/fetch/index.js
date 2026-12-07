@@ -1,6 +1,8 @@
 // Web Fetch handler — dispatches to firecrawl, jina-reader, tavily, exa, ollama, tinyfish
 // Returns normalized shape across all providers
 
+import { extractUpstreamMessage } from "../../utils/error.js";
+
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_FORMAT = "markdown";
 
@@ -150,9 +152,9 @@ async function runTinyfish({ url, fmt, timeoutMs, apiKey, maxCharacters, costPer
   if (!r.ok) return { success: false, status: r.timeout ? 504 : 502, error: r.error };
   const upstreamMs = Date.now() - upstreamStart;
   const { json } = await readJsonOrText(r.res);
-  if (!r.res.ok) return { success: false, status: r.res.status, error: json?.error?.message || `TinyFish error: ${r.res.status}` };
+  if (!r.res.ok) return { success: false, status: r.res.status, error: extractUpstreamMessage(json, `TinyFish error: ${r.res.status}`) };
   const failure = json?.errors?.[0];
-  if (failure) return { success: false, status: failure.status || 502, error: `TinyFish fetch failed: ${failure.error || "unknown error"}` };
+  if (failure) return { success: false, status: failure.status || 502, error: `TinyFish fetch failed: ${extractUpstreamMessage(failure, failure.error || "unknown error")}` };
   const page = json?.results?.[0];
   if (!page || typeof page.text !== "string") return { success: false, status: 502, error: "TinyFish returned no extractable content" };
   const text = truncate(page.text, maxCharacters);
@@ -183,7 +185,7 @@ async function runFirecrawl({ url, fmt, timeoutMs, apiKey, maxCharacters, costPe
   const upstreamMs = Date.now() - upstreamStart;
   const { json } = await readJsonOrText(r.res);
   if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: json?.error || `Firecrawl error: ${r.res.status}` };
+    return { success: false, status: r.res.status, error: extractUpstreamMessage(json, `Firecrawl error: ${r.res.status}`) };
   }
   const d = json?.data || {};
   const text = truncate(d.markdown || d.html || d.text || "", maxCharacters);
@@ -214,7 +216,7 @@ async function runJina({ url, fmt, timeoutMs, apiKey, maxCharacters, costPerQuer
   const upstreamMs = Date.now() - upstreamStart;
   const body = await r.res.text();
   if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: body?.slice(0, 500) || `Jina error: ${r.res.status}` };
+    return { success: false, status: r.res.status, error: truncate(extractUpstreamMessage(body, `Jina error: ${r.res.status}`), 500) };
   }
   const text = truncate(body, maxCharacters);
   return {
@@ -243,7 +245,7 @@ async function runTavily({ url, fmt, timeoutMs, apiKey, maxCharacters, costPerQu
   const upstreamMs = Date.now() - upstreamStart;
   const { json } = await readJsonOrText(r.res);
   if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: json?.error || `Tavily error: ${r.res.status}` };
+    return { success: false, status: r.res.status, error: extractUpstreamMessage(json, `Tavily error: ${r.res.status}`) };
   }
   const first = json?.results?.[0] || {};
   const text = truncate(first.raw_content || "", maxCharacters);
@@ -273,7 +275,7 @@ async function runExa({ url, fmt, timeoutMs, apiKey, maxCharacters, costPerQuery
   const upstreamMs = Date.now() - upstreamStart;
   const { json } = await readJsonOrText(r.res);
   if (!r.res.ok) {
-    return { success: false, status: r.res.status, error: json?.error || `Exa error: ${r.res.status}` };
+    return { success: false, status: r.res.status, error: extractUpstreamMessage(json, `Exa error: ${r.res.status}`) };
   }
   const first = json?.results?.[0] || {};
   const text = truncate(first.text || "", maxCharacters);
@@ -312,10 +314,7 @@ async function runOllama({
   const upstreamMs = Date.now() - upstreamStart;
   const { json, text: responseText } = await readJsonOrText(r.res);
   if (!r.res.ok) {
-    const error = json?.error
-      || json?.message
-      || responseText?.slice(0, 500)
-      || `Ollama error: ${r.res.status}`;
+    const error = extractUpstreamMessage(json, responseText?.slice(0, 500) || `Ollama error: ${r.res.status}`);
     return { success: false, status: r.res.status, error };
   }
   if (!json || typeof json.content !== "string") {

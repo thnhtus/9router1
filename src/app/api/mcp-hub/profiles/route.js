@@ -48,6 +48,7 @@ export async function POST(request) {
       description: body.description || "",
       serverRules: body.serverRules || [],
       codeMode: body.codeMode,
+      scopePolicy: body.scopePolicy,
     });
     notifyToolsChanged([created.slug]);
     return NextResponse.json({ profile: created }, { status: 201 });

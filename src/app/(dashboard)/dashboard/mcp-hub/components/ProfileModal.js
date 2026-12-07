@@ -25,6 +25,14 @@ export default function ProfileModal({ isOpen, onClose, profile, servers = [], o
       ? new Set(initialRules.filter((r) => r.enabled).map((r) => r.serverId))
       : new Set(servers.filter((s) => s.enabled).map((s) => s.id))
   );
+  const [policyEnabled, setPolicyEnabled] = useState(() => Boolean(profile?.scopePolicy?.enabled));
+  const [policyMode, setPolicyMode] = useState(() => profile?.scopePolicy?.mode || "bounded");
+  const [deniedPathsText, setDeniedPathsText] = useState(() =>
+    (profile?.scopePolicy?.deniedPathPatterns || []).join("\n")
+  );
+  const [allowedToolsText, setAllowedToolsText] = useState(() =>
+    (profile?.scopePolicy?.allowedToolNames || []).join(", ")
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -46,11 +54,19 @@ export default function ProfileModal({ isOpen, onClose, profile, servers = [], o
         ? []
         : [...selectedIds].map((serverId) => ({ serverId, enabled: true }));
 
+      const scopePolicy = {
+        enabled: policyEnabled,
+        mode: policyEnabled ? policyMode : "unrestricted",
+        deniedPathPatterns: deniedPathsText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        allowedToolNames: allowedToolsText.split(",").map((s) => s.trim()).filter(Boolean),
+      };
+
       const payload = {
         name: name.trim(),
         ...(profile?.isDefault ? {} : { slug: slug.trim().toLowerCase() }),
         description: description.trim(),
         serverRules,
+        scopePolicy,
       };
 
       const endpoint = isEdit ? `/api/mcp-hub/profiles/${profile.id}` : "/api/mcp-hub/profiles";
@@ -178,6 +194,50 @@ export default function ProfileModal({ isOpen, onClose, profile, servers = [], o
             </div>
           </div>
         )}
+        <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+          <Toggle
+            checked={policyEnabled}
+            onChange={setPolicyEnabled}
+            label="Enable Tool Scope Policy (opt-in)"
+            description="Restrict mutating tools or deny calls targeting protected paths before forwarding."
+            size="sm"
+          />
+          {policyEnabled && (
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                  Policy mode
+                  <select
+                    className="h-9 rounded-md border bg-background px-2 text-xs font-normal text-foreground"
+                    value={policyMode}
+                    onChange={(e) => setPolicyMode(e.target.value)}
+                  >
+                    <option value="bounded">Bounded (deny protected paths)</option>
+                    <option value="read-only">Read-only (block mutating tools)</option>
+                    <option value="unrestricted">Unrestricted</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                  Allowed tool overrides (comma-separated)
+                  <Input
+                    value={allowedToolsText}
+                    onChange={(e) => setAllowedToolsText(e.target.value)}
+                    placeholder="read_file, search_code"
+                  />
+                </label>
+              </div>
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                Denied path patterns (one glob per line)
+                <textarea
+                  className="min-h-16 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs font-normal text-foreground"
+                  value={deniedPathsText}
+                  onChange={(e) => setDeniedPathsText(e.target.value)}
+                  placeholder={"**/.env*\nsrc/auth/**"}
+                />
+              </label>
+            </div>
+          )}
+        </div>
       </form>
     </Modal>
   );

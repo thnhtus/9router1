@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -352,12 +352,56 @@ export const TABLES = {
       logTail: "TEXT", // capped ring buffer (last ~32KB)
       startedAt: "TEXT",
       endedAt: "TEXT",
+      delegationContract: "TEXT",
+      delegationLevel: "TEXT NOT NULL DEFAULT 'full'",
+      workspaceBaseline: "TEXT",
+      diffSummary: "TEXT",
+      sessionRef: "TEXT",
+      parentRunId: "TEXT",
       createdAt: "TEXT NOT NULL",
       updatedAt: "TEXT NOT NULL",
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_ar_status ON agentRuns(status)",
       "CREATE INDEX IF NOT EXISTS idx_ar_created ON agentRuns(createdAt DESC)",
+    ],
+  },
+  agentRunInterventions: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      runId: "TEXT NOT NULL",
+      triggerType: "TEXT NOT NULL", // operator-soft-interrupt | auto-violation | loop-warning | hard-stop
+      degraded: "INTEGER NOT NULL DEFAULT 0",
+      reason: "TEXT",
+      stateReport: "TEXT",
+      affectedPaths: "TEXT NOT NULL DEFAULT '[]'",
+      sessionRef: "TEXT",
+      createdAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_ari_run ON agentRunInterventions(runId, createdAt DESC)",
+    ],
+  },
+  delegationAlerts: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      sessionKey: "TEXT NOT NULL",
+      rig: "TEXT",
+      seat: "TEXT",
+      alertType: "TEXT NOT NULL", // error-loop | scope-drift | mcp-policy-denied
+      severity: "TEXT NOT NULL DEFAULT 'warning'", // warning | high
+      signature: "TEXT NOT NULL",
+      consecutiveCount: "INTEGER NOT NULL DEFAULT 1",
+      affectedTargets: "TEXT NOT NULL DEFAULT '[]'",
+      profileSlug: "TEXT",
+      toolName: "TEXT",
+      summary: "TEXT",
+      acknowledged: "INTEGER NOT NULL DEFAULT 0",
+      createdAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_da_created ON delegationAlerts(createdAt DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_da_ack ON delegationAlerts(acknowledged, createdAt DESC)",
     ],
   },
   agentAutomations: {
@@ -409,6 +453,7 @@ export const TABLES = {
       description: "TEXT",
       serverRules: "TEXT NOT NULL DEFAULT '[]'",
       codeMode: "TEXT NOT NULL DEFAULT '{}'",
+      scopePolicy: "TEXT NOT NULL DEFAULT '{}'",
       isDefault: "INTEGER NOT NULL DEFAULT 0",
       createdAt: "TEXT NOT NULL",
       updatedAt: "TEXT NOT NULL",

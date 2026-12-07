@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { createErrorResult } from "../utils/error.js";
+import { createErrorResult, extractUpstreamMessage } from "../utils/error.js";
 import { transcribeGeminiLive } from "./geminiLiveStt.js";
 import { transcribeCodex } from "./codexStt.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
@@ -31,9 +31,10 @@ function resolveAudioContentType(file) {
 async function upstreamError(res) {
   let txt = "";
   try { txt = await res.text(); } catch {}
-  let msg = txt || `Upstream error (${res.status})`;
-  try { const j = JSON.parse(txt); msg = j?.error?.message || j?.error || j?.message || msg; } catch {}
-  return createErrorResult(res.status, typeof msg === "string" ? msg : JSON.stringify(msg));
+  let parsed = txt;
+  try { parsed = JSON.parse(txt); } catch {}
+  const msg = extractUpstreamMessage(parsed, txt || `Upstream error (${res.status})`);
+  return createErrorResult(res.status, msg);
 }
 
 // Deepgram: raw binary POST + model query param

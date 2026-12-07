@@ -7,6 +7,7 @@ import { CAVEMAN_PROMPTS } from "../../../../../open-sse/rtk/cavemanPrompts";
 import { PONYTAIL_PROMPTS } from "../../../../../open-sse/rtk/ponytailPrompt";
 import { buildPromptSources } from "@/lib/promptSources";
 import { buildSampleRequest } from "@/lib/sampleRequest";
+import { mergePresetsWithInstructions } from "@/lib/delegationPresets";
 
 const uid = () =>
   typeof crypto !== "undefined" && crypto.randomUUID
@@ -268,6 +269,48 @@ export default function PromptInstructionsClient() {
   }, [confirmDelete, items, saveItems]);
 
   const sources = useMemo(() => buildPromptSources(settings, items), [settings, items]);
+  const delegationPresets = useMemo(() => mergePresetsWithInstructions(items), [items]);
+
+  const togglePreset = useCallback(
+    async (preset, nextEnabled) => {
+      const now = new Date().toISOString();
+      const idx = items.findIndex((i) => i.presetId === preset.presetId || i.name === preset.name);
+      let next;
+      if (idx >= 0) {
+        next = items.map((item, i) =>
+          i === idx
+            ? { ...item, presetId: preset.presetId, enabled: nextEnabled, updatedAt: now }
+            : item,
+        );
+      } else if (nextEnabled) {
+        next = [
+          ...items,
+          {
+            id: uid(),
+            presetId: preset.presetId,
+            name: preset.name,
+            text: preset.text,
+            scope: preset.scope,
+            target: preset.target,
+            priority: preset.priority,
+            enabled: true,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ];
+      } else {
+        return;
+      }
+      if (nextEnabled && !masterEnabled) {
+        setMasterEnabled(true);
+        await patchSettings({ promptInstructionsEnabled: true, promptInstructions: next });
+        setItems(next);
+        return;
+      }
+      await saveItems(next);
+    },
+    [items, masterEnabled, patchSettings, saveItems],
+  );
   const sample = useMemo(() => buildSampleRequest(settings, items, { format: sampleFormat, provider: "openai", model: "gpt-4o", userText: "Fix the login bug in src/app/auth.js" }), [settings, items, sampleFormat]);
 
   const scopeLabel = (item) => {
@@ -301,6 +344,18 @@ export default function PromptInstructionsClient() {
         <div className="flex flex-wrap items-center gap-3 px-5 py-3 border-b">
           <Input className="max-w-sm" placeholder="Search name, text, scope…" value={search} onChange={(e) => setSearch(e.target.value)} />
           <span className="text-xs text-muted-foreground">{filtered.length} of {items.length}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 border-b bg-muted/20 px-5 py-3">
+          <span className="text-xs font-medium text-muted-foreground">Delegation Presets:</span>
+          {delegationPresets.map((preset) => (
+            <div key={preset.presetId} className="flex items-center gap-2 rounded-md border bg-background px-2.5 py-1 text-xs">
+              <Toggle
+                checked={preset.enabled}
+                onChange={(v) => togglePreset(preset, v)}
+                label={preset.name.replace(/^Delegation:\s*/, "")}
+              />
+            </div>
+          ))}
         </div>
         {error && <div className="px-5 py-2 text-xs text-destructive">{error}</div>}
         <div className="overflow-x-auto">

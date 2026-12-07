@@ -1,0 +1,95 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  detectDelegationRedFlags,
+  emitDelegationRedFlags,
+  installDelegationAlertSink,
+  clearDelegationDedupCache,
+} from "../../open-sse/services/delegationDetector.js";
+
+describe("Passive Delegation Red-Flag Detector (US4)", () => {
+  beforeEach(() => {
+    clearDelegationDedupCache();
+    installDelegationAlertSink(null);
+  });
+
+  it("has zero imports from src/ (Constitution Principle I)", () => {
+    const src = fs.readFileSync(path.resolve("..", "open-sse/services/delegationDetector.js"), "utf8");
+    expect(src).not.toMatch(/from\s+["'](@\/|\.\.\/src\/)/);
+  });
+
+  it("detects 3 consecutive matching tool errors in Claude format", () => {
+    const body = {
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "bash", input: { target: "tests/a.test.js" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: "FAIL tests/a.test.js" }] },
+        { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "bash", input: { target: "tests/a.test.js" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", is_error: true, content: "FAIL tests/a.test.js" }] },
+        { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "bash", input: { target: "tests/a.test.js" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t3", is_error: true, content: "FAIL tests/a.test.js" }] },
+      ],
+    };
+    const alerts = detectDelegationRedFlags(body, { loopThreshold: 3 });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].alertType).toBe("error-loop");
+    expect(alerts[0].consecutiveCount).toBe(3);
+    expect(alerts[0].toolName).toBe("bash");
+  });
+
+  it("detects 3 consecutive matching tool errors in OpenAI and Responses formats", () => {
+    const openaiBody = {
+      messages: [
+        { role: "assistant", tool_calls: [{ id: "c1", type: "function", function: { name: "edit_file", arguments: "{\"path\":\"a.js\"}" } }] },
+        { role: "tool", tool_call_id: "c1", content: "Error: file locked" },
+        { role: "assistant", tool_calls: [{ id: "c2", type: "function", function: { name: "edit_file", arguments: "{\"path\":\"a.js\"}" } }] },
+        { role: "tool", tool_call_id: "c2", content: "Error: file locked" },
+        { role: "assistant", tool_calls: [{ id: "c3", type: "function", function: { name: "edit_file", arguments: "{\"path\":\"a.js\"}" } }] },
+        { role: "tool", tool_call_id: "c3", content: "Error: file locked" },
+      ],
+    };
+    expect(detectDelegationRedFlags(openaiBody)[0]?.alertType).toBe("error-loop");
+
+    const responsesBody = {
+      input: [
+        { type: "function_call", call_id: "r1", name: "run_cmd", arguments: "{\"target\":\"db\"}" },
+        { type: "function_call_output", call_id: "r1", output: "Error: connection refused" },
+        { type: "function_call", call_id: "r2", name: "run_cmd", arguments: "{\"target\":\"db\"}" },
+        { type: "function_call_output", call_id: "r2", output: "Error: connection refused" },
+        { type: "function_call", call_id: "r3", name: "run_cmd", arguments: "{\"target\":\"db\"}" },
+        { type: "function_call_output", call_id: "r3", output: "Error: connection refused" },
+      ],
+    };
+    expect(detectDelegationRedFlags(responsesBody)[0]?.alertType).toBe("error-loop");
+  });
+
+  it("detects scope-drift on sensitive paths and distinct file count thresholds", () => {
+    const sensitiveBody = {
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "1", name: "edit_file", input: { file_path: "src/auth/jwt.js" } }] },
+      ],
+    };
+    const alerts = detectDelegationRedFlags(sensitiveBody);
+    expect(alerts[0]?.alertType).toBe("scope-drift");
+    expect(alerts[0]?.severity).toBe("high");
+    expect(alerts[0]?.affectedTargets).toContain("src/auth/jwt.js");
+  });
+
+  it("deduplicates repeated alerts within TTL and fails open on malformed payloads", () => {
+    const received = [];
+    installDelegationAlertSink((rec) => received.push(rec));
+
+    const body = {
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "1", name: "edit_file", input: { file_path: "src/auth/a.js" } }] },
+      ],
+    };
+    emitDelegationRedFlags({ rig: "r1", seat: "s1" }, body);
+    emitDelegationRedFlags({ rig: "r1", seat: "s1" }, body);
+    expect(received).toHaveLength(1);
+
+    expect(detectDelegationRedFlags(null)).toEqual([]);
+    expect(detectDelegationRedFlags({ messages: "corrupted" })).toEqual([]);
+    expect(emitDelegationRedFlags({}, { input: [null, 123, { type: "function_call", arguments: "{bad json" }] })).toEqual([]);
+  });
+});

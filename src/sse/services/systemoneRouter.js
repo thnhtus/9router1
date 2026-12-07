@@ -7,6 +7,7 @@ import { getSkillCatalog, buildSkillPrompt, setSkillPrompt, hasClientSkillCatalo
 import { appendJevLog, countJevSkip, recordBreakerEvent, loadOpenBreaker } from "@/lib/jevLogs.js";
 import { recordSkillPick } from "@/lib/skillPickStats.js";
 import { handleSystemoneCore } from "open-sse/handlers/systemoneCore.js";
+import { assessDelegationRisk } from "open-sse/services/delegationRisk.js";
 import { getComboFairness, hydrateComboFairness, FAIR_ERR_TURNS } from "open-sse/services/combo.js";
 import {
   DEFAULT_SYSTEMONE_ROUTER_MODEL,
@@ -20,8 +21,8 @@ import {
 // Jev question instructions; also shown read-only on the Jev Router page.
 export const JEV_PROMPTS = {
   skill: "Pick the ONE most relevant skill for the task from the criteria below, or \"none\" if no skill clearly fits.",
-  route: "Pick the best fitting model whose role and scores match the task complexity. Use the cheapest tier that fits the level: for L1-L2 prefer free or cheap models (any provider); reserve premium/paid models (Claude, GPT) for L3-L4 or when no cheaper model fits. When several models fit equally, spread picks across providers instead of repeating the same one. Compare models from every provider on equal terms (Claude, GPT, Gemini, GLM, DeepSeek, Mistral, Grok, free/open models); do not favor one provider family by default. A model with missing profile fields is not disqualified; judge it on the info given and its fit for the level. Score the task on 4 levels: L1 trivial lookup/formatting, L2 single-file edit or simple answer, L3 multi-file feature or debugging, L4 architecture/migration/irreversible change. If the task needs exact precision (code that must compile, money, legal text, writes to data), raise the level one step. Avoid models marked unreliable or failed recently.",
-  level: "Task level: L1 trivial lookup/formatting/chit-chat, L2 simple answer or single-file edit, L3 multi-file feature or debugging, L4 architecture/migration/irreversible change. Raise one step if exact precision is needed (code that must compile, money, legal text, data writes, strict output schema).",
+  route: "Pick the best fitting model whose role and scores match the task complexity, reversibility, and blast radius. Use the cheapest tier that fits the level: for L1-L2 prefer free or cheap models (any provider); reserve premium/paid models (Claude, GPT) for L3-L4, high-risk domains (auth, payments, irreversible migrations, security/compliance), or when no cheaper model fits. When several models fit equally, spread picks across providers instead of repeating the same one. Compare models from every provider on equal terms (Claude, GPT, Gemini, GLM, DeepSeek, Mistral, Grok, free/open models); do not favor one provider family by default. A model with missing profile fields is not disqualified; judge it on the info given and its fit for the level. Score the task on 4 levels: L1 trivial lookup/formatting, L2 single-file edit or simple answer, L3 multi-file feature or debugging, L4 architecture/migration/irreversible change. If the task touches auth, payments, security/compliance, or irreversible data writes, raise the level to L3-L4. Avoid models marked unreliable or failed recently.",
+  level: "Task level: L1 trivial lookup/formatting/chit-chat, L2 simple answer or single-file edit, L3 multi-file feature or debugging, L4 architecture/migration/irreversible change. Raise to L3-L4 if high blast radius or irreversible (auth, payments, money, legal text, data migrations, security/compliance, strict output schema).",
 };
 
 // Same prompt + same candidates → same decision; skip the Jev round trip.
@@ -203,8 +204,10 @@ async function evaluate({
     return null;
   }
 
+  const riskAssessment = assessDelegationRisk(baseState);
+
   // ponytail: greeting/arithmetic-only fast path skips the ~340ms (p50) Jev call; widen TRIVIAL_RE if logs show more cheap repeats.
-  if (models.includes("worker") && isTrivialPrompt(baseState)) {
+  if (riskAssessment.risk !== "high" && models.includes("worker") && isTrivialPrompt(baseState)) {
     trace.fastPath = true;
     return { choice: "worker", confidence: 0.95, probabilities: { worker: 0.95 }, level: 1, levelConfidence: 0.95, rationale: "fast-path: trivial prompt" };
   }
@@ -212,6 +215,7 @@ async function evaluate({
   const hints = [];
   if ((baseState.match(/\n\s*[-*\d]+\./g) || []).length >= 4) hints.push("multi-step task");
   if (/(migrat|refactor whole|toàn bộ|kiến trúc|architecture|database schema|irrevocable|production drop|dọn sạch)/i.test(baseState)) hints.push("high-stakes/irreversible");
+  if (riskAssessment.risk === "high") hints.push(`high-risk:${riskAssessment.reasons.join("+")}`);
   const state = hints.length ? `${baseState}\n[task-signals: ${hints.join(", ")}]` : baseState;
 
   // Profiles (role, cost tier, llm-stats scores) let Jev trade capability for cost.
@@ -301,8 +305,10 @@ async function evaluate({
 
     // C: the formula owns the model pick; Jev only supplies the level. On an
     // unknown level or all-uncatalogued candidates, fall back to Jev's choice.
-    // The audit trail rides in the logged response JSON (no schema change) so
-    // jevLogs shows what actually chose the model.
+    // Enforce high-risk delegation floor so auth/payment/migration tasks never downgrade.
+    if (riskAssessment.risk === "high") {
+      route.level = Math.max(Number(route.level) || 0, riskAssessment.minLevel);
+    }
     const catalog = await readCatalog();
     const jevChoice = route.choice;
     if (catalog?.models && route.level) {
@@ -315,8 +321,8 @@ async function evaluate({
     }
     if (json && typeof json === "object") {
       json._formula = trace.formulaPick
-        ? { pick: trace.formulaPick, level: route.level, jevChoice, peers: route.peers }
-        : { pick: null, level: route.level ?? null, jevChoice, reason: !route.level ? "no level" : !catalog?.models ? "no catalog" : "<2 catalogued" };
+        ? { pick: trace.formulaPick, level: route.level, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, peers: route.peers }
+        : { pick: null, level: route.level ?? null, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, reason: !route.level ? "no level" : !catalog?.models ? "no catalog" : "<2 catalogued" };
     }
 
     return route;

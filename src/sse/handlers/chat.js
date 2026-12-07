@@ -18,6 +18,7 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
+import { emitDelegationRedFlags } from "open-sse/services/delegationDetector.js";
 import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest } from "@/lib/modelAgent/requestTrace.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
@@ -615,6 +616,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings();
+    try {
+      const rig = request?.headers?.get?.("x-rig") || null;
+      const seat = request?.headers?.get?.("x-seat") || null;
+      emitDelegationRedFlags(
+        { rig, seat, apiKeyId: apiKey ? "key" : null, model: `${provider}/${model}` },
+        body,
+        chatSettings.delegationMonitor,
+      );
+    } catch {}
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const promptInstructionEntries = chatSettings.promptInstructionsEnabled
       ? selectPromptInstructions(chatSettings.promptInstructions, provider, model)

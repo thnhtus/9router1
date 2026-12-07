@@ -1,7 +1,7 @@
 import { listAutomations, setLastFiredAt } from "../db/repos/agentAutomationsRepo.js";
 import { startAgentRun } from "./runner.js";
 
-export const AUTOMATION_TRIGGERS = ["webhook", "combo-fail", "task-done"];
+export const AUTOMATION_TRIGGERS = ["webhook", "combo-fail", "task-done", "delegation-alert"];
 
 // Fill {key} placeholders from the event payload; unknown keys become empty strings.
 function fillPrompt(prompt, payload) {

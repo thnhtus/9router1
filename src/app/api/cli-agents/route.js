@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { execFileSync } from "child_process";
-import { isSupportedAgent } from "@/lib/agentRunner/agents.js";
+import { isSupportedAgent, getAgentCapabilities } from "@/lib/agentRunner/agents.js";
 
 const BUILTIN_AGENTS = [
   { id: "codex", name: "OpenAI Codex", bin: "codex", versionArg: ["--version"], protocol: "stdio" },
@@ -42,12 +42,12 @@ function versionOf(bin, args) {
 export async function GET() {
   const agents = BUILTIN_AGENTS.map((a) => {
     if (!a.bin) {
-      return { ...a, installed: false, path: null, version: null, status: "gui-only", spawnable: false };
+      return { ...a, installed: false, path: null, version: null, status: "gui-only", spawnable: false, capabilities: getAgentCapabilities(a.id) };
     }
     const path = which(a.bin);
     const installed = !!path;
     const version = installed ? versionOf(a.bin, a.versionArg) : null;
-    return { ...a, installed, path, version, status: installed ? "installed" : "not-found", spawnable: isSupportedAgent(a.id) };
+    return { ...a, installed, path, version, status: installed ? "installed" : "not-found", spawnable: isSupportedAgent(a.id), capabilities: getAgentCapabilities(a.id) };
   });
   return NextResponse.json({ agents });
 }

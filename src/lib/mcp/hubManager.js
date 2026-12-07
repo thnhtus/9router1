@@ -37,12 +37,9 @@ import {
 } from "./codeMode/index.js";
 import { normalizeCodeModeConfig } from "./codeMode/limits.js";
 import { redactSecretsInText, redactToolResult } from "./secretStore.js";
-import {
-  applyDelegatedCredential,
-  credentialCacheKey,
-  delegatedRedactionValues,
-  normalizeDelegatedAuth,
-} from "./delegatedAuth.js";
+import { applyDelegatedCredential, credentialCacheKey, delegatedRedactionValues, normalizeDelegatedAuth } from "./delegatedAuth.js";
+import { evaluateToolScopePolicy } from "./scopePolicy.js";
+import { createDelegationAlert } from "@/lib/db/repos/delegationAlertsRepo.js";
 
 const G_KEY = "__9routerMcpHub";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -560,6 +557,23 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
           e.code = "TOOL_NOT_ALLOWED";
           throw e;
         }
+        const policyVerdict = evaluateToolScopePolicy(profile.scopePolicy, route.originalName, callArgs);
+        if (!policyVerdict.allowed) {
+          const denyMsg = `[POLICY_DENIED] Profile "${profile.slug}" denied tool "${route.originalName}": ${policyVerdict.reason}`;
+          createDelegationAlert({
+            sessionKey: `mcp:${profile.slug}`,
+            alertType: "mcp-policy-denied",
+            severity: "high",
+            signature: `mcp:${profile.slug}:${route.originalName}:${policyVerdict.matchedRule}`,
+            affectedTargets: policyVerdict.matchedPath ? [policyVerdict.matchedPath] : [route.originalName],
+            profileSlug: profile.slug,
+            toolName: route.originalName,
+            summary: denyMsg,
+          }).catch(() => {});
+          const e = new Error(denyMsg);
+          e.code = "POLICY_DENIED";
+          throw e;
+        }
         try {
           const client = await ensureConnected(route.server.id, { credential: activeCredential });
           const raw = await client.callTool(route.originalName, callArgs && typeof callArgs === "object" ? callArgs : {});
@@ -603,6 +617,28 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
         status: 200,
         payload: jsonRpcResult(id, {
           content: [{ type: "text", text: `Tool not found or not allowed in profile "${profile.slug}": ${toolName}` }],
+          isError: true,
+        }),
+      };
+    }
+
+    const policyVerdict = evaluateToolScopePolicy(profile.scopePolicy, target.originalName, args);
+    if (!policyVerdict.allowed) {
+      const denyMsg = `[POLICY_DENIED] Profile "${profile.slug}" denied tool "${target.originalName}": ${policyVerdict.reason}`;
+      createDelegationAlert({
+        sessionKey: `mcp:${profile.slug}`,
+        alertType: "mcp-policy-denied",
+        severity: "high",
+        signature: `mcp:${profile.slug}:${target.originalName}:${policyVerdict.matchedRule}`,
+        affectedTargets: policyVerdict.matchedPath ? [policyVerdict.matchedPath] : [target.originalName],
+        profileSlug: profile.slug,
+        toolName: target.originalName,
+        summary: denyMsg,
+      }).catch(() => {});
+      return {
+        status: 200,
+        payload: jsonRpcResult(id, {
+          content: [{ type: "text", text: denyMsg }],
           isError: true,
         }),
       };

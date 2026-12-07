@@ -11,6 +11,7 @@
 
 import crypto from "node:crypto";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { extractUpstreamMessage } from "../utils/error.js";
 
 export const ZED_WEB_BASE_URL = "https://zed.dev";
 export const ZED_CLOUD_BASE_URL = "https://cloud.zed.dev";
@@ -220,7 +221,7 @@ async function fetchJson(url, options, proxyOptions = null) {
   }
   if (!res.ok) {
     const message =
-      data?.message || data?.error?.message || data?.error || text || `HTTP ${res.status}`;
+      extractUpstreamMessage(data, "") || text || `HTTP ${res.status}`;
     const err = new Error(String(message));
     err.status = res.status;
     err.body = data;

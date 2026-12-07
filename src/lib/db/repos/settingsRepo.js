@@ -101,6 +101,15 @@ const DEFAULT_SETTINGS = {
   providerOverrides: {},
   // Pi skills ratings: { "<rootPath>:<skillName>": { score: 0-100, updatedAt: string } }
   piSkillRatings: {},
+  // Passive proxy red-flag monitor (error-loop & scope-drift detection)
+  delegationMonitor: {
+    enabled: true,
+    loopThreshold: 3,
+    maxDistinctFiles: 12,
+    sensitivePathPatterns: ["**/auth/**", "**/payment*/**", "**/migrations/**", "**/.env*"],
+    fireAutomation: false,
+    retentionDays: 14,
+  },
 };
 
 async function readRaw() {
@@ -134,6 +143,11 @@ export function mergeWithDefaults(raw) {
         );
       }
     }
+  }
+  if (merged.delegationMonitor && typeof merged.delegationMonitor === "object" && !Array.isArray(merged.delegationMonitor)) {
+    merged.delegationMonitor = { ...DEFAULT_SETTINGS.delegationMonitor, ...merged.delegationMonitor };
+  } else {
+    merged.delegationMonitor = { ...DEFAULT_SETTINGS.delegationMonitor };
   }
   return merged;
 }

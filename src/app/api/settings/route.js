@@ -3,6 +3,7 @@ import { getSettings, updateSettings } from "@/lib/localDb";
 import { applyOutboundProxyEnv } from "@/lib/network/outboundProxy";
 import { applyResponseCacheSettings } from "open-sse/config/responseCacheConfig.js";
 import { resetComboRotation } from "open-sse/services/combo.js";
+import { validatePatterns } from "@/lib/agentRunner/scopeMatcher.js";
 import bcrypt from "bcryptjs";
 
 export const dynamic = "force-dynamic";
@@ -74,6 +75,38 @@ export async function PATCH(request) {
     if (Object.prototype.hasOwnProperty.call(body, "oidcClientSecret")) {
       if (!body.oidcClientSecret || !String(body.oidcClientSecret).trim()) {
         delete body.oidcClientSecret;
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(body, "delegationMonitor")) {
+      const dm = body.delegationMonitor;
+      if (!dm || typeof dm !== "object" || Array.isArray(dm)) {
+        return NextResponse.json({ error: "Invalid delegationMonitor: must be an object" }, { status: 400 });
+      }
+      if (dm.loopThreshold !== undefined) {
+        const lt = Number(dm.loopThreshold);
+        if (!Number.isInteger(lt) || lt < 2 || lt > 20) {
+          return NextResponse.json({ error: "delegationMonitor.loopThreshold must be an integer between 2 and 20" }, { status: 400 });
+        }
+      }
+      if (dm.maxDistinctFiles !== undefined) {
+        const mf = Number(dm.maxDistinctFiles);
+        if (!Number.isInteger(mf) || mf < 2 || mf > 200) {
+          return NextResponse.json({ error: "delegationMonitor.maxDistinctFiles must be an integer between 2 and 200" }, { status: 400 });
+        }
+      }
+      if (dm.retentionDays !== undefined) {
+        const rd = Number(dm.retentionDays);
+        if (!Number.isInteger(rd) || rd < 1 || rd > 90) {
+          return NextResponse.json({ error: "delegationMonitor.retentionDays must be an integer between 1 and 90" }, { status: 400 });
+        }
+      }
+      if (dm.sensitivePathPatterns !== undefined) {
+        const patRes = validatePatterns(dm.sensitivePathPatterns);
+        if (!patRes.ok) {
+          return NextResponse.json({ error: `Invalid delegationMonitor.sensitivePathPatterns: ${patRes.error}` }, { status: 400 });
+        }
+        dm.sensitivePathPatterns = patRes.patterns;
       }
     }
 
