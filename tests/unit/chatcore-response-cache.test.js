@@ -39,6 +39,7 @@ vi.mock("../../open-sse/utils/streamHandler.js", async (importOriginal) => {
     ...actual,
     createStreamController: vi.fn(() => ({
       signal: undefined,
+      isConnected: vi.fn(() => true),
       handleComplete: vi.fn(),
       handleError: vi.fn(),
     })),
@@ -56,6 +57,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 
 vi.mock("../../open-sse/translator/formats/claude.js", () => ({
   normalizeClaudePassthrough: vi.fn(),
+  anchorClaudeCache: vi.fn(),
 }));
 
 vi.mock("../../open-sse/utils/toolDeduper.js", () => ({
@@ -113,6 +115,7 @@ vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest: vi.fn(),
   appendRequestLog: vi.fn(() => Promise.resolve()),
   saveRequestDetail: vi.fn(() => Promise.resolve()),
+  saveRequestUsage: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("@/lib/db/repos/tokenSaverRepo.js", () => ({
@@ -226,7 +229,8 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
     expect(executeMock).toHaveBeenCalledTimes(2);
   });
 
-  it("bypasses streaming requests and never caches SSE streams", async () => {
+  it("bypasses streaming requests when RESPONSE_CACHE_STREAM_ENABLED is false", async () => {
+    process.env.RESPONSE_CACHE_STREAM_ENABLED = "false";
     const sse = () => new Response("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n", {
       status: 200,
       headers: { "content-type": "text/event-stream" },
@@ -238,6 +242,52 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
     const r2 = await handleChatCore(makeOptions({ stream: true }));
     expect(r1.success).toBe(true);
     expect(r2.success).toBe(true);
+    expect(executeMock).toHaveBeenCalledTimes(2);
+    delete process.env.RESPONSE_CACHE_STREAM_ENABLED;
+  });
+
+  it("caches and replays non-tool streaming requests as SSE when streamEnabled is true", async () => {
+    process.env.RESPONSE_CACHE_STREAM_ENABLED = "true";
+    const sse = () => new Response(
+      'data: {"id":"cmpl-s1","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"hello stream"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"cmpl-s1","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}\n\n' +
+      "data: [DONE]\n\n",
+      { status: 200, headers: { "content-type": "text/event-stream" } }
+    );
+    executeMock.mockImplementation(async () => ({ response: sse(), url: "https://api.deepseek.com/chat/completions" }));
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const r1 = await handleChatCore(makeOptions({ stream: true }));
+    expect(r1.success).toBe(true);
+    expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+    const text1 = await r1.response.text();
+    expect(text1).toContain("hello stream");
+    expect(executeMock).toHaveBeenCalledTimes(1);
+
+    const r2 = await handleChatCore(makeOptions({ stream: true }));
+    expect(r2.success).toBe(true);
+    expect(r2.response.headers.get("x-9router-cache")).toBe("hit");
+    expect(r2.response.headers.get("x-9router-cache-layer")).toBe("l1");
+    const text2 = await r2.response.text();
+    expect(text2).toContain("hello stream");
+    expect(text2).toContain("data: [DONE]");
+    expect(executeMock).toHaveBeenCalledTimes(1);
+    delete process.env.RESPONSE_CACHE_STREAM_ENABLED;
+  });
+
+  it("bypasses lookup when Cache-Control: no-cache header is present", async () => {
+    const reply = { id: "chatcmpl-nc", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "fresh" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" }));
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const r1 = await handleChatCore(makeOptions());
+    expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+
+    const rBypass = await handleChatCore({
+      ...makeOptions(),
+      clientRawRequest: { endpoint: "/v1/chat/completions", headers: { "cache-control": "no-cache" } },
+    });
+    expect(rBypass.response.headers.get("x-9router-cache")).toBe("bypass");
     expect(executeMock).toHaveBeenCalledTimes(2);
   });
 

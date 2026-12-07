@@ -10,6 +10,9 @@ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLin
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
+import { recordCachedResponse, assembleCachedBodyFromStream } from "../../services/responseCache.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
+import { getPricingForModel, calculateCostFromTokens } from "../../providers/pricing.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -48,7 +51,7 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, userAgent,
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, tokenSavers, reqTag, log, credentials }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, tokenSavers, reqTag, log, credentials, responseCacheKey, responseCacheBypassReason }) {
   if (onRequestSuccess) {
     Promise.resolve()
       .then(onRequestSuccess)
@@ -112,16 +115,20 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     console.error("[RequestDetail] Failed to save streaming request:", err.message);
   });
 
+  const cacheHeaders = {};
+  if (responseCacheKey) cacheHeaders["x-9router-cache"] = "miss";
+  else if (responseCacheBypassReason && responseCacheBypassReason !== "disabled") cacheHeaders["x-9router-cache"] = "bypass";
+
   return {
     success: true,
-    response: new Response(transformedBody, { headers: { ...SSE_HEADERS, ...upstreamResponseHeaders(providerResponse.headers) } })
+    response: new Response(transformedBody, { headers: { ...SSE_HEADERS, ...upstreamResponseHeaders(providerResponse.headers), ...cacheHeaders } })
   };
 }
 
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, sessionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, tokenSavers, reqTag, log }) {
+export function buildOnStreamComplete({ provider, model, connectionId, sessionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, tokenSavers, reqTag, log, responseCacheKey, sourceFormat, tenantId }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
@@ -131,6 +138,32 @@ export function buildOnStreamComplete({ provider, model, connectionId, sessionId
     };
     const safeContent = contentObj?.content || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
+
+    if (responseCacheKey && !contentObj?.hasToolCalls && !contentObj?.aborted && (contentObj?.content || contentObj?.thinking)) {
+      try {
+        const canonical = canonicalizeUsage(usage);
+        const pricing = getPricingForModel(provider, model);
+        const savedCost = canonical && pricing ? calculateCostFromTokens(canonical, pricing) : 0;
+        const assembled = assembleCachedBodyFromStream({
+          content: contentObj.content || "",
+          thinking: safeThinking,
+          usage,
+          model,
+          sourceFormat,
+        });
+        const stored = recordCachedResponse(responseCacheKey, {
+          body: assembled,
+          status: 200,
+          usage: canonical,
+          savedCost,
+          provider,
+          model,
+          sourceFormat,
+          tenantId,
+        });
+        log?.debug?.("RESPONSE_CACHE", `stream ${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
+      } catch { /* fail-open */ }
+    }
 
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, sessionId,

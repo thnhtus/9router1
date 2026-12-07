@@ -6,6 +6,7 @@ import PropTypes from "prop-types";
 import { Card, Toggle, Input, Button } from "@/shared/components";
 
 const fmtNum = (n) => new Intl.NumberFormat().format(n || 0);
+const fmtCost = (n) => `$${(n || 0).toFixed((n || 0) >= 1 ? 2 : 4)}`;
 
 function fmtBytes(bytes) {
   const b = Number(bytes) || 0;
@@ -25,11 +26,15 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
   const [ttlSec, setTtlSec] = useState("300");
   const [maxEntries, setMaxEntries] = useState("200");
   const [maxBodyKb, setMaxBodyKb] = useState("2048");
+  const [maxDiskMb, setMaxDiskMb] = useState("50");
+  const [ignoreFieldsText, setIgnoreFieldsText] = useState("user, metadata, prompt_cache_key");
 
   const syncForm = useCallback((data) => {
     setTtlSec(String(Math.max(1, Math.round((data.ttlMs || 300000) / 1000))));
     setMaxEntries(String(data.maxEntries || 200));
     setMaxBodyKb(String(Math.max(1, Math.round((data.maxBodyBytes || 2097152) / 1024))));
+    setMaxDiskMb(String(Math.max(1, Math.round((data.maxDiskBytes || 52428800) / (1024 * 1024)))));
+    setIgnoreFieldsText(Array.isArray(data.ignoreFields) ? data.ignoreFields.join(", ") : "user, metadata, prompt_cache_key");
   }, []);
 
   const fetchStats = useCallback(async () => {
@@ -48,8 +53,22 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
   }, [syncForm]);
 
   useEffect(() => {
-    fetchStats();
-  }, [fetchStats]);
+    let active = true;
+    fetch("/api/response-cache", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((data) => {
+        if (!active) return;
+        setStats(data);
+        syncForm(data);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err.message || "Failed to load response cache stats");
+        setLoading(false);
+      });
+    return () => { active = false; };
+  }, [syncForm]);
 
   const patchPolicy = async (payload) => {
     setSaving(true);
@@ -74,18 +93,21 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
     }
   };
 
-  const handleToggle = (nextEnabled) => {
-    patchPolicy({ enabled: nextEnabled });
-  };
-
   const handleSaveConfig = () => {
     const nextTtlMs = Math.min(86400, Math.max(1, Number(ttlSec) || 300)) * 1000;
     const nextMaxEntries = Math.min(10000, Math.max(1, Math.trunc(Number(maxEntries) || 200)));
     const nextMaxBodyBytes = Math.min(51200, Math.max(1, Number(maxBodyKb) || 2048)) * 1024;
+    const nextMaxDiskBytes = Math.min(512, Math.max(1, Number(maxDiskMb) || 50)) * 1024 * 1024;
+    const nextIgnoreFields = ignoreFieldsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     patchPolicy({
       ttlMs: nextTtlMs,
       maxEntries: nextMaxEntries,
       maxBodyBytes: nextMaxBodyBytes,
+      maxDiskBytes: nextMaxDiskBytes,
+      ignoreFields: nextIgnoreFields,
     });
   };
 
@@ -108,26 +130,32 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
   const currentTtlSec = stats ? Math.max(1, Math.round((stats.ttlMs || 300000) / 1000)) : 300;
   const currentMaxEntries = stats?.maxEntries || 200;
   const currentMaxBodyKb = stats ? Math.max(1, Math.round((stats.maxBodyBytes || 2097152) / 1024)) : 2048;
+  const currentMaxDiskMb = stats ? Math.max(1, Math.round((stats.maxDiskBytes || 52428800) / (1024 * 1024))) : 50;
+  const currentIgnoreStr = Array.isArray(stats?.ignoreFields) ? stats.ignoreFields.join(", ") : "user, metadata, prompt_cache_key";
   const dirty =
     stats !== null &&
     (Number(ttlSec) !== currentTtlSec ||
       Number(maxEntries) !== currentMaxEntries ||
-      Number(maxBodyKb) !== currentMaxBodyKb);
+      Number(maxBodyKb) !== currentMaxBodyKb ||
+      Number(maxDiskMb) !== currentMaxDiskMb ||
+      ignoreFieldsText.trim() !== currentIgnoreStr);
 
+  const savedTokensTotal = (stats?.savedPromptTokens || 0) + (stats?.savedCompletionTokens || 0);
   const metrics = [
-    { label: "Hits", value: fmtNum(stats?.hits), tone: "text-success" },
+    { label: "Hits (L1 / L2)", value: `${fmtNum(stats?.hits)}`, sub: `${fmtNum(stats?.l1Hits)} / ${fmtNum(stats?.l2Hits)}`, tone: "text-success" },
     { label: "Misses", value: fmtNum(stats?.misses) },
     { label: "Hit Rate", value: `${((stats?.hitRate || 0) * 100).toFixed(1)}%`, tone: "text-info" },
-    { label: "Bypasses", value: fmtNum(stats?.bypasses) },
-    { label: "Evictions", value: fmtNum(stats?.evictions) },
-    { label: "Entries", value: `${fmtNum(stats?.size)} / ${fmtNum(stats?.maxEntries || 200)}` },
-    { label: "Memory", value: fmtBytes(stats?.totalBytes) },
+    { label: "Singleflight", value: fmtNum(stats?.singleflightJoined), sub: "joined" },
+    { label: "Entries (L1 / L2)", value: `${fmtNum(stats?.size)} / ${fmtNum(stats?.l2Size)}`, sub: `cap ${fmtNum(stats?.maxEntries || 200)}` },
+    { label: "RAM / Disk", value: fmtBytes(stats?.totalBytes), sub: `L2 ${fmtBytes(stats?.l2Bytes)}` },
+    { label: "Tokens Saved", value: fmtNum(savedTokensTotal), sub: `${fmtNum(stats?.savedPromptTokens)} in · ${fmtNum(stats?.savedCompletionTokens)} out`, tone: "text-primary" },
+    { label: "Est. $ Saved", value: fmtCost(stats?.savedCost), tone: "text-warning" },
   ];
 
   return (
     <Card
-      title="Response Cache (In-Memory)"
-      subtitle="Opt-in fail-open cache for identical non-streaming, non-tool requests"
+      title="Response Cache v2 (L1 RAM + L2 SQLite)"
+      subtitle="Opt-in fail-open cache with SSE replay, Singleflight coalescing, and L2 disk persistence"
       icon="bolt"
       padding="sm"
       action={
@@ -147,8 +175,8 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
           <Toggle
             checked={enabled}
             disabled={loading || saving}
-            onChange={handleToggle}
-            aria-label="Toggle in-memory response cache"
+            onChange={(v) => patchPolicy({ enabled: v })}
+            aria-label="Toggle response cache"
           />
         </div>
       }
@@ -163,15 +191,43 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
         <div className="py-8 text-center text-sm text-muted-foreground">Loading response cache stats...</div>
       ) : (
         <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
             {metrics.map((m) => (
               <div key={m.label} className="rounded-lg border border-border bg-muted/40 px-3 py-2">
                 <div className="text-[11px] text-muted-foreground">{m.label}</div>
                 <div className={`mt-0.5 text-base font-semibold tabular-nums ${m.tone || "text-foreground"}`}>
                   {m.value}
                 </div>
+                {m.sub && <div className="truncate text-[10px] text-muted-foreground tabular-nums">{m.sub}</div>}
               </div>
             ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-6 border-t border-border pt-3">
+            <Toggle
+              size="sm"
+              checked={Boolean(stats?.streamEnabled)}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ streamEnabled: v })}
+              label="Streaming Replay"
+              description="Cache & replay non-tool SSE streams"
+            />
+            <Toggle
+              size="sm"
+              checked={Boolean(stats?.singleflightEnabled)}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ singleflightEnabled: v })}
+              label="Singleflight"
+              description="Coalesce concurrent identical misses"
+            />
+            <Toggle
+              size="sm"
+              checked={Boolean(stats?.l2Enabled)}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ l2Enabled: v })}
+              label="SQLite L2"
+              description="Persist cache across restarts"
+            />
           </div>
 
           <div className="flex flex-wrap items-end gap-3 border-t border-border pt-3">
@@ -182,16 +238,16 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
               max="86400"
               value={ttlSec}
               onChange={(e) => setTtlSec(e.target.value)}
-              className="w-32"
+              className="w-28"
             />
             <Input
-              label="Max Entries"
+              label="Max Entries (L1)"
               type="number"
               min="1"
               max="10000"
               value={maxEntries}
               onChange={(e) => setMaxEntries(e.target.value)}
-              className="w-32"
+              className="w-28"
             />
             <Input
               label="Max Body (KB)"
@@ -200,7 +256,23 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
               max="51200"
               value={maxBodyKb}
               onChange={(e) => setMaxBodyKb(e.target.value)}
-              className="w-32"
+              className="w-28"
+            />
+            <Input
+              label="Max Disk (MB)"
+              type="number"
+              min="1"
+              max="512"
+              value={maxDiskMb}
+              onChange={(e) => setMaxDiskMb(e.target.value)}
+              className="w-28"
+            />
+            <Input
+              label="Ignore Fields (key norm.)"
+              type="text"
+              value={ignoreFieldsText}
+              onChange={(e) => setIgnoreFieldsText(e.target.value)}
+              className="min-w-[200px] flex-1"
             />
             <div className="flex items-center gap-2 sm:ml-auto">
               <Button size="sm" variant="outline" onClick={fetchStats} disabled={saving || clearing}>
@@ -213,7 +285,7 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
                 size="sm"
                 variant="danger"
                 onClick={handleClear}
-                disabled={clearing || (!stats?.size && !stats?.hits && !stats?.misses)}
+                disabled={clearing || (!stats?.size && !stats?.l2Size && !stats?.hits && !stats?.misses)}
                 loading={clearing}
               >
                 Clear Cache
@@ -222,8 +294,8 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
           </div>
 
           <p className="text-xs text-muted-foreground">
-            Caches only non-streaming, non-tool 2xx responses in process memory (<code className="font-mono">x-9router-cache: hit</code>).
-            Provider prompt caching (<code className="font-mono">cached_tokens</code>) continues to operate independently.
+            Supports <code className="font-mono">Cache-Control: no-cache</code> / <code className="font-mono">x-9router-cache-bypass: 1</code> and emits{" "}
+            <code className="font-mono">x-9router-cache</code>, <code className="font-mono">x-9router-cache-layer</code>, <code className="font-mono">x-9router-cache-age</code>.
           </p>
         </div>
       )}

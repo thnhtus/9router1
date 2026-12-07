@@ -209,6 +209,8 @@ function appendToResponsesMessage(msg, prompt) {
   } catch (_) {}
 }
 
+const DYNAMIC_SYSTEM_BLOCK = Symbol.for("9router.dynamicSystemBlock");
+
 // ---- Claude ----
 function injectClaudeSystem(body, prompt) {
   try {
@@ -221,17 +223,10 @@ function injectClaudeSystem(body, prompt) {
     }
     if (Array.isArray(sys)) {
       try { if (sys.some(b => b && b.text === prompt)) return; } catch (_) {}
-      const block = { type: CLAUDE_BLOCK.TEXT, text: prompt };
-      let lastCacheIdx = -1;
-      try {
-        for (let i = sys.length - 1; i >= 0; i--) {
-          if (sys[i]?.cache_control) { lastCacheIdx = i; break; }
-        }
-      } catch (_) {}
-      try {
-        if (lastCacheIdx >= 0) sys.splice(lastCacheIdx, 0, block);
-        else sys.push(block);
-      } catch (_) {}
+      const block = { type: CLAUDE_BLOCK.TEXT, text: prompt, [DYNAMIC_SYSTEM_BLOCK]: true };
+      // Append AFTER any static cache_control breakpoint so the cached prefix
+      // stays byte-identical across turns instead of invalidating the KV cache.
+      try { sys.push(block); } catch (_) {}
       return;
     }
     // absent/null

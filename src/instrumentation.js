@@ -14,6 +14,9 @@ export async function register() {
     try {
       const { getSettings } = await import("@/lib/localDb");
       const { applyResponseCacheSettings } = await import("open-sse/config/responseCacheConfig.js");
+      const { createResponseCacheStoreAdapter } = await import("@/lib/db/repos/responseCacheRepo.js");
+      const { installResponseCacheStore } = await import("open-sse/services/responseCache.js");
+      installResponseCacheStore(createResponseCacheStoreAdapter());
       const settings = await getSettings();
       applyResponseCacheSettings(settings);
     } catch {}

@@ -22,6 +22,45 @@ const DEFAULT_KEEP_ROUNDS = parseInt(process.env.CONTEXT_BUDGET_KEEP_ROUNDS || "
 const FOLD_MARKER = "\n...[truncated by context-budget: old tool result]";
 const HISTORY_FOLD_MARKER = "\n...[truncated by context-budget: older turn]";
 
+const EPOCH_MAX_SESSIONS = 1000;
+const EPOCH_TTL_MS = 60 * 60 * 1000;
+const EPOCH_MAP_KEY = "__9routerContextBudgetEpochs";
+
+function getEpochMap() {
+  if (!globalThis[EPOCH_MAP_KEY]) globalThis[EPOCH_MAP_KEY] = new Map();
+  return globalThis[EPOCH_MAP_KEY];
+}
+
+export function clearContextBudgetEpochs() {
+  getEpochMap().clear();
+}
+
+function getSessionEpoch(sessionId) {
+  if (!sessionId) return null;
+  const map = getEpochMap();
+  const entry = map.get(sessionId);
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAt > EPOCH_TTL_MS) {
+    map.delete(sessionId);
+    return null;
+  }
+  map.delete(sessionId);
+  map.set(sessionId, entry);
+  return entry;
+}
+
+function setSessionEpoch(sessionId, state) {
+  if (!sessionId) return;
+  const map = getEpochMap();
+  if (map.has(sessionId)) map.delete(sessionId);
+  while (map.size >= EPOCH_MAX_SESSIONS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(sessionId, { ...state, updatedAt: Date.now() });
+}
+
 export function estimateTokens(body) {
   if (!body) return 0;
   try {
@@ -143,19 +182,61 @@ export function applyContextBudget(body, opts = {}) {
   const keepHistory = opts.keepHistory ?? DEFAULT_KEEP_HISTORY;
   const keepRounds = opts.keepRounds ?? DEFAULT_KEEP_ROUNDS;
   const before = estimateTokens(body);
-  if (before <= budget) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, droppedRounds: 0, applied: false, overBudget: false };
-
   const messages = Array.isArray(body?.messages) ? body.messages
     : Array.isArray(body?.input) ? body.input
     : null;
   if (!messages || messages.length === 0) return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, droppedRounds: 0, applied: false, overBudget: false };
 
-  // Pass 1 — identify tool-result message indices; keep the last `keep` verbatim.
+  const sessionId = typeof opts.sessionId === "string" && opts.sessionId.trim() ? opts.sessionId.trim() : null;
+  const prevEpoch = sessionId ? getSessionEpoch(sessionId) : null;
+
   const toolIdx = [];
   for (let i = 0; i < messages.length; i++) if (isToolResultMessage(messages[i])) toolIdx.push(i);
-  const foldSet = new Set(toolIdx.slice(0, Math.max(0, toolIdx.length - keep)));
+
+  const turnIdx = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || typeof m !== "object") continue;
+    if (isPairedOrInstruction(m)) continue;
+    turnIdx.push(i);
+  }
 
   let foldedToolResults = 0;
+  let foldedHistory = 0;
+  const foldedSet = new Set();
+
+  // Epoch/watermark replay: if this session already folded up to a watermark,
+  // re-apply the exact same watermark first so turns between epochs keep a
+  // byte-identical KV prefix.
+  if (prevEpoch) {
+    const wmToolCount = Math.min(prevEpoch.watermarkToolCount || 0, toolIdx.length);
+    for (const i of toolIdx.slice(0, wmToolCount)) {
+      foldedSet.add(i);
+      if (foldMessage(messages[i], cap)) foldedToolResults++;
+    }
+    if (foldHistory) {
+      const wmTurnCount = Math.min(prevEpoch.watermarkTurnCount || 0, turnIdx.length);
+      for (const i of turnIdx.slice(0, wmTurnCount)) {
+        if (foldedSet.has(i)) continue;
+        if (foldHistoryTurn(messages[i], historyCap)) foldedHistory++;
+      }
+    }
+    const afterWatermark = estimateTokens(body);
+    if (afterWatermark <= budget) {
+      const folded = foldedToolResults + foldedHistory;
+      return {
+        before, after: afterWatermark, folded, foldedToolResults, foldedHistory,
+        droppedRounds: 0, applied: folded > 0, overBudget: false,
+      };
+    }
+  } else if (before <= budget) {
+    return { before, after: before, folded: 0, foldedToolResults: 0, foldedHistory: 0, droppedRounds: 0, applied: false, overBudget: false };
+  }
+
+  // Pass 1 — identify tool-result message indices; keep the last `keep` verbatim.
+  const targetToolCount = Math.max(0, toolIdx.length - keep);
+  const foldSet = new Set(toolIdx.slice(0, targetToolCount));
+
   for (const i of foldSet) {
     if (foldMessage(messages[i], cap)) foldedToolResults++;
   }
@@ -163,20 +244,20 @@ export function applyContextBudget(body, opts = {}) {
   // Pass 2 — fold older plain turns, keeping the trailing `keepHistory` verbatim so the
   // current work stays intact. Indices are re-walked after pass 1 so a message already
   // folded as a tool result is not touched twice.
-  let foldedHistory = 0;
+  let targetTurnCount = 0;
   if (foldHistory && estimateTokens(body) > budget) {
-    const turnIdx = [];
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i];
-      if (!m || typeof m !== "object") continue;
-      if (isPairedOrInstruction(m)) continue;
-      if (foldSet.has(i)) continue;
-      turnIdx.push(i);
-    }
-    const historySet = turnIdx.slice(0, Math.max(0, turnIdx.length - keepHistory));
-    for (const i of historySet) {
+    const eligibleTurns = turnIdx.filter((i) => !foldSet.has(i));
+    targetTurnCount = Math.max(0, eligibleTurns.length - keepHistory);
+    for (const i of eligibleTurns.slice(0, targetTurnCount)) {
       if (foldHistoryTurn(messages[i], historyCap)) foldedHistory++;
     }
+  }
+
+  if (sessionId) {
+    setSessionEpoch(sessionId, {
+      watermarkToolCount: Math.max(prevEpoch?.watermarkToolCount || 0, targetToolCount),
+      watermarkTurnCount: Math.max(prevEpoch?.watermarkTurnCount || 0, targetTurnCount),
+    });
   }
 
   // Pass 3 — still over budget: drop the oldest whole tool rounds. Folding capped the

@@ -17,6 +17,8 @@ import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { normalizeResponseText } from "../../services/responseNormalize.js";
 import { recordCachedResponse } from "../../services/responseCache.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
+import { getPricingForModel, calculateCostFromTokens } from "../../providers/pricing.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -290,7 +292,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason, tenantId }) {
   trackDone();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
@@ -422,7 +424,22 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const finalResponse = restoreToolNames(translatedResponse, toolNameMap);
   const cacheHeaders = {};
   if (responseCacheKey) {
-    const stored = recordCachedResponse(responseCacheKey, { body: finalResponse, status: 200 });
+    let savedCost = 0;
+    const canonical = canonicalizeUsage(usage);
+    try {
+      const pricing = getPricingForModel(provider, model);
+      if (canonical && pricing) savedCost = calculateCostFromTokens(canonical, pricing);
+    } catch {}
+    const stored = recordCachedResponse(responseCacheKey, {
+      body: finalResponse,
+      status: 200,
+      usage: canonical,
+      savedCost,
+      provider,
+      model,
+      sourceFormat,
+      tenantId,
+    });
     cacheHeaders["x-9router-cache"] = stored ? "miss" : "bypass";
     log?.debug?.("RESPONSE_CACHE", `${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
   } else if (responseCacheBypassReason && responseCacheBypassReason !== "disabled") {

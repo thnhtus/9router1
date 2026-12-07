@@ -92,7 +92,12 @@ export async function PATCH(request) {
       Object.prototype.hasOwnProperty.call(body, "responseCacheEnabled") ||
       Object.prototype.hasOwnProperty.call(body, "responseCacheTtlMs") ||
       Object.prototype.hasOwnProperty.call(body, "responseCacheMaxEntries") ||
-      Object.prototype.hasOwnProperty.call(body, "responseCacheMaxBodyBytes")
+      Object.prototype.hasOwnProperty.call(body, "responseCacheMaxBodyBytes") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheStreamEnabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheSingleflightEnabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheL2Enabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheMaxDiskBytes") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheIgnoreFields")
     ) {
       applyResponseCacheSettings(settings);
     }

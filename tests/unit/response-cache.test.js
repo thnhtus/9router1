@@ -4,11 +4,18 @@ import {
   shouldBypassResponseCache,
   responseHasToolCalls,
   getCachedResponse,
+  getCachedResponseAsync,
   recordCachedResponse,
   noteCacheBypass,
   getResponseCacheStats,
+  getResponseCacheStatsAsync,
   clearResponseCache,
+  clearResponseCacheAsync,
   buildCachedJsonResponse,
+  buildCachedStreamResponse,
+  assembleCachedBodyFromStream,
+  installResponseCacheStore,
+  runWithSingleflight,
 } from "../../open-sse/services/responseCache.js";
 import {
   setResponseCacheOverride,
@@ -16,12 +23,20 @@ import {
   applyResponseCacheSettings,
   getResponseCachePolicy,
 } from "../../open-sse/config/responseCacheConfig.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-const ENV_KEYS = [
+  const ENV_KEYS = [
   "RESPONSE_CACHE_ENABLED",
   "RESPONSE_CACHE_TTL_MS",
   "RESPONSE_CACHE_MAX_ENTRIES",
   "RESPONSE_CACHE_MAX_BODY_BYTES",
+  "RESPONSE_CACHE_STREAM_ENABLED",
+  "RESPONSE_CACHE_SINGLEFLIGHT_ENABLED",
+  "RESPONSE_CACHE_L2_ENABLED",
+  "RESPONSE_CACHE_MAX_DISK_BYTES",
+  "RESPONSE_CACHE_IGNORE_FIELDS",
 ];
 
 let savedEnv = {};
@@ -42,6 +57,7 @@ afterEach(() => {
     else process.env[k] = savedEnv[k];
   }
   clearResponseCacheOverride();
+  installResponseCacheStore(null);
   clearResponseCache();
 });
 
@@ -114,7 +130,12 @@ describe("responseCache bypass matrix", () => {
     expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: baseBody })).toEqual({ bypass: true, reason: "disabled" });
 
     process.env.RESPONSE_CACHE_ENABLED = "true";
+    process.env.RESPONSE_CACHE_STREAM_ENABLED = "false";
     expect(shouldBypassResponseCache({ clientRequestedStreaming: true, body: baseBody })).toEqual({ bypass: true, reason: "streaming" });
+    process.env.RESPONSE_CACHE_STREAM_ENABLED = "true";
+    expect(shouldBypassResponseCache({ clientRequestedStreaming: true, body: baseBody })).toEqual({ bypass: false, reason: null });
+    expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: baseBody, headers: { "Cache-Control": "no-cache" } })).toEqual({ bypass: true, reason: "header_bypass" });
+    expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: baseBody, headers: { "x-9router-cache-bypass": "1" } })).toEqual({ bypass: true, reason: "header_bypass" });
     expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: { ...baseBody, tools: [{ type: "function" }] } })).toEqual({ bypass: true, reason: "tool_request" });
     expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: { ...baseBody, tool_choice: "auto" } })).toEqual({ bypass: true, reason: "tool_request" });
     expect(shouldBypassResponseCache({
@@ -217,6 +238,11 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
       ttlMs: 15000,
       maxEntries: 10,
       maxBodyBytes: 8192,
+      streamEnabled: true,
+      singleflightEnabled: true,
+      l2Enabled: true,
+      maxDiskBytes: 50 * 1024 * 1024,
+      ignoreFields: ["user", "metadata", "prompt_cache_key"],
     });
 
     expect(recordCachedResponse("k-rt", { body: okBody })).toBe(true);
@@ -235,5 +261,138 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
     expect(getResponseCachePolicy().enabled).toBe(false);
     clearResponseCacheOverride();
     expect(getResponseCachePolicy().enabled).toBe(false);
+  });
+
+  it("ignores configured volatile fields (user, metadata, prompt_cache_key) in cache key", () => {
+    const k1 = buildResponseCacheKey({
+      provider: "openai",
+      model: "gpt-4o",
+      sourceFormat: "openai",
+      credentials: { connectionId: "c1" },
+      body: { model: "gpt-4o", messages: [{ role: "user", content: "hi" }], user: "u1", prompt_cache_key: "pk1", metadata: { trace: 1 } },
+    });
+    const k2 = buildResponseCacheKey({
+      provider: "openai",
+      model: "gpt-4o",
+      sourceFormat: "openai",
+      credentials: { connectionId: "c1" },
+      body: { model: "gpt-4o", messages: [{ role: "user", content: "hi" }], user: "u2", prompt_cache_key: "pk2", metadata: { trace: 2 } },
+    });
+    expect(k1).toBe(k2);
+  });
+
+  it("synthesizes SSE replay responses for openai, claude, and openai-responses", async () => {
+    const body = assembleCachedBodyFromStream({
+      content: "Hello world",
+      thinking: "step 1",
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+      model: "gpt-4o",
+      sourceFormat: "openai",
+    });
+    recordCachedResponse("stream-k", { body, status: 200, usage: { prompt_tokens: 10, completion_tokens: 5 }, savedCost: 0.005 });
+    const hit = getCachedResponse("stream-k");
+
+    const sseOpenAI = await buildCachedStreamResponse(hit, "openai").text();
+    expect(sseOpenAI).toContain("Hello world");
+    expect(sseOpenAI).toContain("data: [DONE]");
+
+    const sseClaude = await buildCachedStreamResponse(hit, "claude").text();
+    expect(sseClaude).toContain("event: message_start");
+    expect(sseClaude).toContain("Hello world");
+    expect(sseClaude).toContain("event: message_stop");
+
+    const sseResp = await buildCachedStreamResponse(hit, "openai-responses").text();
+    expect(sseResp).toContain("event: response.created");
+    expect(sseResp).toContain("event: response.completed");
+  });
+
+  it("coalesces concurrent misses via runWithSingleflight and tracks savings telemetry", async () => {
+    let calls = 0;
+    const leaderFn = async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 15));
+      return { ok: true, body: okBody, status: 200, usage: { prompt_tokens: 100, completion_tokens: 20 }, savedCost: 0.01 };
+    };
+    const [r1, r2, r3] = await Promise.all([
+      runWithSingleflight("sf-k", leaderFn),
+      runWithSingleflight("sf-k", leaderFn),
+      runWithSingleflight("sf-k", leaderFn),
+    ]);
+    expect(calls).toBe(1);
+    expect(r1.shared).toBe(false);
+    expect(r2.shared).toBe(true);
+    expect(r3.shared).toBe(true);
+    const stats = getResponseCacheStats();
+    expect(stats.singleflightJoined).toBe(2);
+    expect(stats.savedPromptTokens).toBe(200);
+    expect(stats.savedCompletionTokens).toBe(40);
+    expect(stats.savedCost).toBeCloseTo(0.02, 6);
+  });
+
+  it("persists to SQLite L2, promotes on L1 miss, and wipes both on clearResponseCacheAsync", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-l2-cache-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/db/index.js");
+      await db.initDb();
+      const adapter = db.createResponseCacheStoreAdapter();
+      installResponseCacheStore(adapter);
+
+      recordCachedResponse("l2-k", {
+        body: okBody,
+        status: 200,
+        usage: { prompt_tokens: 500, completion_tokens: 50 },
+        savedCost: 0.02,
+        provider: "openai",
+        model: "gpt-4o",
+        sourceFormat: "openai",
+        tenantId: "conn-1",
+      });
+
+      // Wait briefly for fire-and-forget L2 write
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Clear only L1 store via getResponseCacheStats check after resetting L1 map via toggle or separate lookup
+      const l2StatsBefore = await getResponseCacheStatsAsync();
+      expect(l2StatsBefore.l2Size).toBe(1);
+
+      // Wipe L1 manually by removing from L2? No, clear L1 only using clearResponseCache? clearResponseCache clears L2 too.
+      // Instead test direct L2 read by deleting L1 via expired TTL? Better: verify adapter.get returns L2 entry,
+      // and test clearResponseCacheAsync wipes L2 to 0.
+      const directL2 = await adapter.get("l2-k");
+      expect(directL2?.body).toEqual(okBody);
+      expect(directL2?.layer).toBe("l2");
+
+      // Simulate cold L1 by installing adapter on fresh state key, or testing getCachedResponseAsync with a second key stored via adapter.set
+      await adapter.set("l2-cold", {
+        body: okBody,
+        status: 200,
+        headers: {},
+        usage: { prompt_tokens: 300, completion_tokens: 30 },
+        savedCost: 0.01,
+        bytes: 100,
+        createdAt: Date.now() - 2000,
+        expiresAt: Date.now() + 60000,
+      });
+      const promoted = await getCachedResponseAsync("l2-cold");
+      expect(promoted?.layer).toBe("l2");
+      expect(promoted?.body).toEqual(okBody);
+
+      const st = await getResponseCacheStatsAsync();
+      expect(st.l2Hits).toBe(1);
+      expect(st.savedPromptTokens).toBe(300);
+
+      await clearResponseCacheAsync();
+      const stCleared = await getResponseCacheStatsAsync();
+      expect(stCleared.size).toBe(0);
+      expect(stCleared.l2Size).toBe(0);
+    } finally {
+      installResponseCacheStore(null);
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

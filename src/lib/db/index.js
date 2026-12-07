@@ -81,6 +81,12 @@ export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,
 } from "./repos/requestDetailsRepo.js";
 
+// Response cache L2 store
+export {
+  getL2CachedResponse, setL2CachedResponse, deleteL2CachedResponse,
+  clearL2CachedResponses, getL2CacheStats, createResponseCacheStoreAdapter,
+} from "./repos/responseCacheRepo.js";
+
 // MCP Hub servers & profiles
 export {
   listMcpServers, getMcpServerById, getMcpServerBySlug,

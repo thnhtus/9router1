@@ -410,11 +410,22 @@ export function anchorClaudeCache(body) {
   // Head anchors first, before any budget guard: the 1h TTL on system/tools is
   // the point of re-anchoring, and skipping it because the client spent its
   // budget would silently downgrade a cache hit to the 5m default.
+  // Keep the 1h breakpoint on the last static block (skip trailing dynamic
+  // token-saver blocks) so dynamic injections never bust the cached system prefix.
   if (Array.isArray(body.system)) {
-    const last = body.system.length - 1;
+    const dynamicSym = Symbol.for("9router.dynamicSystemBlock");
+    let lastStatic = -1;
+    for (let i = body.system.length - 1; i >= 0; i--) {
+      const b = body.system[i];
+      if (b && typeof b === "object" && !b[dynamicSym]) {
+        lastStatic = i;
+        break;
+      }
+    }
+    const anchorIdx = lastStatic >= 0 ? lastStatic : body.system.length - 1;
     body.system.forEach((block, i) => {
       if (typeof block !== "object" || block === null) return;
-      if (i === last) block.cache_control = { ...CACHE_CONTROL_1H };
+      if (i === anchorIdx) block.cache_control = { ...CACHE_CONTROL_1H };
       else delete block.cache_control;
     });
   }

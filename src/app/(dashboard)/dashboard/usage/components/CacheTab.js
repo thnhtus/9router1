@@ -71,9 +71,7 @@ function buildRows(stats, dimension) {
 }
 
 export default function CacheTab({ period }) {
-  const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [res, setRes] = useState({ period: null, stats: null, error: "" });
   const [dimension, setDimension] = useState("byProvider");
   const [search, setSearch] = useState("");
   const [onlyCached, setOnlyCached] = useState(false);
@@ -83,22 +81,22 @@ export default function CacheTab({ period }) {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    setError("");
     fetch(`/api/usage/stats?period=${encodeURIComponent(period || "today")}`, { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data) => {
         if (!active) return;
-        setStats(data);
-        setLoading(false);
+        setRes({ period, stats: data, error: "" });
       })
       .catch((err) => {
         if (!active) return;
-        setError(err.message || "Failed to load cache usage stats");
-        setLoading(false);
+        setRes((prev) => ({ period, stats: prev.stats, error: err.message || "Failed to load cache usage stats" }));
       });
     return () => { active = false; };
   }, [period]);
+
+  const loading = res.period !== period;
+  const stats = res.stats;
+  const error = res.error;
 
   const totalInput = stats?.totalPromptTokens || 0;
   const totalCached = stats?.totalCachedTokens || 0;

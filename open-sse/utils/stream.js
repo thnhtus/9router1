@@ -122,7 +122,18 @@ export function createSSEStream(options = {}) {
   let totalContentLength = 0;
   let accumulatedContent = "";
   let accumulatedThinking = "";
+  let hasToolCalls = false;
   let ttftAt = null;
+
+  const markToolSignal = (obj) => {
+    if (hasToolCalls || !obj || typeof obj !== "object") return;
+    if (Array.isArray(obj.choices?.[0]?.delta?.tool_calls) && obj.choices[0].delta.tool_calls.length > 0) { hasToolCalls = true; return; }
+    if (obj.choices?.[0]?.finish_reason === "tool_calls") { hasToolCalls = true; return; }
+    if (obj.type === "content_block_start" && obj.content_block?.type === "tool_use") { hasToolCalls = true; return; }
+    if (obj.type === "message_delta" && obj.delta?.stop_reason === "tool_use") { hasToolCalls = true; return; }
+    if (obj.type === "response.output_item.added" && (obj.item?.type === "function_call" || obj.item?.type === "tool_call")) { hasToolCalls = true; return; }
+    if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) { hasToolCalls = true; }
+  };
   let sseLineCount = 0;
   let sseEmittedCount = 0;
   const eventTypeCounts = {};
@@ -181,7 +192,9 @@ export function createSSEStream(options = {}) {
     if (onStreamComplete) {
       onStreamComplete({
         content: accumulatedContent,
-        thinking: accumulatedThinking
+        thinking: accumulatedThinking,
+        hasToolCalls: hasToolCalls || seenToolCallIds.size > 0,
+        aborted: degenerationTripped,
       }, finalUsage, ttftAt);
     }
   };
@@ -254,6 +267,7 @@ export function createSSEStream(options = {}) {
             try {
               let parsed = JSON.parse(trimmed.slice(5).trim());
               collectMcpCalls(parsed, mcpSeen, mcpCalls);
+              markToolSignal(parsed);
 
               const idFixed = fixInvalidId(parsed);
 
@@ -406,6 +420,7 @@ export function createSSEStream(options = {}) {
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
         collectMcpCalls(parsed, mcpSeen, mcpCalls);
+        markToolSignal(parsed);
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;

@@ -140,3 +140,68 @@ export function filterToOpenAIFormat(body, opts = {}) {
   return body;
 }
 
+export function isOpenRouterCacheModel(model) {
+  if (!model || typeof model !== "string") return false;
+  const m = model.toLowerCase();
+  return m.startsWith("anthropic/") || m.includes("claude-") || m.startsWith("google/") || m.includes("gemini-");
+}
+
+function countOpenAIMarkers(body) {
+  let n = 0;
+  if (Array.isArray(body?.messages)) {
+    for (const m of body.messages) {
+      if (Array.isArray(m?.content)) {
+        for (const b of m.content) if (b?.cache_control) n++;
+      }
+    }
+  }
+  return n;
+}
+
+function markOpenAIMessageTail(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  if (typeof msg.content === "string" && msg.content.trim()) {
+    msg.content = [{ type: OPENAI_BLOCK.TEXT, text: msg.content, cache_control: { type: "ephemeral" } }];
+    return true;
+  }
+  if (Array.isArray(msg.content)) {
+    for (let i = msg.content.length - 1; i >= 0; i--) {
+      const b = msg.content[i];
+      if (b && typeof b === "object" && b.type === OPENAI_BLOCK.TEXT) {
+        b.cache_control = { type: "ephemeral" };
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Anchor cache_control on OpenAI-format bodies routed to OpenRouter Claude/Gemini models.
+ * Keeps <= 4 markers total and leaves tool messages untouched.
+ */
+export function anchorOpenRouterCache(body) {
+  if (!body || typeof body !== "object" || !Array.isArray(body.messages) || body.messages.length === 0) return body;
+  if (countOpenAIMarkers(body) >= 4) return body;
+
+  for (const m of body.messages) {
+    if (m?.role === ROLE.SYSTEM || m?.role === ROLE.DEVELOPER) {
+      if (countOpenAIMarkers(body) >= 4) return body;
+      if (Array.isArray(m.content) && m.content.some((b) => b?.cache_control)) continue;
+      markOpenAIMessageTail(m);
+    }
+  }
+
+  if (countOpenAIMarkers(body) >= 4) return body;
+
+  for (let i = body.messages.length - 1; i >= 0; i--) {
+    const m = body.messages[i];
+    if (m?.role === ROLE.ASSISTANT && !m.tool_calls) {
+      if (Array.isArray(m.content) && m.content.some((b) => b?.cache_control)) break;
+      if (markOpenAIMessageTail(m)) break;
+    }
+  }
+
+  return body;
+}
+

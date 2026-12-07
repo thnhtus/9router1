@@ -14,6 +14,8 @@ import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
 import { saveRequestDetail, appendRequestLog } from "@/lib/usageDb.js";
 import { recordCachedResponse } from "../../services/responseCache.js";
+import { canonicalizeUsage } from "../../utils/usageTracking.js";
+import { getPricingForModel, calculateCostFromTokens } from "../../providers/pricing.js";
 
 function textFromResponsesMessageItem(item) {
   if (!item?.content || !Array.isArray(item.content)) return "";
@@ -194,18 +196,33 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, customToolNames, toolNameMap, trackDone, appendLog, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason, tenantId }) {
   const contentType = providerResponse.headers.get("content-type") || "";
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider));
   if (!isSSE) return null; // not handled here
 
   trackDone();
 
-  const makeJsonResult = (payload) => {
+  const makeJsonResult = (payload, usageObj = null) => {
     const restored = restoreToolNames(payload, toolNameMap);
     const cacheHeaders = {};
     if (responseCacheKey) {
-      const stored = recordCachedResponse(responseCacheKey, { body: restored, status: 200 });
+      const canonical = canonicalizeUsage(usageObj || payload?.usage);
+      let savedCost = 0;
+      try {
+        const pricing = getPricingForModel(provider, model);
+        if (canonical && pricing) savedCost = calculateCostFromTokens(canonical, pricing);
+      } catch {}
+      const stored = recordCachedResponse(responseCacheKey, {
+        body: restored,
+        status: 200,
+        usage: canonical,
+        savedCost,
+        provider,
+        model,
+        sourceFormat,
+        tenantId,
+      });
       cacheHeaders["x-9router-cache"] = stored ? "miss" : "bypass";
       log?.debug?.("RESPONSE_CACHE", `${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
     } else if (responseCacheBypassReason && responseCacheBypassReason !== "disabled") {

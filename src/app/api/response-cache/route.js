@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { updateSettings } from "@/lib/localDb";
-import { getResponseCacheStats, clearResponseCache } from "open-sse/services/responseCache.js";
+import { getResponseCacheStatsAsync, clearResponseCacheAsync } from "open-sse/services/responseCache.js";
 import { applyResponseCacheSettings } from "open-sse/config/responseCacheConfig.js";
 
 export const dynamic = "force-dynamic";
@@ -9,7 +9,7 @@ const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
 
 export async function GET() {
   try {
-    return NextResponse.json(getResponseCacheStats(), { headers: NO_STORE_HEADERS });
+    return NextResponse.json(await getResponseCacheStatsAsync(), { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to get response cache stats:", error);
     return NextResponse.json({ error: "Failed to fetch response cache stats" }, { status: 500 });
@@ -21,17 +21,25 @@ export async function PATCH(request) {
     const body = await request.json();
     const patch = {};
 
-    if (body?.enabled !== undefined) {
-      if (typeof body.enabled !== "boolean") {
-        return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
+    for (const [inputKey, settingKey] of [
+      ["enabled", "responseCacheEnabled"],
+      ["streamEnabled", "responseCacheStreamEnabled"],
+      ["singleflightEnabled", "responseCacheSingleflightEnabled"],
+      ["l2Enabled", "responseCacheL2Enabled"],
+    ]) {
+      if (body?.[inputKey] !== undefined) {
+        if (typeof body[inputKey] !== "boolean") {
+          return NextResponse.json({ error: `${inputKey} must be a boolean` }, { status: 400 });
+        }
+        patch[settingKey] = body[inputKey];
       }
-      patch.responseCacheEnabled = body.enabled;
     }
 
     for (const [inputKey, settingKey] of [
       ["ttlMs", "responseCacheTtlMs"],
       ["maxEntries", "responseCacheMaxEntries"],
       ["maxBodyBytes", "responseCacheMaxBodyBytes"],
+      ["maxDiskBytes", "responseCacheMaxDiskBytes"],
     ]) {
       if (body?.[inputKey] !== undefined) {
         const val = Number(body[inputKey]);
@@ -42,12 +50,21 @@ export async function PATCH(request) {
       }
     }
 
+    if (body?.ignoreFields !== undefined) {
+      if (!Array.isArray(body.ignoreFields)) {
+        return NextResponse.json({ error: "ignoreFields must be an array of strings" }, { status: 400 });
+      }
+      patch.responseCacheIgnoreFields = body.ignoreFields
+        .map((s) => String(s || "").trim())
+        .filter(Boolean);
+    }
+
     if (Object.keys(patch).length > 0) {
       const updated = await updateSettings(patch);
       applyResponseCacheSettings(updated);
     }
 
-    return NextResponse.json(getResponseCacheStats(), { headers: NO_STORE_HEADERS });
+    return NextResponse.json(await getResponseCacheStatsAsync(), { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to update response cache settings:", error);
     return NextResponse.json({ error: "Failed to update response cache settings" }, { status: 500 });
@@ -56,8 +73,8 @@ export async function PATCH(request) {
 
 export async function DELETE() {
   try {
-    clearResponseCache();
-    return NextResponse.json({ cleared: true, ...getResponseCacheStats() }, { headers: NO_STORE_HEADERS });
+    await clearResponseCacheAsync();
+    return NextResponse.json({ cleared: true, ...(await getResponseCacheStatsAsync()) }, { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to clear response cache:", error);
     return NextResponse.json({ error: "Failed to clear response cache" }, { status: 500 });

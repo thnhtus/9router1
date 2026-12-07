@@ -3,6 +3,7 @@ import { translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+import { anchorOpenRouterCache, isOpenRouterCacheModel } from "../translator/formats/openai.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
@@ -43,10 +44,49 @@ import {
   buildResponseCacheKey,
   shouldBypassResponseCache,
   noteCacheBypass,
-  getCachedResponse,
+  getCachedResponseAsync,
   buildCachedJsonResponse,
+  buildCachedStreamResponse,
+  resolveCacheIdentity,
+  runWithSingleflight,
 } from "../services/responseCache.js";
+import { getResponseCachePolicy } from "../config/responseCacheConfig.js";
 import { SMART_SIGNAL } from "../services/systemoneRouter.js";
+
+const CAVEMAN_LOCK_KEY = "__9routerCavemanSessionLocks";
+const CAVEMAN_LOCK_MAX = 2000;
+const CAVEMAN_LOCK_TTL_MS = 60 * 60 * 1000;
+
+function getCavemanLockMap() {
+  if (!globalThis[CAVEMAN_LOCK_KEY]) globalThis[CAVEMAN_LOCK_KEY] = new Map();
+  return globalThis[CAVEMAN_LOCK_KEY];
+}
+
+export function clearCavemanSessionLocks() {
+  getCavemanLockMap().clear();
+}
+
+export function resolveSessionCaveman(sessionId, { enabled, level, lossySaverAllowed }) {
+  if (!enabled || !level) return false;
+  if (!sessionId || typeof sessionId !== "string") return Boolean(lossySaverAllowed);
+  const map = getCavemanLockMap();
+  const existing = map.get(sessionId);
+  const t = Date.now();
+  if (existing && (t - existing.updatedAt) <= CAVEMAN_LOCK_TTL_MS) {
+    map.delete(sessionId);
+    map.set(sessionId, { ...existing, updatedAt: t });
+    return existing.active;
+  }
+  const active = Boolean(lossySaverAllowed);
+  if (map.has(sessionId)) map.delete(sessionId);
+  while (map.size >= CAVEMAN_LOCK_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(sessionId, { active, updatedAt: t });
+  return active;
+}
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -331,8 +371,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   if (rtkStats?.hits?.length) xf.push(`RTK:${rtkStats.hits.length}`);
 
-  // Caveman: inject terse-style system prompt
-  if (tokenSaverEnabled && cavemanEnabled && cavemanLevel && lossySaverAllowed) {
+  // Caveman: inject terse-style system prompt (session-locked so Jev level shifts
+  // never flip Caveman on/off mid-session and bust KV prompt cache)
+  const applyCaveman = tokenSaverEnabled && resolveSessionCaveman(sessionSeed, {
+    enabled: cavemanEnabled,
+    level: cavemanLevel,
+    lossySaverAllowed,
+  });
+  if (applyCaveman) {
     injectCaveman(translatedBody, finalFormat, cavemanLevel);
     xf.push(`CAVEMAN:${cavemanLevel}`);
   }
@@ -366,6 +412,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let contextBudgetResult = null;
   if (contextBudgetEnabled !== false) {
     contextBudgetResult = applyContextBudget(translatedBody, {
+      sessionId: sessionSeed,
       budgetTokens: contextBudgetTokens,
       keepToolResults: contextBudgetKeepToolResults,
       foldCapChars: contextBudgetFoldCap,
@@ -428,7 +475,20 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Pin cache breakpoints to the final body — every saver above can reshape
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
-  if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
+  if (finalFormat === FORMATS.CLAUDE) {
+    anchorClaudeCache(translatedBody);
+  } else if (provider === "openrouter" && isOpenRouterCacheModel(upstreamModel || model)) {
+    anchorOpenRouterCache(translatedBody);
+  }
+
+  // Inject stable prompt_cache_key for OpenAI / Codex / Responses upstreams when absent
+  if (
+    sessionSeed &&
+    !translatedBody.prompt_cache_key &&
+    (provider === "openai" || provider === "codex" || finalFormat === FORMATS.OPENAI_RESPONSES)
+  ) {
+    translatedBody.prompt_cache_key = sessionSeed;
+  }
 
   const executor = getExecutor(provider);
   trackPendingRequest(model, provider, connectionId, true);
@@ -438,9 +498,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
-  // Response cache (opt-in, fail-open): identical non-streaming requests return a stored JSON body.
+  // Response cache (opt-in, fail-open): identical non-tool requests return stored JSON or SSE replay.
   const cacheBody = translatedBody || body;
-  const cacheBypass = shouldBypassResponseCache({ clientRequestedStreaming, body: cacheBody });
+  const cacheBypass = shouldBypassResponseCache({
+    clientRequestedStreaming,
+    body: cacheBody,
+    headers: clientRawRequest?.headers,
+  });
   if (cacheBypass.bypass) {
     noteCacheBypass(cacheBypass.reason);
     if (cacheBypass.reason !== "disabled") {
@@ -448,234 +512,271 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   }
   const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody });
+  const cacheTenantId = resolveCacheIdentity(credentials) || "anon";
   const cacheBypassReason = cacheBypass.bypass
     ? cacheBypass.reason
     : (!cacheKey ? noteCacheBypass("no_identity") : null);
   if (cacheKey) {
-    const cached = getCachedResponse(cacheKey);
+    const cached = await getCachedResponseAsync(cacheKey);
     if (cached) {
-      log?.info?.("RESPONSE_CACHE", `hit provider=${provider} model=${model}`);
-      if (log?.line) log.line(reqTag, "♻️", `CACHE HIT · ${provider}/${model}`);
-      trackPendingRequest(model, provider, connectionId, false);
-      appendRequestLog({ model, provider, connectionId, status: "200 CACHE_HIT" }).catch(() => { });
+      try {
+        const hitResponse = clientRequestedStreaming
+          ? buildCachedStreamResponse(cached, sourceFormat)
+          : buildCachedJsonResponse(cached);
+        log?.info?.("RESPONSE_CACHE", `hit layer=${cached.layer || "l1"} stream=${Boolean(clientRequestedStreaming)} provider=${provider} model=${model}`);
+        if (log?.line) log.line(reqTag, "♻️", `CACHE HIT (${(cached.layer || "l1").toUpperCase()}) · ${provider}/${model}`);
+        trackPendingRequest(model, provider, connectionId, false);
+        appendRequestLog({ model, provider, connectionId, status: "200 CACHE_HIT" }).catch(() => { });
+        saveRequestDetail(buildRequestDetail({
+          provider, model, connectionId,
+          latency: { ttft: 0, total: Date.now() - requestStartTime },
+          tokens: { prompt_tokens: 0, completion_tokens: 0 },
+          request: extractRequestConfig(body, stream),
+          providerRequest: translatedBody || null,
+          response: { success: true, thinking: null, usage: cached.usage || null, cached: true, layer: cached.layer || "l1" },
+          pxpipe: pxpipeSummary,
+          tokenSavers,
+          sessionId: sessionSeed,
+          status: "cached"
+        })).catch(() => { });
+        finishAgentRequest({ status: "completed" });
+        return { success: true, response: hitResponse };
+      } catch { /* fail-open to upstream on replay error */ }
+    }
+  }
+
+  const runUpstream = async () => {
+    const streamController = createStreamController({
+      onDisconnect: (reason) => {
+        trackPendingRequest(model, provider, connectionId, false);
+        if (onDisconnect) onDisconnect(reason);
+      },
+      onError: () => trackPendingRequest(model, provider, connectionId, false),
+      log, provider, model, reqTag
+    });
+
+    const proxyOptions = {
+      connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
+      connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
+      connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
+      vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
+      // Strict pools must never silently fall back to a direct connection —
+      // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
+      proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
+      strictProxy: credentials?.providerSpecificData?.strictProxy === true,
+    };
+
+    if (proxyOptions.vercelRelayUrl) {
+      const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
+      const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
+      log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | vercel-relay=${proxyOptions.vercelRelayUrl}`);
+    } else if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionProxyUrl) {
+      let maskedProxyUrl = proxyOptions.connectionProxyUrl;
+      try {
+        const parsed = new URL(proxyOptions.connectionProxyUrl);
+        const host = parsed.hostname || "";
+        const port = parsed.port ? `:${parsed.port}` : "";
+        const protocol = parsed.protocol || "http:";
+        maskedProxyUrl = `${protocol}//${host}${port}`;
+      } catch {
+        // Keep raw if URL parsing fails
+      }
+
+      const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
+      const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
+      log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl}`);
+    }
+
+    if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionNoProxy) {
+      const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
+      log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
+    }
+
+    // Execute request
+    let providerResponse, providerUrl, providerHeaders, finalBody;
+    // Most executors return their registry format. Cursor AgentService is an
+    // exception: it is decoded by the executor into OpenAI-compatible output.
+    let providerResponseFormat = targetFormat;
+    try {
+      const result = await executor.execute({
+        model,
+        body: translatedBody,
+        stream,
+        credentials,
+        providerSessionId: sessionSeed,
+        clientTool,
+        signal: streamController.signal,
+        log,
+        proxyOptions,
+        providerOverrides,
+      });
+      providerResponse = result.response;
+      providerUrl = result.url;
+      providerHeaders = result.headers;
+      finalBody = result.transformedBody;
+      providerResponseFormat = result.responseFormat || targetFormat;
+      const renamedToolNames = takeRenamedToolNames(translatedBody);
+      if (renamedToolNames?.size) {
+        toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);
+      }
+      reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+    } catch (error) {
+      trackPendingRequest(model, provider, connectionId, false, true);
+      finishAgentRequest({ status: error.name === "AbortError" ? "interrupted" : "failed", error: error.message || String(error) });
+      appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
       saveRequestDetail(buildRequestDetail({
         provider, model, connectionId,
         latency: { ttft: 0, total: Date.now() - requestStartTime },
         tokens: { prompt_tokens: 0, completion_tokens: 0 },
         request: extractRequestConfig(body, stream),
         providerRequest: translatedBody || null,
-        response: { success: true, thinking: null, usage: null, cached: true },
+        response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
         pxpipe: pxpipeSummary,
         tokenSavers,
         sessionId: sessionSeed,
-        status: "cached"
+        status: "error"
       })).catch(() => { });
-      finishAgentRequest({ status: "completed" });
-      return { success: true, response: buildCachedJsonResponse(cached) };
+
+      if (error.name === "AbortError") {
+        streamController.handleError(error);
+        return createErrorResult(499, "Request aborted");
+      }
+      const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
+      if (log?.errorLine) {
+        log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+      }
+      return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg), networkError: isNetworkError(error) };
     }
-  }
 
-  const streamController = createStreamController({
-    onDisconnect: (reason) => {
-      trackPendingRequest(model, provider, connectionId, false);
-      if (onDisconnect) onDisconnect(reason);
-    },
-    onError: () => trackPendingRequest(model, provider, connectionId, false),
-    log, provider, model, reqTag
-  });
+    // Handle 401/403 - try token refresh (skip for noAuth providers)
+    if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+      try {
+        const newCredentials = await refreshWithRetry(async () => {
+          const result = await executor.refreshCredentials(credentials, log);
+          if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
+            if (result.accessToken) credentials.accessToken = result.accessToken;
+            credentials.refreshToken = result.refreshToken;
+          }
+          return result;
+        }, 3, log);
+        if (newCredentials?.accessToken || newCredentials?.copilotToken) {
+          if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
+          Object.assign(credentials, newCredentials);
+          if (onCredentialsRefreshed) {
+            try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
+          }
+          try {
+            const retryResult = await executor.execute({
+              model,
+              body: translatedBody,
+              stream,
+              credentials,
+              providerSessionId: sessionSeed,
+              clientTool,
+              signal: streamController.signal,
+              log,
+              proxyOptions,
+              providerOverrides,
+            });
+            if (retryResult.response.ok) {
+              providerResponse = retryResult.response;
+              providerUrl = retryResult.url;
+              providerResponseFormat = retryResult.responseFormat || targetFormat;
+            }
+          } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
+        } else {
+          log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+        }
+      } catch (e) {
+        log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${e.message}`);
+      }
+    }
 
-  const proxyOptions = {
-    connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
-    connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
-    connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
-    vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
-    // Strict pools must never silently fall back to a direct connection —
-    // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-    proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
-    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
+    // Provider returned error
+    if (!providerResponse.ok) {
+      const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+      trackPendingRequest(model, provider, connectionId, false, true);
+      finishAgentRequest({ status: "failed", error: message || `HTTP ${statusCode}` });
+      appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
+      saveRequestDetail(buildRequestDetail({
+        provider, model, connectionId,
+        latency: { ttft: 0, total: Date.now() - requestStartTime },
+        tokens: { prompt_tokens: 0, completion_tokens: 0 },
+        request: extractRequestConfig(body, stream),
+        providerRequest: finalBody || translatedBody || null,
+        response: { error: message, status: statusCode, thinking: null },
+        pxpipe: pxpipeSummary,
+        tokenSavers,
+        sessionId: sessionSeed,
+        status: "error"
+      })).catch(() => { });
+
+      const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
+      if (log?.errorLine) {
+        const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
+        log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+      }
+      reqLogger.logError(new Error(message), finalBody || translatedBody);
+      return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+    }
+
+    const sharedCtx = { provider, model, sourceFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason, tenantId: cacheTenantId };
+    const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
+    const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
+
+    if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
+      if (result) { streamController.handleComplete(); return result; }
+    }
+
+    if (!stream) {
+      const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+      streamController.handleComplete();
+      return result;
+    }
+
+    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+    return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
   };
 
-  if (proxyOptions.vercelRelayUrl) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | vercel-relay=${proxyOptions.vercelRelayUrl}`);
-  } else if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionProxyUrl) {
-    let maskedProxyUrl = proxyOptions.connectionProxyUrl;
-    try {
-      const parsed = new URL(proxyOptions.connectionProxyUrl);
-      const host = parsed.hostname || "";
-      const port = parsed.port ? `:${parsed.port}` : "";
-      const protocol = parsed.protocol || "http:";
-      maskedProxyUrl = `${protocol}//${host}${port}`;
-    } catch {
-      // Keep raw if URL parsing fails
-    }
-
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl}`);
-  }
-
-  if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionNoProxy) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
-  }
-
-  // Execute request
-  let providerResponse, providerUrl, providerHeaders, finalBody;
-  // Most executors return their registry format. Cursor AgentService is an
-  // exception: it is decoded by the executor into OpenAI-compatible output.
-  let providerResponseFormat = targetFormat;
-  try {
-    const result = await executor.execute({
-      model,
-      body: translatedBody,
-      stream,
-      credentials,
-      providerSessionId: sessionSeed,
-      clientTool,
-      signal: streamController.signal,
-      log,
-      proxyOptions,
-      providerOverrides,
-    });
-    providerResponse = result.response;
-    providerUrl = result.url;
-    providerHeaders = result.headers;
-    finalBody = result.transformedBody;
-    providerResponseFormat = result.responseFormat || targetFormat;
-    const renamedToolNames = takeRenamedToolNames(translatedBody);
-    if (renamedToolNames?.size) {
-      toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);
-    }
-    reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
-  } catch (error) {
-    trackPendingRequest(model, provider, connectionId, false, true);
-    finishAgentRequest({ status: error.name === "AbortError" ? "interrupted" : "failed", error: error.message || String(error) });
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
-    saveRequestDetail(buildRequestDetail({
-      provider, model, connectionId,
-      latency: { ttft: 0, total: Date.now() - requestStartTime },
-      tokens: { prompt_tokens: 0, completion_tokens: 0 },
-      request: extractRequestConfig(body, stream),
-      providerRequest: translatedBody || null,
-      response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
-      pxpipe: pxpipeSummary,
-      tokenSavers,
-      sessionId: sessionSeed,
-      status: "error"
-    })).catch(() => { });
-
-    if (error.name === "AbortError") {
-      streamController.handleError(error);
-      return createErrorResult(499, "Request aborted");
-    }
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
-    if (log?.errorLine) {
-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
-    }
-    return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg), networkError: isNetworkError(error) };
-  }
-
-  // Handle 401/403 - try token refresh (skip for noAuth providers)
-  if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
-    try {
-      // Mutate credentials after each successful refresh: rotating refresh_token
-      // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
-      // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
-      // invalid_grant → auth_failed retryable=false.
-      const newCredentials = await refreshWithRetry(async () => {
-        const result = await executor.refreshCredentials(credentials, log);
-        if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
-          if (result.accessToken) credentials.accessToken = result.accessToken;
-          credentials.refreshToken = result.refreshToken;
-        }
-        return result;
-      }, 3, log);
-      if (newCredentials?.accessToken || newCredentials?.copilotToken) {
-        if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
-        Object.assign(credentials, newCredentials);
-        if (onCredentialsRefreshed) {
-          try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
-        }
-        try {
-          const retryResult = await executor.execute({
-            model,
-            body: translatedBody,
-            stream,
-            credentials,
-            providerSessionId: sessionSeed,
-            clientTool,
-            signal: streamController.signal,
-            log,
-            proxyOptions,
-            providerOverrides,
-          });
-          if (retryResult.response.ok) {
-            providerResponse = retryResult.response;
-            providerUrl = retryResult.url;
-            providerResponseFormat = retryResult.responseFormat || targetFormat;
-          }
-        } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
-      } else {
-        log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+  if (!clientRequestedStreaming && cacheKey && getResponseCachePolicy().singleflightEnabled) {
+    const sf = await runWithSingleflight(cacheKey, async () => {
+      const outcome = await runUpstream();
+      if (!outcome?.success || !outcome?.response) return { ok: false, outcome };
+      try {
+        const cloned = outcome.response.clone();
+        const parsedBody = await cloned.json();
+        return {
+          ok: true,
+          outcome,
+          body: parsedBody,
+          status: outcome.response.status || 200,
+          usage: parsedBody?.usage || null,
+          savedCost: 0,
+          createdAt: Date.now(),
+        };
+      } catch {
+        return { ok: false, outcome };
       }
-    } catch (e) {
-      log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${e.message}`);
+    });
+    if (sf.shared && sf.result?.ok) {
+      trackPendingRequest(model, provider, connectionId, false);
+      appendRequestLog({ model, provider, connectionId, status: "200 CACHE_HIT" }).catch(() => { });
+      finishAgentRequest({ status: "completed" });
+      return {
+        success: true,
+        response: buildCachedJsonResponse({
+          body: sf.result.body,
+          status: sf.result.status,
+          createdAt: sf.result.createdAt,
+          layer: "l1",
+        }),
+      };
     }
+    if (sf.result?.outcome) return sf.result.outcome;
   }
 
-  // Provider returned error
-  if (!providerResponse.ok) {
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
-    trackPendingRequest(model, provider, connectionId, false, true);
-    finishAgentRequest({ status: "failed", error: message || `HTTP ${statusCode}` });
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-    saveRequestDetail(buildRequestDetail({
-      provider, model, connectionId,
-      latency: { ttft: 0, total: Date.now() - requestStartTime },
-      tokens: { prompt_tokens: 0, completion_tokens: 0 },
-      request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
-      response: { error: message, status: statusCode, thinking: null },
-      pxpipe: pxpipeSummary,
-      tokenSavers,
-      sessionId: sessionSeed,
-      status: "error"
-    })).catch(() => { });
-
-    const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
-    if (log?.errorLine) {
-      const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
-    }
-    reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
-  }
-
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason };
-  const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-  const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
-
-  // Provider forced streaming but client wants JSON. The Responses wire always
-  // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
-  // non-stream OpenAI/native client behind a Responses upstream must also take
-  // this path — handleForcedSSEToJson returns null when the body is not SSE.
-  if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
-    if (result) { streamController.handleComplete(); return result; }
-  }
-
-  // True non-streaming response
-  if (!stream) {
-    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
-    streamController.handleComplete();
-    return result;
-  }
-
-  // Streaming response
-  const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
-  return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+  return runUpstream();
 }
 
 export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {
