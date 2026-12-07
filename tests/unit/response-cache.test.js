@@ -10,6 +10,12 @@ import {
   clearResponseCache,
   buildCachedJsonResponse,
 } from "../../open-sse/services/responseCache.js";
+import {
+  setResponseCacheOverride,
+  clearResponseCacheOverride,
+  applyResponseCacheSettings,
+  getResponseCachePolicy,
+} from "../../open-sse/config/responseCacheConfig.js";
 
 const ENV_KEYS = [
   "RESPONSE_CACHE_ENABLED",
@@ -35,6 +41,7 @@ afterEach(() => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
+  clearResponseCacheOverride();
   clearResponseCache();
 });
 
@@ -193,5 +200,40 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
     process.env.RESPONSE_CACHE_ENABLED = "false";
     expect(getCachedResponse("k1")).toBeNull();
     expect(recordCachedResponse("k2", { body: okBody })).toBe(false);
+  });
+
+  it("tracks totalBytes, hitRate, and supports runtime overrides over env vars", () => {
+    process.env.RESPONSE_CACHE_ENABLED = "false";
+    expect(getResponseCachePolicy().enabled).toBe(false);
+
+    applyResponseCacheSettings({
+      responseCacheEnabled: true,
+      responseCacheTtlMs: 15000,
+      responseCacheMaxEntries: 10,
+      responseCacheMaxBodyBytes: 8192,
+    });
+    expect(getResponseCachePolicy()).toEqual({
+      enabled: true,
+      ttlMs: 15000,
+      maxEntries: 10,
+      maxBodyBytes: 8192,
+    });
+
+    expect(recordCachedResponse("k-rt", { body: okBody })).toBe(true);
+    expect(getCachedResponse("k-rt")?.body).toEqual(okBody);
+    expect(getCachedResponse("k-miss")).toBeNull();
+
+    const stats = getResponseCacheStats();
+    expect(stats.totalBytes).toBeGreaterThan(0);
+    expect(stats.hitRate).toBeCloseTo(0.5, 5);
+
+    clearResponseCache();
+    expect(getResponseCacheStats().totalBytes).toBe(0);
+    expect(getResponseCacheStats().hitRate).toBe(0);
+
+    setResponseCacheOverride({ enabled: false });
+    expect(getResponseCachePolicy().enabled).toBe(false);
+    clearResponseCacheOverride();
+    expect(getResponseCachePolicy().enabled).toBe(false);
   });
 });

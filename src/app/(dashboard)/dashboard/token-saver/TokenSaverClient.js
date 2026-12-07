@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
+import ResponseCacheCard from "../usage/components/ResponseCacheCard";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { getCurrentLocale, onLocaleChange } from "@/i18n/runtime";
 import {
@@ -922,6 +923,8 @@ export default function TokenSaverClient() {
         </div>
         )}
       </Card>
+
+      <ResponseCacheCard showUsageLink />
 
       <Modal
         isOpen={showHeadroomInstallModal}

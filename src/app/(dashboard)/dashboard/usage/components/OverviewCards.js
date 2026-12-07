@@ -7,10 +7,16 @@ const fmt = (n) => new Intl.NumberFormat().format(n || 0);
 const fmtCost = (n) => `$${(n || 0).toFixed(2)}`;
 
 export default function OverviewCards({ stats }) {
+  const promptTotal = stats.totalPromptTokens || 0;
+  const cachedTotal = stats.totalCachedTokens || 0;
+  const cacheCreateTotal = stats.totalCacheCreationTokens || 0;
+  const hitRate = promptTotal > 0 ? (cachedTotal / promptTotal) * 100 : 0;
+  const cacheNote = `${hitRate.toFixed(1)}% of input${cacheCreateTotal > 0 ? ` · +${fmt(cacheCreateTotal)} write` : ""}`;
+
   const items = [
     { label: "Total Requests", value: fmt(stats.totalRequests) },
     { label: "Total Input Tokens", value: fmt(stats.totalPromptTokens), tone: "text-primary" },
-    { label: "Cached Tokens", value: fmt(stats.totalCachedTokens), tone: "text-info" },
+    { label: "Cached Tokens", value: fmt(stats.totalCachedTokens), tone: "text-info", note: cacheNote },
     { label: "Output Tokens", value: fmt(stats.totalCompletionTokens), tone: "text-success" },
     { label: "Est. Cost", value: `~${fmtCost(stats.totalCost)}`, tone: "text-warning", note: "Estimated, not actual billing" },
   ];

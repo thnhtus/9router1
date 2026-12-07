@@ -10,5 +10,12 @@ export async function register() {
 
     const { startModelCatalogSync } = await import("@/lib/modelCatalog/sync.js");
     startModelCatalogSync();
+
+    try {
+      const { getSettings } = await import("@/lib/localDb");
+      const { applyResponseCacheSettings } = await import("open-sse/config/responseCacheConfig.js");
+      const settings = await getSettings();
+      applyResponseCacheSettings(settings);
+    } catch {}
   }
 }

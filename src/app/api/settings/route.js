@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSettings, updateSettings } from "@/lib/localDb";
 import { applyOutboundProxyEnv } from "@/lib/network/outboundProxy";
+import { applyResponseCacheSettings } from "open-sse/config/responseCacheConfig.js";
 import { resetComboRotation } from "open-sse/services/combo.js";
 import bcrypt from "bcryptjs";
 
@@ -85,6 +86,15 @@ export async function PATCH(request) {
       Object.prototype.hasOwnProperty.call(body, "outboundNoProxy")
     ) {
       applyOutboundProxyEnv(settings);
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(body, "responseCacheEnabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheTtlMs") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheMaxEntries") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheMaxBodyBytes")
+    ) {
+      applyResponseCacheSettings(settings);
     }
 
     // Invalidate combo rotation state when strategy settings change

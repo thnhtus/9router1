@@ -12,6 +12,7 @@ const TOP = 30;
 const fmtDay = d3.timeFormat("%a, %b %-d, %Y");
 const VIEW = {
   tokens: { label: "Tokens", fmt: fmtCompact, full: (n) => `${d3.format(",")(n)} tokens`, color: "var(--chart-1)" },
+  cachedTokens: { label: "Cached", fmt: fmtCompact, full: (n) => `${d3.format(",")(n)} cached tokens`, color: "var(--chart-2)" },
   requests: { label: "Requests", fmt: d3.format(","), full: (n) => `${d3.format(",")(n)} requests`, color: "var(--chart-3)" },
   cost: { label: "Cost", fmt: (n) => `$${(n || 0).toFixed(n >= 1 ? 2 : 4)}`, full: (n) => `$${(n || 0).toFixed(n >= 1 ? 2 : 4)}`, color: "var(--chart-4)" },
 };
@@ -109,7 +110,10 @@ export default function UsageCalendar() {
                 <div className="mt-0.5 flex gap-2 text-[10px] tabular-nums text-muted-foreground">
                   <span className="text-primary">In {d3.format(",")(hover.promptTokens || 0)}</span>
                   <span className="text-success">Out {d3.format(",")(hover.completionTokens || 0)}</span>
-                  <span>Cache {d3.format(",")(hover.cachedTokens || 0)}</span>
+                  <span>
+                    Cache {d3.format(",")(hover.cachedTokens || 0)}
+                    {hover.promptTokens > 0 ? ` (${Math.round(((hover.cachedTokens || 0) / hover.promptTokens) * 100)}%)` : ""}
+                  </span>
                 </div>
               </div>
             )}

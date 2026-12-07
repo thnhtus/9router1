@@ -1,5 +1,5 @@
 import { BaseExecutor } from "./base.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, selectAnthropicBeta, mergeAnthropicBeta } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
@@ -102,6 +102,14 @@ export class DefaultExecutor extends BaseExecutor {
       // quirk: some openai-compatible providers reject Anthropic's client_metadata field
       if (this.config.quirks?.dropClientMetadata) {
         delete transformed.client_metadata;
+      }
+      // Kado: commercial API keys require a stable, non-PII safety_identifier
+      // (SHA-256 hash of the end-user/account id, <=128 chars, not rotated per session).
+      if (this.provider === "kado" && transformed.safety_identifier == null) {
+        const seed = credentials?.apiKey || credentials?.accessToken || "";
+        if (seed) {
+          transformed.safety_identifier = createHash("sha256").update(seed).digest("hex");
+        }
       }
       stripUnsupportedParams(this.provider, model, transformed);
     }

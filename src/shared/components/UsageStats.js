@@ -73,9 +73,24 @@ function RecentRequests({ requests = [] }) {
                       {r.seat && <div className="truncate text-[10px] text-muted-foreground">{r.seat}</div>}
                     </td>
                     <td className="py-1.5 text-right whitespace-nowrap tabular-nums">
-                      <span className="font-semibold text-primary">{fmt(r.promptTokens)}</span>
-                      <span className="text-muted-foreground"> / </span>
-                      <span className="font-semibold text-success">{fmt(r.completionTokens)}</span>
+                      <div>
+                        <span className="font-semibold text-primary">{fmt(r.promptTokens)}</span>
+                        <span className="text-muted-foreground"> / </span>
+                        <span className="font-semibold text-success">{fmt(r.completionTokens)}</span>
+                      </div>
+                      {(r.cachedTokens > 0 || r.cacheCreationTokens > 0) && (
+                        <div
+                          className="text-[10px] text-info tabular-nums"
+                          title={`Cache Read: ${fmt(r.cachedTokens)}${r.cacheCreationTokens > 0 ? ` · Cache Write: ${fmt(r.cacheCreationTokens)}` : ""}`}
+                        >
+                          {r.cachedTokens > 0 && (
+                            <>↻ {fmt(r.cachedTokens)}{r.promptTokens > 0 ? ` (${Math.round((r.cachedTokens / r.promptTokens) * 100)}%)` : ""}</>
+                          )}
+                          {r.cacheCreationTokens > 0 && (
+                            <>{r.cachedTokens > 0 ? " · " : ""}+{fmt(r.cacheCreationTokens)}</>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-1.5 text-right text-muted-foreground whitespace-nowrap"><TimeAgo timestamp={r.timestamp} /></td>
                   </tr>

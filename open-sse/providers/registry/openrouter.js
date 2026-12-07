@@ -73,5 +73,7 @@ export default {
     headers: {"HTTP-Referer":"https://endpoint-proxy.local","X-Title":"Endpoint Proxy"},
   },
   modelsFetcher: { url: "https://openrouter.ai/api/v1/models", type: "openrouter-free" },
+  usage: { url: "https://openrouter.ai/api/v1/key" },
+  features: { usage: true, usageApikey: true },
   passthroughModels: true,
 };

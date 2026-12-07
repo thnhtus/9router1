@@ -798,6 +798,23 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "openrouter":
+        // OpenRouter key API: quotas already carry remainingPercentage (bar derived
+        // from remaining/total by calculatePercentage). Forward absolute used/total
+        // like Codex/Kiro — remainingPercentage is honored if present.
+        if (data.quotas) {
+          Object.entries(data.quotas).forEach(([name, quota]) => {
+            normalizedQuotas.push({
+              name,
+              used: quota.used || 0,
+              total: quota.total || 0,
+              resetAt: quota.resetAt || null,
+              remainingPercentage: quota.remainingPercentage,
+            });
+          });
+        }
+        break;
+
       default:
         // Generic fallback for unknown providers
         if (data.quotas) {

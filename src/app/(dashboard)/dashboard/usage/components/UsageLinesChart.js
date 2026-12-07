@@ -11,6 +11,7 @@ import { fmtCompact, useWidth } from "./RankBars";
 
 const VIEW = {
   tokens: { label: "Tokens", fmt: fmtCompact },
+  cached: { label: "Cached", fmt: fmtCompact },
   requests: { label: "Requests", fmt: d3.format(",") },
   cost: { label: "Cost", fmt: (n) => `$${(n || 0).toFixed(n >= 1 ? 2 : 4)}` },
 };
@@ -102,9 +103,9 @@ function Lines({ data, mode, dim }) {
 
 Lines.propTypes = { data: PropTypes.array.isRequired, mode: PropTypes.string.isRequired, dim: PropTypes.string.isRequired };
 
-export default function UsageLinesChart({ period = "7d", dim = "model", title = "Usage by Model" }) {
+export default function UsageLinesChart({ period = "7d", dim = "model", title = "Usage by Model", defaultMode = "tokens" }) {
   const [res, setRes] = useState({ period: null, data: [], ok: true });
-  const [mode, setMode] = useState("tokens");
+  const [mode, setMode] = useState(defaultMode);
 
   useEffect(() => {
     let alive = true;
@@ -131,4 +132,5 @@ UsageLinesChart.propTypes = {
   period: PropTypes.string,
   dim: PropTypes.oneOf(["model", "account", "apiKey", "endpoint", "agent"]),
   title: PropTypes.string,
+  defaultMode: PropTypes.oneOf(["tokens", "cached", "requests", "cost"]),
 };

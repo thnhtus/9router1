@@ -25,7 +25,7 @@ const LABEL_W = 148;
 const VALUE_W = 52;
 
 // Horizontal ranked bars; labels sit in their own column so long ids never collide with bars.
-function Bars({ rows }) {
+function Bars({ rows, fill = "var(--chart-1)" }) {
   const box = useRef(null);
   const width = useWidth(box);
   const max = d3.max(rows, (r) => r.v) || 1;
@@ -41,7 +41,7 @@ function Bars({ rows }) {
               {r.name.length > 22 ? `${r.name.slice(0, 21)}…` : r.name}
             </text>
             <rect x={LABEL_W} y={6} width={width - LABEL_W - VALUE_W} height={ROW - 12} rx={3} className="fill-muted" />
-            <rect x={LABEL_W} y={6} width={Math.max(2, x(r.v))} height={ROW - 12} rx={3} fill="var(--chart-1)" fillOpacity={i === 0 ? 1 : 0.7} />
+            <rect x={LABEL_W} y={6} width={Math.max(2, x(r.v))} height={ROW - 12} rx={3} fill={fill} fillOpacity={i === 0 ? 1 : 0.7} />
             <text x={width} y={ROW / 2} dy="0.35em" textAnchor="end" fontSize={12} className="fill-muted-foreground tabular-nums">{r.label}</text>
           </g>
         ))}
@@ -50,23 +50,29 @@ function Bars({ rows }) {
   );
 }
 
-Bars.propTypes = { rows: PropTypes.array.isRequired };
+Bars.propTypes = { rows: PropTypes.array.isRequired, fill: PropTypes.string };
 
-const MODES = [{ value: "tokens", label: "Tokens" }, { value: "requests", label: "Requests" }];
+const MODES = [
+  { value: "tokens", label: "Tokens" },
+  { value: "cached", label: "Cached" },
+  { value: "requests", label: "Requests" },
+];
 
 // Card wrapper shared by ProviderBarChart and TopModelsChart.
 export default function RankCard({ title, items, empty, limit }) {
   const [mode, setMode] = useState("tokens");
+  const hasCached = items.some((d) => d.cached !== undefined);
+  const visibleModes = hasCached ? MODES : MODES.filter((m) => m.value !== "cached");
   const rows = items
-    .map((d) => ({ name: d.name, v: d[mode] }))
+    .map((d) => ({ name: d.name, v: d[mode] || 0 }))
     .filter((d) => d.v > 0)
     .sort((a, b) => b.v - a.v)
     .slice(0, limit)
-    .map((d) => ({ ...d, label: mode === "tokens" ? fmtCompact(d.v) : d3.format(",")(d.v) }));
+    .map((d) => ({ ...d, label: mode === "requests" ? d3.format(",")(d.v) : fmtCompact(d.v) }));
 
   return (
-    <Card title={title} padding="sm" className="min-w-0" action={<SegmentedControl size="sm" value={mode} onChange={setMode} options={MODES} />}>
-      {rows.length ? <Bars rows={rows} /> : <p className="py-10 text-center text-sm text-muted-foreground">{empty}</p>}
+    <Card title={title} padding="sm" className="min-w-0" action={<SegmentedControl size="sm" value={mode} onChange={setMode} options={visibleModes} />}>
+      {rows.length ? <Bars rows={rows} fill={mode === "cached" ? "var(--chart-2)" : "var(--chart-1)"} /> : <p className="py-10 text-center text-sm text-muted-foreground">{empty}</p>}
     </Card>
   );
 }

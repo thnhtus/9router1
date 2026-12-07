@@ -1,8 +1,17 @@
 import crypto from "crypto";
 import { getResponseCachePolicy } from "../config/responseCacheConfig.js";
 
-const store = new Map(); // key -> { body, status, headers, createdAt, expiresAt, bytes }
-let stats = { hits: 0, misses: 0, bypasses: 0, evictions: 0 };
+const STATE_KEY = "__9routerResponseCacheState";
+
+function getState() {
+  if (!globalThis[STATE_KEY]) {
+    globalThis[STATE_KEY] = {
+      store: new Map(), // key -> { body, status, headers, createdAt, expiresAt, bytes }
+      stats: { hits: 0, misses: 0, bypasses: 0, evictions: 0 },
+    };
+  }
+  return globalThis[STATE_KEY];
+}
 
 function now() { return Date.now(); }
 
@@ -131,6 +140,7 @@ export function shouldBypassResponseCache({ clientRequestedStreaming, body }) {
 }
 
 function prune(policy) {
+  const { store, stats } = getState();
   const t = now();
   for (const [k, v] of store) {
     if (v.expiresAt <= t) { store.delete(k); stats.evictions++; }
@@ -143,6 +153,7 @@ function prune(policy) {
 }
 
 export function getCachedResponse(key) {
+  const { store, stats } = getState();
   try {
     const policy = getResponseCachePolicy();
     if (!policy.enabled || !key) return null;
@@ -161,6 +172,7 @@ export function getCachedResponse(key) {
 
 export function recordCachedResponse(key, { body, status = 200, headers = {} }) {
   try {
+    const { store } = getState();
     const policy = getResponseCachePolicy();
     if (!policy.enabled || !key) return false;
     if (!body || typeof body !== "object") return false;
@@ -187,18 +199,33 @@ export function recordCachedResponse(key, { body, status = 200, headers = {} }) 
 }
 
 export function noteCacheBypass(reason) {
-  try { stats.bypasses++; } catch { /* noop */ }
+  try { getState().stats.bypasses++; } catch { /* noop */ }
   return reason;
 }
 
 export function getResponseCacheStats() {
+  const { store, stats } = getState();
   const policy = getResponseCachePolicy();
-  return { ...stats, size: store.size, enabled: policy.enabled, ttlMs: policy.ttlMs, maxEntries: policy.maxEntries, maxBodyBytes: policy.maxBodyBytes };
+  let totalBytes = 0;
+  for (const v of store.values()) totalBytes += v?.bytes || 0;
+  const lookUps = stats.hits + stats.misses;
+  const hitRate = lookUps > 0 ? stats.hits / lookUps : 0;
+  return {
+    ...stats,
+    size: store.size,
+    totalBytes,
+    hitRate,
+    enabled: policy.enabled,
+    ttlMs: policy.ttlMs,
+    maxEntries: policy.maxEntries,
+    maxBodyBytes: policy.maxBodyBytes,
+  };
 }
 
 export function clearResponseCache() {
-  store.clear();
-  stats = { hits: 0, misses: 0, bypasses: 0, evictions: 0 };
+  const state = getState();
+  state.store.clear();
+  state.stats = { hits: 0, misses: 0, bypasses: 0, evictions: 0 };
 }
 
 export function buildCachedJsonResponse(cached) {
