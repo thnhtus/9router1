@@ -313,12 +313,23 @@ function firstErrorLineHash(text) {
 /**
  * Extract normalized tool calls & tool results from OpenAI, Claude, or Responses bodies.
  */
+function extractToolAction(args) {
+  const obj = typeof args === "string" ? safeJsonParse(args) : args;
+  if (!obj || typeof obj !== "object") return "";
+  for (const k of ["pattern", "query", "q", "url", "command", "cmd", "glob", "regex"]) {
+    if (typeof obj[k] === "string" && obj[k].trim()) {
+      return redactShellPreview(obj[k]).slice(0, 100);
+    }
+  }
+  return "";
+}
+
 function extractTurnTrace(body) {
-  const callById = new Map(); // callId -> { name, target }
+  const callById = new Map(); // callId -> { name, target, mutating, action }
   const toolCalls = []; // { toolName, target, mutating }
   const mutatingFiles = [];
   const shellDangers = [];
-  const results = []; // chronological list of { toolName, target, isError, errorHash, snippet }
+  const results = []; // chronological list of { callId, toolName, mutating, target, action, isError, errorHash, snippet }
   const messageCount =
     (Array.isArray(body?.messages) ? body.messages.length : 0) +
     (Array.isArray(body?.input) ? body.input.length : 0);
@@ -328,11 +339,13 @@ function extractTurnTrace(body) {
     const lower = name.toLowerCase();
     let target = extractTargetPath(rawArgs);
     let mutating = MUTATING_TOOLS.has(lower);
+    let action = "";
 
     if (SHELL_TOOLS.has(lower)) {
       const cmd = extractShellCommand(rawArgs);
       if (cmd) {
         const preview = redactShellPreview(cmd);
+        action = preview;
         for (const rule of DANGEROUS_SHELL_RULES) {
           if (rule.pattern.test(cmd)) {
             shellDangers.push({
@@ -350,11 +363,29 @@ function extractTurnTrace(body) {
           if (!target) target = shellTargets[0];
         }
       }
+    } else {
+      action = extractToolAction(rawArgs);
     }
 
-    if (callId) callById.set(callId, { name, target });
+    if (callId) callById.set(callId, { name, target, mutating, action });
     if (name) toolCalls.push({ toolName: name, target, mutating });
     if (mutating && target && !SHELL_TOOLS.has(lower)) mutatingFiles.push(target);
+  };
+
+  const recordToolResult = (callId, fallbackName, rawContent, explicitError) => {
+    const meta = callById.get(callId) || { name: fallbackName || "tool", target: "", mutating: false, action: "" };
+    const text = extractTextContent(rawContent);
+    const isErr = explicitError === true || looksLikeErrorText(text);
+    results.push({
+      callId: callId ? String(callId).slice(-12) : "",
+      toolName: meta.name || "tool",
+      mutating: Boolean(meta.mutating),
+      target: meta.target || "",
+      action: meta.action || "",
+      isError: isErr,
+      errorHash: isErr ? firstErrorLineHash(text) : "",
+      snippet: extractFirstLine(text),
+    });
   };
 
   if (Array.isArray(body?.messages)) {
@@ -371,16 +402,7 @@ function extractTurnTrace(body) {
 
       // OpenAI role: "tool" result
       if (msg.role === ROLE.TOOL) {
-        const meta = callById.get(msg.tool_call_id) || { name: String(msg.name || "tool"), target: "" };
-        const text = extractTextContent(msg.content);
-        const isErr = msg.is_error === true || looksLikeErrorText(text);
-        results.push({
-          toolName: meta.name || "tool",
-          target: meta.target || "",
-          isError: isErr,
-          errorHash: isErr ? firstErrorLineHash(text) : "",
-          snippet: extractFirstLine(text),
-        });
+        recordToolResult(msg.tool_call_id, String(msg.name || "tool"), msg.content, msg.is_error);
       }
 
       // Claude content blocks (tool_use / tool_result)
@@ -390,16 +412,7 @@ function extractTurnTrace(body) {
           if (block.type === CLAUDE_BLOCK.TOOL_USE) {
             recordToolCall(block.id, block.name, block.input);
           } else if (block.type === CLAUDE_BLOCK.TOOL_RESULT) {
-            const meta = callById.get(block.tool_use_id) || { name: "tool", target: "" };
-            const text = extractTextContent(block.content);
-            const isErr = block.is_error === true || looksLikeErrorText(text);
-            results.push({
-              toolName: meta.name || "tool",
-              target: meta.target || "",
-              isError: isErr,
-              errorHash: isErr ? firstErrorLineHash(text) : "",
-              snippet: extractFirstLine(text),
-            });
+            recordToolResult(block.tool_use_id, "tool", block.content, block.is_error);
           }
         }
       }
@@ -413,16 +426,7 @@ function extractTurnTrace(body) {
       if (item.type === RESPONSES_ITEM.FUNCTION_CALL || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
         recordToolCall(item.call_id, item.name, item.arguments ?? item.input);
       } else if (item.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
-        const meta = callById.get(item.call_id) || { name: "tool", target: "" };
-        const text = extractTextContent(item.output);
-        const isErr = item.is_error === true || looksLikeErrorText(text);
-        results.push({
-          toolName: meta.name || "tool",
-          target: meta.target || "",
-          isError: isErr,
-          errorHash: isErr ? firstErrorLineHash(text) : "",
-          snippet: extractFirstLine(text),
-        });
+        recordToolResult(item.call_id, "tool", item.output, item.is_error);
       }
     }
   }
@@ -648,9 +652,13 @@ export function recordAndEmitDelegationRedFlags(context = {}, body, config = {})
       emittedCount: emitted.length,
       dedupedCount: Math.max(0, alerts.length - emitted.length),
       recentTrace: results.slice(-15).map((r) => ({
+        callId: r.callId || null,
         toolName: r.toolName,
+        mutating: Boolean(r.mutating),
         target: r.target || null,
+        action: r.action || null,
         isError: Boolean(r.isError),
+        errorHash: r.errorHash || null,
         snippet: r.snippet || null,
       })),
       interventions: null,

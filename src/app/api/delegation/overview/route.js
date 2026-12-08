@@ -78,6 +78,7 @@ function sanitizeScanItem(item) {
       ? item.recentTrace.map((t) => ({
           ...t,
           target: t.target ? redactDelegationText(t.target) : null,
+          action: t.action ? redactDelegationText(t.action) : null,
           snippet: t.snippet ? redactDelegationText(t.snippet) : null,
         }))
       : [],

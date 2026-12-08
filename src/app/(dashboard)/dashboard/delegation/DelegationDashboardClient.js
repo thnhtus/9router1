@@ -293,21 +293,22 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
           </div>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[54rem] table-fixed text-sm">
+          <table className="w-full min-w-[64rem] table-fixed text-sm">
             <thead className="bg-card">
               <tr className="border-b">
-                <th className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Time</th>
+                <th className="w-[10.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Time</th>
                 <th className="w-[6.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
                 <th className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Session / Model</th>
-                <th className="w-[13rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trace Activity</th>
+                <th className="w-[12rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trace Activity</th>
+                <th className="w-[11.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Top Tools</th>
                 <th className="w-[12rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Files / Alerts</th>
-                <th className="w-[6rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground">Action</th>
+                <th className="w-[7rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground">Action</th>
               </tr>
             </thead>
             <tbody>
               {filteredScans.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-5 py-6 text-center text-muted-foreground">
+                  <td colSpan={7} className="px-5 py-6 text-center text-muted-foreground">
                     No matching proxy scans recorded in this server session yet.
                   </td>
                 </tr>
@@ -326,10 +327,36 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                   </td>
                   <td className="px-5 py-2.5">
                     <p className="truncate font-mono text-xs text-foreground">{s.model || "—"}</p>
-                    <p className="truncate font-mono text-[11px] text-muted-foreground">{s.sessionKey}</p>
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      {s.rig || s.seat ? `${s.rig || "—"}/${s.seat || "—"}` : s.sessionKey}
+                      {s.modelAgentRunId ? ` · ${s.modelAgentRunId.slice(-8)}` : ""}
+                    </p>
                   </td>
                   <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">
-                    {s.messageCount} msgs · {s.toolCallCount} tools · {s.errorResultCount} errs
+                    <span>{s.messageCount} msgs · {s.toolCallCount} tools · {s.errorResultCount} errs</span>
+                    {s.maxErrorStreak > 0 && (
+                      <div className="mt-1">
+                        <Badge variant={s.maxErrorStreak >= (s.loopThreshold || 3) ? "error" : "warning"}>
+                          streak {s.maxErrorStreak}/{s.loopThreshold || 3}
+                        </Badge>
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-5 py-2.5 text-xs">
+                    {s.toolsUsed?.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {s.toolsUsed.slice(0, 3).map((tu) => (
+                          <span
+                            key={tu.name}
+                            className="inline-flex items-center rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                          >
+                            {tu.name}×{tu.count}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
                   </td>
                   <td className="px-5 py-2.5 text-xs">
                     {s.alerts?.length > 0 || s.interventions?.nudged || s.interventions?.escalated ? (
@@ -807,26 +834,55 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                 <p className="rounded-md border p-3 text-muted-foreground">No tool results in this request payload.</p>
               ) : (
                 <div className="overflow-x-auto rounded-md border">
-                  <table className="w-full min-w-[44rem] text-left text-xs">
+                  <table className="w-full min-w-[54rem] text-left text-xs">
                     <thead className="bg-muted/30">
                       <tr className="border-b">
-                        <th className="w-10 px-3 py-2">#</th>
-                        <th className="w-36 px-3 py-2">Tool</th>
-                        <th className="w-56 px-3 py-2">Target</th>
-                        <th className="w-20 px-3 py-2">Result</th>
-                        <th className="px-3 py-2">Snippet</th>
+                        <th className="w-9 px-3 py-2">#</th>
+                        <th className="w-28 px-3 py-2">Call ID</th>
+                        <th className="w-40 px-3 py-2">Tool / Mode</th>
+                        <th className="w-64 px-3 py-2">Target / Command</th>
+                        <th className="w-32 px-3 py-2">Result / Hash</th>
+                        <th className="px-3 py-2">Output Snippet</th>
                       </tr>
                     </thead>
                     <tbody>
                       {selectedScan.recentTrace.map((t, idx) => (
-                        <tr key={idx} className="border-b last:border-0">
-                          <td className="px-3 py-1.5 tabular-nums text-muted-foreground">{idx + 1}</td>
-                          <td className="px-3 py-1.5 font-mono">{t.toolName}</td>
-                          <td className="px-3 py-1.5 font-mono text-muted-foreground break-all">{t.target || "—"}</td>
-                          <td className="px-3 py-1.5">
-                            <Badge variant={t.isError ? "error" : "success"}>{t.isError ? "error" : "ok"}</Badge>
+                        <tr
+                          key={idx}
+                          className={`border-b last:border-0 ${t.isError ? "bg-destructive/5" : "hover:bg-muted/20"}`}
+                        >
+                          <td className="px-3 py-2 tabular-nums text-muted-foreground">{idx + 1}</td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                            {t.callId ? (
+                              <span className="rounded bg-muted px-1.5 py-0.5">{t.callId}</span>
+                            ) : "—"}
                           </td>
-                          <td className="px-3 py-1.5 font-mono text-[11px] text-muted-foreground break-all">
+                          <td className="px-3 py-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-medium text-foreground">{t.toolName}</span>
+                              <Badge variant={t.mutating ? "warning" : "default"}>
+                                {t.mutating ? "write" : "read"}
+                              </Badge>
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] break-all">
+                            {t.target && <p className="text-foreground">{t.target}</p>}
+                            {t.action && t.action !== t.target && (
+                              <p className="text-muted-foreground">{t.action}</p>
+                            )}
+                            {!t.target && !t.action && <span className="text-muted-foreground">—</span>}
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge variant={t.isError ? "error" : "success"}>{t.isError ? "error" : "ok"}</Badge>
+                              {t.errorHash && (
+                                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                  #{t.errorHash}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground break-all">
                             {t.snippet || "—"}
                           </td>
                         </tr>
