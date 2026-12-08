@@ -14,11 +14,10 @@ export async function register() {
     try {
       const { getSettings } = await import("@/lib/localDb");
       const { applyResponseCacheSettings } = await import("open-sse/config/responseCacheConfig.js");
-      const { createResponseCacheStoreAdapter } = await import("@/lib/db/repos/responseCacheRepo.js");
-      const { installResponseCacheStore } = await import("open-sse/services/responseCache.js");
-      installResponseCacheStore(createResponseCacheStoreAdapter());
+      const { applyActiveResponseCacheStore } = await import("@/lib/cache/selectResponseCacheStore.js");
       const settings = await getSettings();
       applyResponseCacheSettings(settings);
+      applyActiveResponseCacheStore();
 
       const { installDelegationAlertSink } = await import("open-sse/services/delegationDetector.js");
       const { createDelegationAlert, pruneOldDelegationAlerts } = await import("@/lib/db/repos/delegationAlertsRepo.js");

@@ -3,9 +3,11 @@
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import PropTypes from "prop-types";
-import { Card, Toggle, Input, Button } from "@/shared/components";
+import { Card, Toggle, Input, Button, SegmentedControl } from "@/shared/components";
+import ResponseCacheInspector from "./ResponseCacheInspector";
+import { formatNumber } from "@/i18n/format";
 
-const fmtNum = (n) => new Intl.NumberFormat().format(n || 0);
+const fmtNum = (n) => formatNumber(n || 0);
 const fmtCost = (n) => `$${(n || 0).toFixed((n || 0) >= 1 ? 2 : 4)}`;
 
 function fmtBytes(bytes) {
@@ -15,12 +17,14 @@ function fmtBytes(bytes) {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export default function ResponseCacheCard({ showUsageLink = false }) {
+export default function ResponseCacheCard({ showUsageLink = false, period = "all" }) {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [showInspector, setShowInspector] = useState(false);
   const [error, setError] = useState("");
 
   const [ttlSec, setTtlSec] = useState("300");
@@ -28,6 +32,11 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
   const [maxBodyKb, setMaxBodyKb] = useState("2048");
   const [maxDiskMb, setMaxDiskMb] = useState("50");
   const [ignoreFieldsText, setIgnoreFieldsText] = useState("user, metadata, prompt_cache_key");
+  const [maskPatternsText, setMaskPatternsText] = useState("");
+  const [semanticThreshold, setSemanticThreshold] = useState("0.92");
+  const [redisUrlInput, setRedisUrlInput] = useState("");
+  const [routeRulesText, setRouteRulesText] = useState("[]");
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const syncForm = useCallback((data) => {
     setTtlSec(String(Math.max(1, Math.round((data.ttlMs || 300000) / 1000))));
@@ -35,12 +44,15 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
     setMaxBodyKb(String(Math.max(1, Math.round((data.maxBodyBytes || 2097152) / 1024))));
     setMaxDiskMb(String(Math.max(1, Math.round((data.maxDiskBytes || 52428800) / (1024 * 1024)))));
     setIgnoreFieldsText(Array.isArray(data.ignoreFields) ? data.ignoreFields.join(", ") : "user, metadata, prompt_cache_key");
+    setMaskPatternsText(Array.isArray(data.maskPatterns) ? data.maskPatterns.join(", ") : "");
+    setSemanticThreshold(String(data.semanticThreshold ?? 0.92));
+    setRouteRulesText(JSON.stringify(Array.isArray(data.routeRules) ? data.routeRules : [], null, 2));
   }, []);
 
   const fetchStats = useCallback(async () => {
     setError("");
     try {
-      const res = await fetch("/api/response-cache", { cache: "no-store" });
+      const res = await fetch(`/api/response-cache?period=${encodeURIComponent(period || "all")}`, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setStats(data);
@@ -50,11 +62,11 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
     } finally {
       setLoading(false);
     }
-  }, [syncForm]);
+  }, [syncForm, period]);
 
   useEffect(() => {
     let active = true;
-    fetch("/api/response-cache", { cache: "no-store" })
+    fetch(`/api/response-cache?period=${encodeURIComponent(period || "all")}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((data) => {
         if (!active) return;
@@ -68,14 +80,23 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
         setLoading(false);
       });
     return () => { active = false; };
-  }, [syncForm]);
+  }, [syncForm, period]);
+
+  useEffect(() => {
+    if (!autoRefresh) return undefined;
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      fetchStats();
+    }, 5000);
+    return () => clearInterval(id);
+  }, [autoRefresh, fetchStats]);
 
   const patchPolicy = async (payload) => {
     setSaving(true);
     setError("");
     setSavedNotice(false);
     try {
-      const res = await fetch("/api/response-cache", {
+      const res = await fetch(`/api/response-cache?period=${encodeURIComponent(period || "all")}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -102,20 +123,39 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    patchPolicy({
+    const nextMaskPatterns = maskPatternsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const nextSemanticThreshold = Math.min(0.99, Math.max(0.5, Number(semanticThreshold) || 0.92));
+    let nextRouteRules;
+    try {
+      const parsed = JSON.parse(routeRulesText || "[]");
+      if (!Array.isArray(parsed)) throw new Error("Route rules must be a JSON array");
+      nextRouteRules = parsed;
+    } catch (err) {
+      setError(err.message || "Invalid Route Rules JSON");
+      return;
+    }
+    const payload = {
       ttlMs: nextTtlMs,
       maxEntries: nextMaxEntries,
       maxBodyBytes: nextMaxBodyBytes,
       maxDiskBytes: nextMaxDiskBytes,
       ignoreFields: nextIgnoreFields,
-    });
+      maskPatterns: nextMaskPatterns,
+      semanticThreshold: nextSemanticThreshold,
+      routeRules: nextRouteRules,
+    };
+    if (redisUrlInput.trim()) payload.redisUrl = redisUrlInput.trim();
+    patchPolicy(payload);
   };
 
   const handleClear = async () => {
     setClearing(true);
     setError("");
     try {
-      const res = await fetch("/api/response-cache", { method: "DELETE" });
+      const res = await fetch(`/api/response-cache?period=${encodeURIComponent(period || "all")}`, { method: "DELETE" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setStats(data);
@@ -132,13 +172,20 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
   const currentMaxBodyKb = stats ? Math.max(1, Math.round((stats.maxBodyBytes || 2097152) / 1024)) : 2048;
   const currentMaxDiskMb = stats ? Math.max(1, Math.round((stats.maxDiskBytes || 52428800) / (1024 * 1024))) : 50;
   const currentIgnoreStr = Array.isArray(stats?.ignoreFields) ? stats.ignoreFields.join(", ") : "user, metadata, prompt_cache_key";
+  const currentMaskStr = Array.isArray(stats?.maskPatterns) ? stats.maskPatterns.join(", ") : "";
+  const currentThreshold = Number(stats?.semanticThreshold ?? 0.92);
+  const currentRulesStr = JSON.stringify(Array.isArray(stats?.routeRules) ? stats.routeRules : [], null, 2);
   const dirty =
     stats !== null &&
     (Number(ttlSec) !== currentTtlSec ||
       Number(maxEntries) !== currentMaxEntries ||
       Number(maxBodyKb) !== currentMaxBodyKb ||
       Number(maxDiskMb) !== currentMaxDiskMb ||
-      ignoreFieldsText.trim() !== currentIgnoreStr);
+      ignoreFieldsText.trim() !== currentIgnoreStr ||
+      maskPatternsText.trim() !== currentMaskStr ||
+      Number(semanticThreshold) !== currentThreshold ||
+      routeRulesText.trim() !== currentRulesStr.trim() ||
+      Boolean(redisUrlInput.trim()));
 
   const savedTokensTotal = (stats?.savedPromptTokens || 0) + (stats?.savedCompletionTokens || 0);
   const metrics = [
@@ -147,15 +194,15 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
     { label: "Hit Rate", value: `${((stats?.hitRate || 0) * 100).toFixed(1)}%`, tone: "text-info" },
     { label: "Singleflight", value: fmtNum(stats?.singleflightJoined), sub: "joined" },
     { label: "Entries (L1 / L2)", value: `${fmtNum(stats?.size)} / ${fmtNum(stats?.l2Size)}`, sub: `cap ${fmtNum(stats?.maxEntries || 200)}` },
-    { label: "RAM / Disk", value: fmtBytes(stats?.totalBytes), sub: `L2 ${fmtBytes(stats?.l2Bytes)}` },
+    { label: "RAM / Disk", value: fmtBytes(stats?.totalBytes), sub: stats?.l2RawBytes > stats?.l2Bytes ? `L2 ${fmtBytes(stats?.l2Bytes)} (${Math.round((1 - stats.l2Bytes / stats.l2RawBytes) * 100)}% saved)` : `L2 ${fmtBytes(stats?.l2Bytes)}` },
     { label: "Tokens Saved", value: fmtNum(savedTokensTotal), sub: `${fmtNum(stats?.savedPromptTokens)} in · ${fmtNum(stats?.savedCompletionTokens)} out`, tone: "text-primary" },
     { label: "Est. $ Saved", value: fmtCost(stats?.savedCost), tone: "text-warning" },
   ];
 
   return (
     <Card
-      title="Response Cache v2 (L1 RAM + L2 SQLite)"
-      subtitle="Opt-in fail-open cache with SSE replay, Singleflight coalescing, and L2 disk persistence"
+      title="Response Cache v3 (L1 RAM + L2 SQLite)"
+      subtitle="Opt-in fail-open cache with SSE replay, Singleflight coalescing, L2 gzip persistence, and selective invalidation"
       icon="bolt"
       padding="sm"
       action={
@@ -228,6 +275,71 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
               label="SQLite L2"
               description="Persist cache across restarts"
             />
+            <Toggle
+              size="sm"
+              checked={stats?.compressL2 !== false}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ compressL2: v })}
+              label="L2 Compression"
+              description="Gzip L2 bodies on disk"
+            />
+            <Toggle
+              size="sm"
+              checked={Boolean(stats?.allowToolRequests)}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ allowToolRequests: v })}
+              label="Cache Tool Requests"
+              description="Cache text replies on static tool schemas"
+            />
+            <Toggle
+              size="sm"
+              checked={stats?.autoPromptCache !== false}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ autoPromptCache: v })}
+              label="Auto Prompt Cache"
+              description="Auto-anchor cache_control & prompt_cache_key"
+            />
+            <Toggle
+              size="sm"
+              checked={Boolean(stats?.semanticEnabled)}
+              disabled={saving}
+              onChange={(v) => patchPolicy({ semanticEnabled: v })}
+              label="Semantic Cache"
+              description="Cosine similarity match on exact miss"
+            />
+            <Toggle
+              size="sm"
+              checked={autoRefresh}
+              onChange={setAutoRefresh}
+              label="Auto-refresh"
+              description="Poll telemetry every 5s"
+            />
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-foreground">L2 Backend</span>
+              <SegmentedControl
+                size="sm"
+                value={stats?.l2Backend || "sqlite"}
+                onChange={(v) => patchPolicy({ l2Backend: v })}
+                options={[
+                  { value: "sqlite", label: "SQLite" },
+                  { value: "redis", label: "Redis" },
+                ]}
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-foreground">Cache Scope</span>
+              <SegmentedControl
+                size="sm"
+                value={stats?.cacheScope || "per-identity"}
+                onChange={(v) => patchPolicy({ cacheScope: v })}
+                options={[
+                  { value: "per-identity", label: "Per Identity" },
+                  { value: "per-model", label: "Per Model" },
+                  { value: "cross-provider", label: "Cross Provider" },
+                  { value: "global", label: "Global" },
+                ]}
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-end gap-3 border-t border-border pt-3">
@@ -275,6 +387,12 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
               className="min-w-[200px] flex-1"
             />
             <div className="flex items-center gap-2 sm:ml-auto">
+              <Button size="sm" variant="outline" onClick={() => setShowAdvanced((v) => !v)}>
+                {showAdvanced ? "Hide Rules & Masks" : "Rules & Masks"}
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setShowInspector((v) => !v)}>
+                {showInspector ? "Hide Inspector" : "Inspect Entries"}
+              </Button>
               <Button size="sm" variant="outline" onClick={fetchStats} disabled={saving || clearing}>
                 Refresh
               </Button>
@@ -297,6 +415,56 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
             Supports <code className="font-mono">Cache-Control: no-cache</code> / <code className="font-mono">x-9router-cache-bypass: 1</code> and emits{" "}
             <code className="font-mono">x-9router-cache</code>, <code className="font-mono">x-9router-cache-layer</code>, <code className="font-mono">x-9router-cache-age</code>.
           </p>
+
+          {showAdvanced && (
+            <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3">
+              <div className="flex flex-wrap items-end gap-3">
+                <Input
+                  label="Mask Patterns (comma-sep: iso_timestamp, uuid, hex_id, or regex)"
+                  type="text"
+                  placeholder="iso_timestamp, uuid"
+                  value={maskPatternsText}
+                  onChange={(e) => setMaskPatternsText(e.target.value)}
+                  className="min-w-[260px] flex-1"
+                />
+                <Input
+                  label="Semantic Threshold (0.5–0.99)"
+                  type="number"
+                  step="0.01"
+                  min="0.5"
+                  max="0.99"
+                  value={semanticThreshold}
+                  onChange={(e) => setSemanticThreshold(e.target.value)}
+                  className="w-40"
+                />
+                {stats?.l2Backend === "redis" && (
+                  <Input
+                    label={stats?.redisUrl ? "Redis URL (configured)" : "Redis URL (redis://...)"}
+                    type="password"
+                    placeholder="redis://127.0.0.1:6379"
+                    value={redisUrlInput}
+                    onChange={(e) => setRedisUrlInput(e.target.value)}
+                    className="min-w-[220px] flex-1"
+                  />
+                )}
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-foreground">
+                  Per-Route Cache Rules (JSON array: {`[{"match":{"model":"o3*"},"action":"bypass"}]`})
+                </label>
+                <textarea
+                  rows={3}
+                  value={routeRulesText}
+                  onChange={(e) => setRouteRulesText(e.target.value)}
+                  className="w-full rounded-md border border-border bg-card px-2.5 py-1.5 font-mono text-xs text-foreground"
+                />
+              </div>
+            </div>
+          )}
+
+          {showInspector && (
+            <ResponseCacheInspector onInvalidated={() => fetchStats()} />
+          )}
         </div>
       )}
     </Card>
@@ -305,4 +473,5 @@ export default function ResponseCacheCard({ showUsageLink = false }) {
 
 ResponseCacheCard.propTypes = {
   showUsageLink: PropTypes.bool,
+  period: PropTypes.string,
 };

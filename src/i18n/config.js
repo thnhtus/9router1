@@ -38,6 +38,12 @@ export const LOCALES = [
 export const DEFAULT_LOCALE = "en";
 export const LOCALE_COOKIE = "locale";
 
+/**
+ * Locales written right-to-left. Their `<html dir>` becomes "rtl" and the
+ * dashboard relies on logical CSS properties (ms-/me-/start/end) to mirror.
+ */
+export const RTL_LOCALES = ["ar", "he", "fa", "ur"];
+
 export const LOCALE_NAMES = {
   en: "English",
   vi: "Tiếng Việt",
@@ -77,114 +83,55 @@ export const LOCALE_NAMES = {
 };
 
 export function normalizeLocale(locale) {
-  if (locale === "zh" || locale === "zh-CN") {
-    return "zh-CN";
+  if (!locale || typeof locale !== "string") {
+    return DEFAULT_LOCALE;
   }
-  if (locale === "en") {
-    return "en";
-  }
-  if (locale === "vi") {
-    return "vi";
-  }
-  if (locale === "zh-TW") {
-    return "zh-TW";
-  }
-  if (locale === "ja") {
-    return "ja";
-  }
-  if (locale === "pt-BR") {
-    return "pt-BR";
-  }
-  if (locale === "pt-PT") {
-    return "pt-PT";
-  }
-  if (locale === "ko") {
-    return "ko";
-  }
-  if (locale === "es") {
-    return "es";
-  }
-  if (locale === "de") {
-    return "de";
-  }
-  if (locale === "fr") {
-    return "fr";
-  }
-  if (locale === "he") {
-    return "he";
-  }
-  if (locale === "ar") {
-    return "ar";
-  }
-  if (locale === "ru") {
-    return "ru";
-  }
-  if (locale === "pl") {
-    return "pl";
-  }
-  if (locale === "cs") {
-    return "cs";
-  }
-  if (locale === "nl") {
-    return "nl";
-  }
-  if (locale === "tr") {
-    return "tr";
-  }
-  if (locale === "uk") {
-    return "uk";
-  }
-  if (locale === "tl") {
-    return "tl";
-  }
-  if (locale === "id") {
-    return "id";
-  }
-  if (locale === "th") {
-    return "th";
-  }
-  if (locale === "km") {
-    return "km";
-  }
-  if (locale === "hi") {
-    return "hi";
-  }
-  if (locale === "bn") {
-    return "bn";
-  }
-  if (locale === "ur") {
-    return "ur";
-  }
-  if (locale === "ro") {
-    return "ro";
-  }
-  if (locale === "sv") {
-    return "sv";
-  }
-  if (locale === "it") {
-    return "it";
-  }
-  if (locale === "el") {
-    return "el";
-  }
-  if (locale === "hu") {
-    return "hu";
-  }
-  if (locale === "fi") {
-    return "fi";
-  }
-  if (locale === "da") {
-    return "da";
-  }
-  if (locale === "no") {
-    return "no";
-  }
-  if (locale === "fa") {
-    return "fa";
-  }
-  return DEFAULT_LOCALE;
+  const exact = matchLocale(locale);
+  if (exact) return exact;
+  // Accept a BCP-47 variant such as `vi-VN` / `de-AT` by falling back to the
+  // base language when that base is a supported locale.
+  const base = locale.split("-")[0];
+  return matchLocale(base) || DEFAULT_LOCALE;
 }
 
+/** Exact locale match, then alias, then case-insensitive match. */
+function matchLocale(locale) {
+  if (LOCALES.includes(locale)) return locale;
+
+  const alias = LOCALE_ALIASES[locale] || LOCALE_ALIASES[locale.toLowerCase()];
+  if (alias) return alias;
+
+  const lower = locale.toLowerCase();
+  return LOCALES.find((l) => l.toLowerCase() === lower) || null;
+}
+
+/** Non-BCP-47 tags browsers and older clients still send. */
+const LOCALE_ALIASES = {
+  zh: "zh-CN",
+  "zh-cn": "zh-CN",
+  "zh-hans": "zh-CN",
+  "zh-tw": "zh-TW",
+  "zh-hk": "zh-TW",
+  "zh-hant": "zh-TW",
+  pt: "pt-BR",
+  "pt-br": "pt-BR",
+  "pt-pt": "pt-PT",
+  iw: "he",
+  in: "id",
+  "in-id": "id",
+  nb: "no",
+  nn: "no",
+  fil: "tl",
+};
+
 export function isSupportedLocale(locale) {
-  return LOCALES.includes(locale);
+  return LOCALES.includes(normalizeLocale(locale)) && Boolean(locale);
+}
+
+export function isRtlLocale(locale) {
+  return RTL_LOCALES.includes(normalizeLocale(locale));
+}
+
+export function getLocaleDirection(locale) {
+  return isRtlLocale(locale) ? "rtl" : "ltr";
 }

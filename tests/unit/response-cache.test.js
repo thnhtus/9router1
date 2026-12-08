@@ -243,6 +243,16 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
       l2Enabled: true,
       maxDiskBytes: 50 * 1024 * 1024,
       ignoreFields: ["user", "metadata", "prompt_cache_key"],
+      cacheScope: "per-identity",
+      compressL2: true,
+      allowToolRequests: false,
+      autoPromptCache: true,
+      maskPatterns: [],
+      routeRules: [],
+      semanticEnabled: false,
+      semanticThreshold: 0.92,
+      l2Backend: "sqlite",
+      redisUrl: "",
     });
 
     expect(recordCachedResponse("k-rt", { body: okBody })).toBe(true);

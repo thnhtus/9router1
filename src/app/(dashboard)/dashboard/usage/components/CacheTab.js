@@ -5,8 +5,9 @@ import PropTypes from "prop-types";
 import { Card, SegmentedControl, Input, Toggle } from "@/shared/components";
 import UsageLinesChart from "./UsageLinesChart";
 import ResponseCacheCard from "./ResponseCacheCard";
+import { formatNumber } from "@/i18n/format";
 
-const fmt = (n) => new Intl.NumberFormat().format(n || 0);
+const fmt = (n) => formatNumber(n || 0);
 const fmtCost = (n) => `$${(n || 0).toFixed((n || 0) >= 1 ? 2 : 4)}`;
 
 const DIMENSIONS = [
@@ -66,6 +67,7 @@ function buildRows(stats, dimension) {
       uncachedInput,
       hitRate,
       cost: item.cost || 0,
+      promptCacheSavings: item.promptCacheSavings || 0,
     };
   });
 }
@@ -141,7 +143,7 @@ export default function CacheTab({ period }) {
     { label: "Cache Hit Rate", value: `${overallHitRate.toFixed(1)}%`, tone: "text-success", note: "Share of total input" },
     { label: "Cache Write Tokens", value: fmt(totalCacheCreate), tone: "text-warning", note: "cache_creation_input_tokens" },
     { label: "Uncached Input", value: fmt(totalUncached), tone: "text-primary", note: "Billed at full input rate" },
-    { label: "Total Input Tokens", value: fmt(totalInput), note: `${fmt(stats?.totalRequests || 0)} requests` },
+    { label: "Prompt Cache Saved", value: fmtCost(stats?.totalPromptCacheSavings || 0), tone: "text-success", note: `${fmt(totalInput)} input · ${fmt(stats?.totalRequests || 0)} reqs` },
   ];
 
   return (
@@ -277,12 +279,15 @@ export default function CacheTab({ period }) {
                 <th className="cursor-pointer px-3 py-2 text-right font-medium hover:text-foreground" onClick={() => toggleSort("cost")}>
                   Est. Cost{sortIndicator("cost")}
                 </th>
+                <th className="cursor-pointer px-3 py-2 text-right font-medium hover:text-foreground" onClick={() => toggleSort("promptCacheSavings")}>
+                  Cache Saved{sortIndicator("promptCacheSavings")}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-3 py-8 text-center text-sm text-muted-foreground">
+                  <td colSpan={9} className="px-3 py-8 text-center text-sm text-muted-foreground">
                     No matching cache records for this period.
                   </td>
                 </tr>
@@ -316,6 +321,9 @@ export default function CacheTab({ period }) {
                       </div>
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{fmtCost(r.cost)}</td>
+                    <td className="px-3 py-2 text-right font-medium tabular-nums text-success">
+                      {r.promptCacheSavings !== 0 ? fmtCost(r.promptCacheSavings) : "—"}
+                    </td>
                   </tr>
                 ))
               )}
@@ -345,7 +353,7 @@ export default function CacheTab({ period }) {
       </div>
 
       {/* Response Cache telemetry + controls */}
-      <ResponseCacheCard />
+      <ResponseCacheCard period={period} />
     </div>
   );
 }

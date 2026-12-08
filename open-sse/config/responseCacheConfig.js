@@ -6,6 +6,56 @@
 const OVERRIDE_KEY = "__9routerResponseCacheOverride";
 
 const DEFAULT_IGNORE_FIELDS = ["user", "metadata", "prompt_cache_key"];
+const VALID_CACHE_SCOPES = new Set(["per-identity", "per-model", "cross-provider", "global"]);
+const VALID_L2_BACKENDS = new Set(["sqlite", "redis"]);
+
+function parseCacheScope(v, def = "per-identity") {
+  if (typeof v !== "string") return def;
+  const s = v.trim().toLowerCase();
+  return VALID_CACHE_SCOPES.has(s) ? s : def;
+}
+
+function parseL2Backend(v, def = "sqlite") {
+  if (typeof v !== "string") return def;
+  const s = v.trim().toLowerCase();
+  return VALID_L2_BACKENDS.has(s) ? s : def;
+}
+
+function parseFloatClamped(v, def, min, max) {
+  const n = typeof v === "number" ? v : Number.parseFloat(String(v ?? ""));
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, n));
+}
+
+function parseRouteRules(v) {
+  let list = v;
+  if (typeof v === "string") {
+    try { list = JSON.parse(v); } catch { return []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const match = r.match && typeof r.match === "object"
+      ? {
+          ...(r.match.provider ? { provider: String(r.match.provider).trim() } : {}),
+          ...(r.match.model ? { model: String(r.match.model).trim() } : {}),
+          ...(r.match.endpoint ? { endpoint: String(r.match.endpoint).trim() } : {}),
+        }
+      : {};
+    const action = r.action === "bypass" ? "bypass" : "cache";
+    const rule = {
+      id: r.id ? String(r.id) : `rule-${out.length + 1}`,
+      match,
+      action,
+    };
+    if (r.scope !== undefined) rule.scope = parseCacheScope(r.scope);
+    if (r.ttlMs !== undefined) rule.ttlMs = parseIntClamped(r.ttlMs, LIMITS.ttlMs.def, LIMITS.ttlMs.min, LIMITS.ttlMs.max);
+    if (r.allowToolRequests !== undefined) rule.allowToolRequests = parseBool(r.allowToolRequests, false);
+    out.push(rule);
+  }
+  return out;
+}
 
 const LIMITS = {
   ttlMs: { def: 5 * 60 * 1000, min: 1000, max: 24 * 60 * 60 * 1000 },
@@ -59,6 +109,16 @@ export function setResponseCacheOverride(partial) {
   if (partial.l2Enabled !== undefined) next.l2Enabled = parseBool(partial.l2Enabled, true);
   if (partial.maxDiskBytes !== undefined) next.maxDiskBytes = parseIntClamped(partial.maxDiskBytes, LIMITS.maxDiskBytes.def, LIMITS.maxDiskBytes.min, LIMITS.maxDiskBytes.max);
   if (partial.ignoreFields !== undefined) next.ignoreFields = parseIgnoreFields(partial.ignoreFields);
+  if (partial.cacheScope !== undefined) next.cacheScope = parseCacheScope(partial.cacheScope);
+  if (partial.compressL2 !== undefined) next.compressL2 = parseBool(partial.compressL2, true);
+  if (partial.allowToolRequests !== undefined) next.allowToolRequests = parseBool(partial.allowToolRequests, false);
+  if (partial.autoPromptCache !== undefined) next.autoPromptCache = parseBool(partial.autoPromptCache, true);
+  if (partial.maskPatterns !== undefined) next.maskPatterns = parseIgnoreFields(partial.maskPatterns, []);
+  if (partial.routeRules !== undefined) next.routeRules = parseRouteRules(partial.routeRules);
+  if (partial.semanticEnabled !== undefined) next.semanticEnabled = parseBool(partial.semanticEnabled, false);
+  if (partial.semanticThreshold !== undefined) next.semanticThreshold = parseFloatClamped(partial.semanticThreshold, 0.92, 0.5, 0.99);
+  if (partial.l2Backend !== undefined) next.l2Backend = parseL2Backend(partial.l2Backend, "sqlite");
+  if (partial.redisUrl !== undefined) next.redisUrl = String(partial.redisUrl || "").trim();
   globalThis[OVERRIDE_KEY] = next;
   return getResponseCachePolicy();
 }
@@ -79,6 +139,16 @@ export function applyResponseCacheSettings(settings) {
   if (settings.responseCacheL2Enabled !== undefined) partial.l2Enabled = settings.responseCacheL2Enabled;
   if (settings.responseCacheMaxDiskBytes !== undefined) partial.maxDiskBytes = settings.responseCacheMaxDiskBytes;
   if (settings.responseCacheIgnoreFields !== undefined) partial.ignoreFields = settings.responseCacheIgnoreFields;
+  if (settings.responseCacheScope !== undefined) partial.cacheScope = settings.responseCacheScope;
+  if (settings.responseCacheCompressL2 !== undefined) partial.compressL2 = settings.responseCacheCompressL2;
+  if (settings.responseCacheToolsEnabled !== undefined) partial.allowToolRequests = settings.responseCacheToolsEnabled;
+  if (settings.responseCacheAutoPromptCache !== undefined) partial.autoPromptCache = settings.responseCacheAutoPromptCache;
+  if (settings.responseCacheMaskPatterns !== undefined) partial.maskPatterns = settings.responseCacheMaskPatterns;
+  if (settings.responseCacheRouteRules !== undefined) partial.routeRules = settings.responseCacheRouteRules;
+  if (settings.responseCacheSemanticEnabled !== undefined) partial.semanticEnabled = settings.responseCacheSemanticEnabled;
+  if (settings.responseCacheSemanticThreshold !== undefined) partial.semanticThreshold = settings.responseCacheSemanticThreshold;
+  if (settings.responseCacheL2Backend !== undefined) partial.l2Backend = settings.responseCacheL2Backend;
+  if (settings.responseCacheRedisUrl !== undefined) partial.redisUrl = settings.responseCacheRedisUrl;
   if (Object.keys(partial).length === 0) return null;
   return setResponseCacheOverride(partial);
 }
@@ -95,5 +165,15 @@ export function getResponseCachePolicy() {
     l2Enabled: ov?.l2Enabled !== undefined ? ov.l2Enabled : parseBool(process.env.RESPONSE_CACHE_L2_ENABLED, true),
     maxDiskBytes: ov?.maxDiskBytes !== undefined ? ov.maxDiskBytes : parseIntClamped(process.env.RESPONSE_CACHE_MAX_DISK_BYTES, LIMITS.maxDiskBytes.def, LIMITS.maxDiskBytes.min, LIMITS.maxDiskBytes.max),
     ignoreFields: ov?.ignoreFields !== undefined ? [...ov.ignoreFields] : parseIgnoreFields(process.env.RESPONSE_CACHE_IGNORE_FIELDS),
+    cacheScope: ov?.cacheScope !== undefined ? ov.cacheScope : parseCacheScope(process.env.RESPONSE_CACHE_SCOPE, "per-identity"),
+    compressL2: ov?.compressL2 !== undefined ? ov.compressL2 : parseBool(process.env.RESPONSE_CACHE_COMPRESS_L2, true),
+    allowToolRequests: ov?.allowToolRequests !== undefined ? ov.allowToolRequests : parseBool(process.env.RESPONSE_CACHE_TOOLS_ENABLED, false),
+    autoPromptCache: ov?.autoPromptCache !== undefined ? ov.autoPromptCache : parseBool(process.env.RESPONSE_CACHE_AUTO_PROMPT_CACHE, true),
+    maskPatterns: ov?.maskPatterns !== undefined ? [...ov.maskPatterns] : parseIgnoreFields(process.env.RESPONSE_CACHE_MASK_PATTERNS, []),
+    routeRules: ov?.routeRules !== undefined ? ov.routeRules.map((r) => ({ ...r, match: { ...r.match } })) : parseRouteRules(process.env.RESPONSE_CACHE_ROUTE_RULES),
+    semanticEnabled: ov?.semanticEnabled !== undefined ? ov.semanticEnabled : parseBool(process.env.RESPONSE_CACHE_SEMANTIC_ENABLED, false),
+    semanticThreshold: ov?.semanticThreshold !== undefined ? ov.semanticThreshold : parseFloatClamped(process.env.RESPONSE_CACHE_SEMANTIC_THRESHOLD, 0.92, 0.5, 0.99),
+    l2Backend: ov?.l2Backend !== undefined ? ov.l2Backend : parseL2Backend(process.env.RESPONSE_CACHE_L2_BACKEND, "sqlite"),
+    redisUrl: ov?.redisUrl !== undefined ? ov.redisUrl : String(process.env.RESPONSE_CACHE_REDIS_URL || "").trim(),
   };
 }

@@ -320,4 +320,198 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
     expect(await r2.response.json()).toEqual(b1);
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
+
+  it("Scenario 1 (Hit increases): shares cache across accounts/providers in cross-provider and across models in global", async () => {
+    const reply = { id: "chatcmpl-shared", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "shared answer" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(reply), url: "https://api.openai.com/v1/chat/completions" }));
+
+    const { setResponseCacheOverride, clearResponseCacheOverride } = await import("../../open-sse/config/responseCacheConfig.js");
+    const { clearResponseCache } = await import("../../open-sse/services/responseCache.js");
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+
+    try {
+      // 1a. Under per-identity: 2 different accounts miss each other (2 upstream calls)
+      setResponseCacheOverride({ enabled: true, cacheScope: "per-identity" });
+      const reqA = makeOptions({ credentials: { connectionId: "acc-1", apiKey: "sk-key-1" } });
+      const reqB = makeOptions({ credentials: { connectionId: "acc-2", apiKey: "sk-key-2" } });
+      expect((await handleChatCore(reqA)).response.headers.get("x-9router-cache")).toBe("miss");
+      expect((await handleChatCore(reqB)).response.headers.get("x-9router-cache")).toBe("miss");
+      expect(executeMock).toHaveBeenCalledTimes(2);
+
+      // 1b. Under cross-provider: different accounts & different providers for same model HIT (only 1 upstream call)
+      clearResponseCache();
+      executeMock.mockClear();
+      setResponseCacheOverride({ enabled: true, cacheScope: "cross-provider" });
+      const cp1 = await handleChatCore({
+        ...makeOptions({ credentials: { connectionId: "acc-1", apiKey: "sk-1" } }),
+        modelInfo: { provider: "deepseek", model: "gpt-4o" },
+        body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "repeat prompt" }] },
+      });
+      const cp2 = await handleChatCore({
+        ...makeOptions({ credentials: { connectionId: "acc-2", apiKey: "sk-2" } }),
+        modelInfo: { provider: "openrouter", model: "gpt-4o" },
+        body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "repeat prompt" }] },
+      });
+      expect(cp1.response.headers.get("x-9router-cache")).toBe("miss");
+      expect(cp2.response.headers.get("x-9router-cache")).toBe("hit");
+      expect(executeMock).toHaveBeenCalledTimes(1);
+
+      // 1c. Under global: different provider AND different model HIT when prompt & sourceFormat match (only 1 upstream call)
+      clearResponseCache();
+      executeMock.mockClear();
+      setResponseCacheOverride({ enabled: true, cacheScope: "global" });
+      const g1 = await handleChatCore({
+        ...makeOptions({ credentials: { connectionId: "acc-1", apiKey: "sk-1" } }),
+        modelInfo: { provider: "openrouter", model: "gpt-4o" },
+        body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "global prompt" }] },
+      });
+      const g2 = await handleChatCore({
+        ...makeOptions({ credentials: { connectionId: "acc-2", apiKey: "sk-2" } }),
+        modelInfo: { provider: "deepseek", model: "deepseek-chat" },
+        body: { model: "deepseek-chat", stream: false, messages: [{ role: "user", content: "global prompt" }] },
+      });
+      expect(g1.response.headers.get("x-9router-cache")).toBe("miss");
+      expect(g2.response.headers.get("x-9router-cache")).toBe("hit");
+      expect(executeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      clearResponseCacheOverride();
+    }
+  });
+
+  it("Scenario 2 (Bypass/Miss): bypasses agentic tool requests and misses changing multi-turn prompts even in global scope", async () => {
+    const reply = { id: "chatcmpl-turn", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" }));
+
+    const { setResponseCacheOverride, clearResponseCacheOverride } = await import("../../open-sse/config/responseCacheConfig.js");
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+
+    try {
+      setResponseCacheOverride({ enabled: true, cacheScope: "global" });
+
+      // 2a. Agentic request with tools (like Claude Code / Cursor) -> always bypasses
+      const toolReq = makeOptions({
+        extraBody: {
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+        },
+      });
+      const t1 = await handleChatCore(toolReq);
+      const t2 = await handleChatCore(toolReq);
+      expect(t1.response.headers.get("x-9router-cache")).toBe("bypass");
+      expect(t2.response.headers.get("x-9router-cache")).toBe("bypass");
+      expect(executeMock).toHaveBeenCalledTimes(2);
+
+      // 2b. Multi-turn conversation with new prompt each turn -> misses every turn
+      executeMock.mockClear();
+      const m1 = await handleChatCore(makeOptions({ extraBody: { messages: [{ role: "user", content: "turn 1" }] } }));
+      const m2 = await handleChatCore(makeOptions({
+        extraBody: {
+          messages: [
+            { role: "user", content: "turn 1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "turn 2" },
+          ],
+        },
+      }));
+      expect(m1.response.headers.get("x-9router-cache")).toBe("miss");
+      expect(m2.response.headers.get("x-9router-cache")).toBe("miss");
+      expect(executeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      clearResponseCacheOverride();
+    }
+  });
+
+  it("caches text-only replies on static tool-schema requests when allowToolRequests is true, but never caches tool_calls or tool_result turns", async () => {
+    const textReply = { id: "chatcmpl-t1", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "plain answer" }, finish_reason: "stop" }] };
+    const toolCallReply = {
+      id: "chatcmpl-t2",
+      object: "chat.completion",
+      choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: [{ id: "tc_1", type: "function", function: { name: "read_file", arguments: "{}" } }] }, finish_reason: "tool_calls" }],
+    };
+
+    const { setResponseCacheOverride, clearResponseCacheOverride } = await import("../../open-sse/config/responseCacheConfig.js");
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+
+    try {
+      setResponseCacheOverride({ enabled: true, allowToolRequests: true, cacheScope: "global" });
+
+      // 1. Static tool schema + plain text reply -> cached and hit on repeat
+      executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(textReply), url: "https://api.deepseek.com/chat/completions" }));
+      const staticToolReq = makeOptions({
+        extraBody: {
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+          messages: [{ role: "user", content: "explain this" }],
+        },
+      });
+      const r1 = await handleChatCore(staticToolReq);
+      const r2 = await handleChatCore(staticToolReq);
+      expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+      expect(r2.response.headers.get("x-9router-cache")).toBe("hit");
+      expect(executeMock).toHaveBeenCalledTimes(1);
+
+      // 2. Response containing tool_calls -> never cached
+      executeMock.mockClear();
+      executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(toolCallReply), url: "https://api.deepseek.com/chat/completions" }));
+      const toolCallReq = makeOptions({
+        extraBody: {
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+          messages: [{ role: "user", content: "read a.txt" }],
+        },
+      });
+      await handleChatCore(toolCallReq);
+      await handleChatCore(toolCallReq);
+      expect(executeMock).toHaveBeenCalledTimes(2);
+
+      // 3. Forced tool_choice or tool history -> always bypassed
+      executeMock.mockClear();
+      const forced = await handleChatCore(makeOptions({
+        extraBody: {
+          tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+          tool_choice: "required",
+        },
+      }));
+      const withToolMsg = await handleChatCore(makeOptions({
+        extraBody: {
+          messages: [{ role: "tool", tool_call_id: "tc_1", content: "file content" }],
+        },
+      }));
+      expect(forced.response.headers.get("x-9router-cache")).toBe("bypass");
+      expect(withToolMsg.response.headers.get("x-9router-cache")).toBe("bypass");
+    } finally {
+      clearResponseCacheOverride();
+    }
+  });
+
+  it("gates prompt_cache_key auto-injection on autoPromptCache", async () => {
+    const reply = { id: "chatcmpl-pc", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async ({ body }) => ({
+      response: makeCompletionResponse({ ...reply, seenPromptCacheKey: Boolean(body?.prompt_cache_key) }),
+      url: "https://api.openai.com/v1/chat/completions",
+    }));
+
+    const { setResponseCacheOverride, clearResponseCacheOverride } = await import("../../open-sse/config/responseCacheConfig.js");
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+
+    try {
+      setResponseCacheOverride({ enabled: false, autoPromptCache: false });
+      await handleChatCore({
+        ...makeOptions(),
+        modelInfo: { provider: "openai", model: "gpt-4o" },
+        body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "hi" }] },
+      });
+      const callDisabled = executeMock.mock.calls[0]?.[0]?.body;
+      expect(callDisabled?.prompt_cache_key).toBeUndefined();
+
+      executeMock.mockClear();
+      setResponseCacheOverride({ enabled: false, autoPromptCache: true });
+      await handleChatCore({
+        ...makeOptions(),
+        modelInfo: { provider: "openai", model: "gpt-4o" },
+        body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "hi" }] },
+      });
+      const callEnabled = executeMock.mock.calls[0]?.[0]?.body;
+      expect(typeof callEnabled?.prompt_cache_key).toBe("string");
+    } finally {
+      clearResponseCacheOverride();
+    }
+  });
 });

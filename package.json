@@ -15,6 +15,9 @@
     "build:bun": "bun --bun next build --webpack",
     "start:bun": "bun ./.next/standalone/custom-server.js",
     "start:standalone": "DATA_DIR=$HOME/.9router-dev PORT=20128 HOSTNAME=127.0.0.1 node .next/standalone/custom-server.js",
+    "i18n:audit": "node scripts/i18n/audit.mjs --strict",
+    "i18n:status": "node scripts/i18n/audit.mjs",
+    "i18n:fill": "node scripts/i18n/translate.mjs",
     "cli:pack": "npm --prefix cli run pack:cli",
     "cli:publish": "npm --prefix cli run publish:cli"
   },

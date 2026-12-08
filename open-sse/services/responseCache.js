@@ -4,6 +4,187 @@ import { FORMATS } from "../translator/formats.js";
 
 const STATE_KEY = "__9routerResponseCacheState";
 const STORE_KEY = "__9routerResponseCacheStore";
+const EMBEDDER_KEY = "__9routerResponseCacheEmbedder";
+
+const MASK_PRESETS = {
+  iso_timestamp: /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g,
+  uuid: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+  hex_id: /\b[0-9a-f]{16,64}\b/gi,
+};
+
+function compileMaskPatterns(patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return [];
+  const compiled = [];
+  for (const p of patterns) {
+    if (!p || typeof p !== "string") continue;
+    const trimmed = p.trim();
+    if (!trimmed) continue;
+    if (MASK_PRESETS[trimmed]) {
+      compiled.push({ re: MASK_PRESETS[trimmed], tag: `<${trimmed.toUpperCase()}>` });
+    } else {
+      try {
+        compiled.push({ re: new RegExp(trimmed, "g"), tag: "<MASK>" });
+      } catch { /* fail-open on invalid regex */ }
+    }
+  }
+  return compiled;
+}
+
+export function applyMaskPatterns(value, compiledMasks) {
+  if (!compiledMasks || compiledMasks.length === 0) return value;
+  if (typeof value === "string") {
+    let s = value;
+    for (const { re, tag } of compiledMasks) {
+      s = s.replace(re, tag);
+    }
+    return s;
+  }
+  if (Array.isArray(value)) return value.map((v) => applyMaskPatterns(v, compiledMasks));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = applyMaskPatterns(v, compiledMasks);
+    }
+    return out;
+  }
+  return value;
+}
+
+function wildcardMatch(pattern, value) {
+  if (!pattern) return true;
+  const p = String(pattern).trim().toLowerCase();
+  const v = String(value || "").trim().toLowerCase();
+  if (!p || p === "*") return true;
+  if (!p.includes("*")) return p === v;
+  const escaped = p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  try {
+    return new RegExp(`^${escaped}$`).test(v);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveEffectiveCachePolicy({ provider = "", model = "", endpoint = "" } = {}) {
+  const base = getResponseCachePolicy();
+  const rules = Array.isArray(base.routeRules) ? base.routeRules : [];
+  for (const rule of rules) {
+    const m = rule?.match || {};
+    if (m.provider && !wildcardMatch(m.provider, provider)) continue;
+    if (m.model && !wildcardMatch(m.model, model)) continue;
+    if (m.endpoint && !wildcardMatch(m.endpoint, endpoint)) continue;
+    if (rule.action === "bypass") {
+      return { ...base, enabled: false, routeBypassed: true, matchedRuleId: rule.id || null };
+    }
+    return {
+      ...base,
+      enabled: true,
+      routeBypassed: false,
+      matchedRuleId: rule.id || null,
+      cacheScope: rule.scope !== undefined ? rule.scope : base.cacheScope,
+      ttlMs: rule.ttlMs !== undefined ? rule.ttlMs : base.ttlMs,
+      allowToolRequests: rule.allowToolRequests !== undefined ? rule.allowToolRequests : base.allowToolRequests,
+    };
+  }
+  return { ...base, routeBypassed: false, matchedRuleId: null };
+}
+
+export function installSemanticEmbedder(fn) {
+  globalThis[EMBEDDER_KEY] = typeof fn === "function" ? fn : null;
+}
+
+const SEMANTIC_DIMS = 128;
+
+function fnv1aHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+export function computeTextEmbedding(text) {
+  if (!text || typeof text !== "string") return null;
+  const norm = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+  if (!norm) return null;
+  const vec = new Array(SEMANTIC_DIMS).fill(0);
+  const words = norm.split(" ");
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w) continue;
+    vec[fnv1aHash(`w:${w}`) % SEMANTIC_DIMS] += 2.0;
+    if (i + 1 < words.length) {
+      vec[fnv1aHash(`b:${w}_${words[i + 1]}`) % SEMANTIC_DIMS] += 1.5;
+    }
+    if (w.length >= 3) {
+      for (let j = 0; j <= w.length - 3; j++) {
+        vec[fnv1aHash(`c:${w.slice(j, j + 3)}`) % SEMANTIC_DIMS] += 0.5;
+      }
+    }
+  }
+  let mag = 0;
+  for (let i = 0; i < SEMANTIC_DIMS; i++) mag += vec[i] * vec[i];
+  if (mag <= 0) return null;
+  const inv = 1 / Math.sqrt(mag);
+  for (let i = 0; i < SEMANTIC_DIMS; i++) vec[i] = Math.round(vec[i] * inv * 1e6) / 1e6;
+  return vec;
+}
+
+export async function computeEmbeddingAsync(text) {
+  const custom = globalThis[EMBEDDER_KEY];
+  if (custom) {
+    try {
+      const vec = await custom(text);
+      if (Array.isArray(vec) && vec.length > 0) return vec;
+    } catch { /* fall back to local sparse embedding */ }
+  }
+  return computeTextEmbedding(text);
+}
+
+export function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = Number(a[i]) || 0;
+    const vb = Number(b[i]) || 0;
+    dot += va * vb;
+    magA += va * va;
+    magB += vb * vb;
+  }
+  if (magA <= 0 || magB <= 0) return 0;
+  return dot / (Math.sqrt(magA) * Math.sqrt(magB));
+}
+
+export function extractPromptText(body) {
+  if (!body || typeof body !== "object") return "";
+  const parts = [];
+  if (typeof body.system === "string") parts.push(body.system);
+  else if (Array.isArray(body.system)) {
+    for (const s of body.system) if (typeof s?.text === "string") parts.push(s.text);
+  }
+  if (Array.isArray(body.messages)) {
+    for (const m of body.messages) {
+      if (typeof m?.content === "string") parts.push(`${m.role || "user"}:${m.content}`);
+      else if (Array.isArray(m?.content)) {
+        for (const c of m.content) if (typeof c?.text === "string") parts.push(`${m.role || "user"}:${c.text}`);
+      }
+    }
+  } else if (typeof body.input === "string") {
+    parts.push(body.input);
+  } else if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (typeof item?.content === "string") parts.push(item.content);
+      else if (Array.isArray(item?.content)) {
+        for (const c of item.content) if (typeof c?.text === "string") parts.push(c.text);
+      }
+    }
+  } else if (typeof body.prompt === "string") {
+    parts.push(body.prompt);
+  }
+  return parts.join("\n").slice(0, 8000);
+}
 
 function createInitialStats() {
   return {
@@ -25,13 +206,24 @@ function getState() {
     globalThis[STATE_KEY] = {
       store: new Map(), // key -> ResponseCacheEntryV2
       inflight: new Map(), // key -> Promise<{ entry, body, status, headers, usage, savedCost }>
+      streamInflight: new Map(), // key -> { subscribers: Set<ReadableStreamDefaultController> }
       stats: createInitialStats(),
-      l2Snapshot: { size: 0, totalBytes: 0 },
+      l2Snapshot: { size: 0, totalBytes: 0, rawBytes: 0 },
     };
   }
   if (!globalThis[STATE_KEY].inflight) globalThis[STATE_KEY].inflight = new Map();
-  if (!globalThis[STATE_KEY].l2Snapshot) globalThis[STATE_KEY].l2Snapshot = { size: 0, totalBytes: 0 };
+  if (!globalThis[STATE_KEY].streamInflight) globalThis[STATE_KEY].streamInflight = new Map();
+  if (!globalThis[STATE_KEY].l2Snapshot) globalThis[STATE_KEY].l2Snapshot = { size: 0, totalBytes: 0, rawBytes: 0 };
   return globalThis[STATE_KEY];
+}
+
+function emitTelemetryDelta(delta) {
+  try {
+    const store = getResponseCacheStore();
+    if (store?.recordTelemetry) {
+      Promise.resolve(store.recordTelemetry(delta)).catch(() => {});
+    }
+  } catch { /* fail-open */ }
 }
 
 export function installResponseCacheStore(adapter) {
@@ -58,18 +250,21 @@ function stableNormalize(value) {
   return value;
 }
 
-function normalizeBody(body, ignoreFields = []) {
+function normalizeBody(body, ignoreFields = [], { stripModel = false, maskPatterns = [] } = {}) {
   if (!body || typeof body !== "object") return body;
   const clone = { ...body };
   // volatile / client-hint fields that must not fragment the cache key
   delete clone.stream;
   delete clone.stream_options;
+  if (stripModel) delete clone.model;
   if (Array.isArray(ignoreFields)) {
     for (const field of ignoreFields) {
       if (field && typeof field === "string") delete clone[field];
     }
   }
-  return stableNormalize(clone);
+  const compiledMasks = compileMaskPatterns(maskPatterns);
+  const masked = compiledMasks.length > 0 ? applyMaskPatterns(clone, compiledMasks) : clone;
+  return stableNormalize(masked);
 }
 
 export function resolveCacheIdentity(credentials) {
@@ -89,19 +284,23 @@ export function resolveCacheIdentity(credentials) {
   return "anon";
 }
 
-export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body }) {
+export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body, endpoint = "" }) {
   try {
-    const policy = getResponseCachePolicy();
+    const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
     if (!policy.enabled) return null;
-    const identity = resolveCacheIdentity(credentials);
+    const scope = policy.cacheScope || "per-identity";
+    const isSharedIdentity = scope === "per-model" || scope === "cross-provider" || scope === "global";
+    const identity = isSharedIdentity ? "shared" : resolveCacheIdentity(credentials);
     if (!identity) return null;
+    const isCrossProvider = scope === "cross-provider" || scope === "global";
+    const isGlobal = scope === "global";
     const envelope = {
       v: 2,
-      provider: provider || "",
-      model: model || "",
+      provider: isCrossProvider ? "" : (provider || ""),
+      model: isGlobal ? "" : (model || ""),
       sourceFormat: sourceFormat || "",
       identity,
-      body: normalizeBody(body, policy.ignoreFields),
+      body: normalizeBody(body, policy.ignoreFields, { stripModel: isGlobal, maskPatterns: policy.maskPatterns }),
     };
     const json = safeJson(envelope);
     if (!json) return null;
@@ -143,10 +342,23 @@ export function hasResponseCacheBypassHeader(headers) {
   }
 }
 
-function requestHasToolSignals(body) {
+function isForcedToolChoice(toolChoice) {
+  if (!toolChoice) return false;
+  if (typeof toolChoice === "string") {
+    const s = toolChoice.trim().toLowerCase();
+    return s !== "none" && s !== "auto";
+  }
+  return typeof toolChoice === "object";
+}
+
+function requestHasToolSignals(body, { allowToolRequests = false } = {}) {
   if (!body || typeof body !== "object") return false;
-  if (Array.isArray(body.tools) && body.tools.length > 0) return true;
-  if (body.tool_choice && body.tool_choice !== "none") return true;
+  if (!allowToolRequests) {
+    if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+    if (body.tool_choice && body.tool_choice !== "none") return true;
+  } else if (isForcedToolChoice(body.tool_choice)) {
+    return true;
+  }
   if (Array.isArray(body.input)) {
     for (const item of body.input) {
       const t = item?.type;
@@ -188,13 +400,16 @@ export function responseHasToolCalls(bodyObj) {
   return false;
 }
 
-export function shouldBypassResponseCache({ clientRequestedStreaming, body, headers }) {
+export function shouldBypassResponseCache({ clientRequestedStreaming, body, headers, provider = "", model = "", endpoint = "" }) {
   try {
-    const policy = getResponseCachePolicy();
+    const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
+    if (policy.routeBypassed) return { bypass: true, reason: "route_rule" };
     if (!policy.enabled) return { bypass: true, reason: "disabled" };
     if (hasResponseCacheBypassHeader(headers)) return { bypass: true, reason: "header_bypass" };
     if (clientRequestedStreaming && !policy.streamEnabled) return { bypass: true, reason: "streaming" };
-    if (requestHasToolSignals(body)) return { bypass: true, reason: "tool_request" };
+    if (requestHasToolSignals(body, { allowToolRequests: Boolean(policy.allowToolRequests) })) {
+      return { bypass: true, reason: "tool_request" };
+    }
     return { bypass: false, reason: null };
   } catch {
     return { bypass: true, reason: "error" }; // fail-open
@@ -216,36 +431,76 @@ function prune(policy) {
 
 function recordHitTelemetry(entry, layer) {
   const { stats } = getState();
+  const isL2 = layer === "l2";
   stats.hits++;
-  if (layer === "l2") stats.l2Hits++;
+  if (isL2) stats.l2Hits++;
   else stats.l1Hits++;
+  let promptTok = 0;
+  let compTok = 0;
   const u = entry?.usage;
   if (u && typeof u === "object") {
-    const promptTok = Number(u.prompt_tokens ?? u.input_tokens) || 0;
-    const compTok = Number(u.completion_tokens ?? u.output_tokens) || 0;
+    promptTok = Number(u.prompt_tokens ?? u.input_tokens) || 0;
+    compTok = Number(u.completion_tokens ?? u.output_tokens) || 0;
     stats.savedPromptTokens += promptTok;
     stats.savedCompletionTokens += compTok;
   }
-  if (Number.isFinite(Number(entry?.savedCost)) && Number(entry.savedCost) > 0) {
-    stats.savedCost += Number(entry.savedCost);
+  const cost = Number.isFinite(Number(entry?.savedCost)) && Number(entry.savedCost) > 0
+    ? Number(entry.savedCost)
+    : 0;
+  if (cost > 0) {
+    stats.savedCost += cost;
   }
+  emitTelemetryDelta({
+    hits: 1,
+    l1Hits: isL2 ? 0 : 1,
+    l2Hits: isL2 ? 1 : 0,
+    savedPromptTokens: promptTok,
+    savedCompletionTokens: compTok,
+    savedCost: cost,
+  });
 }
 
-function lookupL1(key, { countMiss = true } = {}) {
+function recordMissTelemetry() {
+  getState().stats.misses++;
+  emitTelemetryDelta({ misses: 1 });
+}
+
+function isSemanticEligible(body, policy) {
+  if (!policy?.semanticEnabled || !body || typeof body !== "object") return false;
+  if (requestHasToolSignals(body, { allowToolRequests: Boolean(policy.allowToolRequests) })) return false;
+  if (body.temperature !== undefined && Number(body.temperature) > 0.3) return false;
+  return true;
+}
+
+function matchesSemanticScope(entry, ctx, policy) {
+  if (!entry || !ctx) return false;
+  if ((entry.sourceFormat || "") !== (ctx.sourceFormat || "")) return false;
+  const scope = policy.cacheScope || "per-identity";
+  if (scope === "global") return true;
+  if ((entry.model || "") !== (ctx.model || "")) return false;
+  if (scope === "cross-provider") return true;
+  if ((entry.provider || "") !== (ctx.provider || "")) return false;
+  if (scope === "per-model") return true;
+  return (entry.tenantId || "anon") === (ctx.tenantId || "anon");
+}
+
+function lookupL1(key, { countMiss = true, policy = null } = {}) {
   const { store, stats } = getState();
-  const policy = getResponseCachePolicy();
-  if (!policy.enabled || !key) return null;
+  const effective = policy || getResponseCachePolicy();
+  if (!effective.enabled || !key) return null;
   const v = store.get(key);
   if (!v) {
-    if (countMiss) stats.misses++;
+    if (countMiss) recordMissTelemetry();
     return null;
   }
   if (v.expiresAt <= now()) {
     store.delete(key);
     stats.evictions++;
-    if (countMiss) stats.misses++;
+    if (countMiss) recordMissTelemetry();
     return null;
   }
+  v.hitCount = (v.hitCount || 0) + 1;
+  v.lastAccessedAt = now();
   store.delete(key);
   store.set(key, v);
   const hit = { ...v, layer: "l1" };
@@ -257,18 +512,24 @@ export function getCachedResponse(key) {
   try {
     return lookupL1(key, { countMiss: true });
   } catch {
-    getState().stats.misses++;
+    recordMissTelemetry();
     return null; // fail-open
   }
 }
 
-export async function getCachedResponseAsync(key) {
+export async function getCachedResponseAsync(key, semanticCtx = null) {
   const state = getState();
   try {
-    const policy = getResponseCachePolicy();
+    const policy = semanticCtx
+      ? resolveEffectiveCachePolicy({
+          provider: semanticCtx.provider,
+          model: semanticCtx.model,
+          endpoint: semanticCtx.endpoint,
+        })
+      : getResponseCachePolicy();
     if (!policy.enabled || !key) return null;
 
-    const l1 = lookupL1(key, { countMiss: false });
+    const l1 = lookupL1(key, { countMiss: false, policy });
     if (l1) return l1;
 
     const l2Store = getResponseCacheStore();
@@ -284,12 +545,17 @@ export async function getCachedResponseAsync(key) {
             usage: l2Entry.usage || null,
             savedCost: Number(l2Entry.savedCost) || 0,
             bytes: Number(l2Entry.bytes) || 0,
+            rawBytes: Number(l2Entry.rawBytes) || Number(l2Entry.bytes) || 0,
+            hitCount: Number(l2Entry.hitCount) || 1,
             createdAt: l2Entry.createdAt || now(),
             expiresAt: l2Entry.expiresAt,
+            lastAccessedAt: now(),
             provider: l2Entry.provider || "",
             model: l2Entry.model || "",
             sourceFormat: l2Entry.sourceFormat || "",
             tenantId: l2Entry.tenantId || "anon",
+            promptText: l2Entry.promptText || "",
+            embedding: l2Entry.embedding || null,
           });
           prune(policy);
           const hit = { ...l2Entry, layer: "l2" };
@@ -299,18 +565,63 @@ export async function getCachedResponseAsync(key) {
       } catch { /* fail-open */ }
     }
 
-    state.stats.misses++;
+    if (semanticCtx && isSemanticEligible(semanticCtx.body, policy)) {
+      try {
+        const queryText = extractPromptText(semanticCtx.body);
+        const queryVec = await computeEmbeddingAsync(queryText);
+        if (queryVec) {
+          const t = now();
+          let best = null;
+          let bestScore = 0;
+
+          for (const v of state.store.values()) {
+            if (!v || v.expiresAt <= t || !v.embedding) continue;
+            if (!matchesSemanticScope(v, semanticCtx, policy)) continue;
+            const score = cosineSimilarity(queryVec, v.embedding);
+            if (score >= policy.semanticThreshold && score > bestScore) {
+              bestScore = score;
+              best = v;
+            }
+          }
+
+          if (!best && policy.l2Enabled && l2Store?.listSemanticCandidates) {
+            const candidates = await l2Store.listSemanticCandidates({
+              sourceFormat: semanticCtx.sourceFormat || "",
+              limit: 100,
+            });
+            for (const c of candidates || []) {
+              if (!c || !c.embedding || c.expiresAt <= t) continue;
+              if (!matchesSemanticScope(c, semanticCtx, policy)) continue;
+              const score = cosineSimilarity(queryVec, c.embedding);
+              if (score >= policy.semanticThreshold && score > bestScore) {
+                bestScore = score;
+                const full = await l2Store.get(c.key);
+                if (full?.body) best = full;
+              }
+            }
+          }
+
+          if (best) {
+            const hit = { ...best, layer: "semantic", semanticScore: bestScore };
+            recordHitTelemetry(hit, "l1");
+            return hit;
+          }
+        }
+      } catch { /* fail-open */ }
+    }
+
+    recordMissTelemetry();
     return null;
   } catch {
-    state.stats.misses++;
+    recordMissTelemetry();
     return null;
   }
 }
 
-export function recordCachedResponse(key, { body, status = 200, headers = {}, usage = null, savedCost = 0, provider = "", model = "", sourceFormat = "", tenantId = "anon" } = {}) {
+export function recordCachedResponse(key, { body, status = 200, headers = {}, usage = null, savedCost = 0, provider = "", model = "", sourceFormat = "", tenantId = "anon", endpoint = "", promptText = "", embedding = null } = {}) {
   try {
     const { store } = getState();
-    const policy = getResponseCachePolicy();
+    const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
     if (!policy.enabled || !key) return false;
     if (!body || typeof body !== "object") return false;
     if (status < 200 || status >= 300) return false;
@@ -332,6 +643,10 @@ export function recordCachedResponse(key, { body, status = 200, headers = {}, us
           completion_tokens: Number(usage.completion_tokens ?? usage.output_tokens) || 0,
         }
       : null;
+    const finalPromptText = typeof promptText === "string" ? promptText.slice(0, 8000) : "";
+    const finalEmbedding = Array.isArray(embedding)
+      ? embedding
+      : (policy.semanticEnabled && finalPromptText ? computeTextEmbedding(finalPromptText) : null);
     const entry = {
       body,
       status,
@@ -339,19 +654,24 @@ export function recordCachedResponse(key, { body, status = 200, headers = {}, us
       usage: cleanUsage,
       savedCost: Number.isFinite(Number(savedCost)) ? Number(savedCost) : 0,
       bytes,
+      rawBytes: bytes,
+      hitCount: 0,
       createdAt: t,
       expiresAt: t + policy.ttlMs,
+      lastAccessedAt: t,
       provider: provider || "",
       model: model || "",
       sourceFormat: sourceFormat || "",
       tenantId: tenantId || "anon",
+      promptText: finalPromptText,
+      embedding: finalEmbedding,
     };
     store.set(key, entry);
     prune(policy);
 
     const l2Store = getResponseCacheStore();
     if (policy.l2Enabled && l2Store?.set) {
-      Promise.resolve(l2Store.set(key, entry, policy.maxDiskBytes)).catch(() => {});
+      Promise.resolve(l2Store.set(key, entry, policy.maxDiskBytes, { compress: policy.compressL2 })).catch(() => {});
     }
     return true;
   } catch {
@@ -360,7 +680,10 @@ export function recordCachedResponse(key, { body, status = 200, headers = {}, us
 }
 
 export function noteCacheBypass(reason) {
-  try { getState().stats.bypasses++; } catch { /* noop */ }
+  try {
+    getState().stats.bypasses++;
+    if (reason && reason !== "disabled") emitTelemetryDelta({ bypasses: 1 });
+  } catch { /* noop */ }
   return reason;
 }
 
@@ -374,6 +697,7 @@ export async function runWithSingleflight(key, fn) {
   const existing = state.inflight.get(key);
   if (existing) {
     state.stats.singleflightJoined++;
+    emitTelemetryDelta({ singleflightJoined: 1 });
     try {
       const shared = await existing;
       if (shared && shared.ok && shared.body) {
@@ -396,6 +720,134 @@ export async function runWithSingleflight(key, fn) {
   }
 }
 
+/**
+ * Coalesce concurrent identical streaming cache misses.
+ * Leader fans out raw SSE chunks to any active followers in real time.
+ */
+export async function runStreamingWithSingleflight(key, leaderFn) {
+  const state = getState();
+  const policy = getResponseCachePolicy();
+  if (!policy.enabled || !policy.singleflightEnabled || !policy.streamEnabled || !key) {
+    return { shared: false, outcome: await leaderFn() };
+  }
+
+  const existing = state.streamInflight.get(key);
+  if (existing) {
+    state.stats.singleflightJoined++;
+    emitTelemetryDelta({ singleflightJoined: 1 });
+    let controllerRef = null;
+    const followerStream = new ReadableStream({
+      start(controller) {
+        controllerRef = controller;
+        for (const chunk of existing.buffer) {
+          try { controller.enqueue(chunk); } catch { break; }
+        }
+        if (existing.closed) {
+          try { controller.close(); } catch {}
+        } else {
+          existing.subscribers.add(controller);
+        }
+      },
+      cancel() {
+        if (controllerRef) existing.subscribers.delete(controllerRef);
+      },
+    });
+    recordHitTelemetry({ usage: null, savedCost: 0 }, "l1");
+    return {
+      shared: true,
+      outcome: {
+        success: true,
+        response: new Response(followerStream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+            "x-9router-cache": "hit",
+            "x-9router-cache-layer": "l1",
+            "x-9router-cache-age": "0",
+          },
+        }),
+      },
+    };
+  }
+
+  const entry = { subscribers: new Set(), buffer: [], closed: false };
+  state.streamInflight.set(key, entry);
+
+  try {
+    const outcome = await leaderFn();
+    if (!outcome?.success || !outcome?.response?.body) {
+      entry.closed = true;
+      for (const sub of entry.subscribers) {
+        try { sub.close(); } catch {}
+      }
+      state.streamInflight.delete(key);
+      return { shared: false, outcome };
+    }
+
+    const reader = outcome.response.body.getReader();
+    const teeStream = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            entry.closed = true;
+            for (const sub of entry.subscribers) {
+              try { sub.close(); } catch {}
+            }
+            entry.subscribers.clear();
+            state.streamInflight.delete(key);
+            controller.close();
+            return;
+          }
+          if (entry.buffer.length < 512) entry.buffer.push(value);
+          controller.enqueue(value);
+          for (const sub of entry.subscribers) {
+            try { sub.enqueue(value); } catch { entry.subscribers.delete(sub); }
+          }
+        } catch (err) {
+          entry.closed = true;
+          for (const sub of entry.subscribers) {
+            try { sub.error(err); } catch {}
+          }
+          entry.subscribers.clear();
+          state.streamInflight.delete(key);
+          controller.error(err);
+        }
+      },
+      cancel() {
+        entry.closed = true;
+        for (const sub of entry.subscribers) {
+          try { sub.close(); } catch {}
+        }
+        entry.subscribers.clear();
+        state.streamInflight.delete(key);
+        reader.cancel().catch(() => {});
+      },
+    });
+
+    const headers = new Headers(outcome.response.headers);
+    return {
+      shared: false,
+      outcome: {
+        ...outcome,
+        response: new Response(teeStream, {
+          status: outcome.response.status || 200,
+          headers,
+        }),
+      },
+    };
+  } catch (err) {
+    entry.closed = true;
+    for (const sub of entry.subscribers) {
+      try { sub.error(err); } catch {}
+    }
+    state.streamInflight.delete(key);
+    throw err;
+  }
+}
+
 export function getResponseCacheStats() {
   const { store, stats, l2Snapshot } = getState();
   const policy = getResponseCachePolicy();
@@ -409,6 +861,7 @@ export function getResponseCacheStats() {
     totalBytes,
     l2Size: l2Snapshot.size || 0,
     l2Bytes: l2Snapshot.totalBytes || 0,
+    l2RawBytes: l2Snapshot.rawBytes || l2Snapshot.totalBytes || 0,
     hitRate,
     enabled: policy.enabled,
     ttlMs: policy.ttlMs,
@@ -419,21 +872,154 @@ export function getResponseCacheStats() {
     l2Enabled: policy.l2Enabled,
     maxDiskBytes: policy.maxDiskBytes,
     ignoreFields: policy.ignoreFields,
+    cacheScope: policy.cacheScope,
+    compressL2: policy.compressL2,
+    allowToolRequests: policy.allowToolRequests,
+    autoPromptCache: policy.autoPromptCache,
+    maskPatterns: policy.maskPatterns,
+    routeRules: policy.routeRules,
+    semanticEnabled: policy.semanticEnabled,
+    semanticThreshold: policy.semanticThreshold,
+    l2Backend: policy.l2Backend,
+    redisUrl: policy.redisUrl ? "***" : "",
   };
 }
 
-export async function getResponseCacheStatsAsync() {
+export async function getResponseCacheStatsAsync({ period = "all" } = {}) {
   const state = getState();
   const l2Store = getResponseCacheStore();
   if (l2Store?.stats) {
     try {
       const s = await l2Store.stats();
       if (s && typeof s === "object") {
-        state.l2Snapshot = { size: Number(s.size) || 0, totalBytes: Number(s.totalBytes) || 0 };
+        state.l2Snapshot = {
+          size: Number(s.size) || 0,
+          totalBytes: Number(s.totalBytes) || 0,
+          rawBytes: Number(s.rawBytes) || Number(s.totalBytes) || 0,
+        };
       }
     } catch { /* fail-open */ }
   }
-  return getResponseCacheStats();
+  const base = getResponseCacheStats();
+  if (l2Store?.getTelemetry) {
+    try {
+      const persisted = await l2Store.getTelemetry(period);
+      if (persisted && typeof persisted === "object") {
+        const hits = Number(persisted.hits) || 0;
+        const misses = Number(persisted.misses) || 0;
+        const lookUps = hits + misses;
+        return {
+          ...base,
+          period,
+          hits,
+          l1Hits: Number(persisted.l1Hits) || 0,
+          l2Hits: Number(persisted.l2Hits) || 0,
+          misses,
+          bypasses: Number(persisted.bypasses) || 0,
+          singleflightJoined: Number(persisted.singleflightJoined) || 0,
+          savedPromptTokens: Number(persisted.savedPromptTokens) || 0,
+          savedCompletionTokens: Number(persisted.savedCompletionTokens) || 0,
+          savedCost: Number(persisted.savedCost) || 0,
+          hitRate: lookUps > 0 ? hits / lookUps : 0,
+        };
+      }
+    } catch { /* fail-open to in-memory stats */ }
+  }
+  return { ...base, period };
+}
+
+export async function listResponseCacheEntriesAsync({ q = "", provider = "", model = "", layer = "all", limit = 50, offset = 0 } = {}) {
+  const state = getState();
+  const t = now();
+  const needle = String(q || "").trim().toLowerCase();
+  const provFilter = String(provider || "").trim();
+  const modelFilter = String(model || "").trim();
+
+  const l1Map = new Map();
+  if (layer === "all" || layer === "l1") {
+    for (const [key, v] of state.store.entries()) {
+      if (!v || v.expiresAt <= t) continue;
+      if (provFilter && v.provider !== provFilter) continue;
+      if (modelFilter && v.model !== modelFilter) continue;
+      if (needle) {
+        const hay = `${key} ${v.provider || ""} ${v.model || ""}`.toLowerCase();
+        if (!hay.includes(needle)) continue;
+      }
+      l1Map.set(key, {
+        key,
+        provider: v.provider || "",
+        model: v.model || "",
+        sourceFormat: v.sourceFormat || "",
+        layer: "l1",
+        bytes: Number(v.bytes) || 0,
+        rawBytes: Number(v.rawBytes) || Number(v.bytes) || 0,
+        hitCount: Number(v.hitCount) || 0,
+        createdAt: Number(v.createdAt) || 0,
+        expiresAt: Number(v.expiresAt) || 0,
+        lastAccessedAt: Number(v.lastAccessedAt) || Number(v.createdAt) || 0,
+      });
+    }
+  }
+
+  let l2Entries = [];
+  const l2Store = getResponseCacheStore();
+  if ((layer === "all" || layer === "l2") && l2Store?.listEntries) {
+    try {
+      const res = await l2Store.listEntries({ q, provider: provFilter, model: modelFilter, limit: 200, offset: 0 });
+      l2Entries = Array.isArray(res?.entries) ? res.entries : [];
+    } catch { /* fail-open */ }
+  }
+
+  const merged = new Map(l1Map);
+  for (const item of l2Entries) {
+    if (!merged.has(item.key)) {
+      merged.set(item.key, item);
+    } else if (layer === "l2") {
+      merged.set(item.key, item);
+    } else {
+      const existing = merged.get(item.key);
+      merged.set(item.key, {
+        ...existing,
+        hitCount: Math.max(existing.hitCount || 0, item.hitCount || 0),
+        bytes: item.bytes || existing.bytes,
+        rawBytes: item.rawBytes || existing.rawBytes,
+      });
+    }
+  }
+
+  const sorted = Array.from(merged.values()).sort((a, b) => (b.lastAccessedAt || b.createdAt) - (a.lastAccessedAt || a.createdAt));
+  const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+  return {
+    entries: sorted.slice(safeOffset, safeOffset + safeLimit),
+    total: sorted.length,
+  };
+}
+
+export async function invalidateResponseCacheAsync({ key, provider, model } = {}) {
+  if (!key && !provider && !model) return { deleted: 0 };
+  const state = getState();
+  let l1Deleted = 0;
+  for (const [k, v] of state.store.entries()) {
+    if (key && k !== key) continue;
+    if (provider && v?.provider !== provider) continue;
+    if (model && v?.model !== model) continue;
+    state.store.delete(k);
+    l1Deleted++;
+  }
+  let l2Deleted = 0;
+  const l2Store = getResponseCacheStore();
+  if (l2Store?.deleteByFilter) {
+    try {
+      l2Deleted = await l2Store.deleteByFilter({ key, provider, model });
+    } catch { /* fail-open */ }
+  } else if (key && l2Store?.del) {
+    try {
+      const ok = await l2Store.del(key);
+      if (ok) l2Deleted = 1;
+    } catch { /* fail-open */ }
+  }
+  return { deleted: Math.max(l1Deleted, l2Deleted) };
 }
 
 export function clearResponseCache() {

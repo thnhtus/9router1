@@ -2,14 +2,29 @@ import { NextResponse } from "next/server";
 import { updateSettings } from "@/lib/localDb";
 import { getResponseCacheStatsAsync, clearResponseCacheAsync } from "open-sse/services/responseCache.js";
 import { applyResponseCacheSettings } from "open-sse/config/responseCacheConfig.js";
+import { applyActiveResponseCacheStore } from "@/lib/cache/selectResponseCacheStore.js";
 
 export const dynamic = "force-dynamic";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+const VALID_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
+const VALID_SCOPES = new Set(["per-identity", "per-model", "cross-provider", "global"]);
+const VALID_BACKENDS = new Set(["sqlite", "redis"]);
 
-export async function GET() {
+function parsePeriod(request) {
   try {
-    return NextResponse.json(await getResponseCacheStatsAsync(), { headers: NO_STORE_HEADERS });
+    const { searchParams } = new URL(request.url);
+    const p = searchParams.get("period") || "all";
+    return VALID_PERIODS.has(p) ? p : "all";
+  } catch {
+    return "all";
+  }
+}
+
+export async function GET(request) {
+  try {
+    const period = parsePeriod(request);
+    return NextResponse.json(await getResponseCacheStatsAsync({ period }), { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to get response cache stats:", error);
     return NextResponse.json({ error: "Failed to fetch response cache stats" }, { status: 500 });
@@ -26,6 +41,10 @@ export async function PATCH(request) {
       ["streamEnabled", "responseCacheStreamEnabled"],
       ["singleflightEnabled", "responseCacheSingleflightEnabled"],
       ["l2Enabled", "responseCacheL2Enabled"],
+      ["compressL2", "responseCacheCompressL2"],
+      ["allowToolRequests", "responseCacheToolsEnabled"],
+      ["autoPromptCache", "responseCacheAutoPromptCache"],
+      ["semanticEnabled", "responseCacheSemanticEnabled"],
     ]) {
       if (body?.[inputKey] !== undefined) {
         if (typeof body[inputKey] !== "boolean") {
@@ -50,6 +69,50 @@ export async function PATCH(request) {
       }
     }
 
+    if (body?.cacheScope !== undefined) {
+      const scope = String(body.cacheScope).trim().toLowerCase();
+      if (!VALID_SCOPES.has(scope)) {
+        return NextResponse.json({ error: "cacheScope must be 'per-identity', 'per-model', 'cross-provider', or 'global'" }, { status: 400 });
+      }
+      patch.responseCacheScope = scope;
+    }
+
+    if (body?.semanticThreshold !== undefined) {
+      const th = Number(body.semanticThreshold);
+      if (!Number.isFinite(th) || th < 0.5 || th > 0.99) {
+        return NextResponse.json({ error: "semanticThreshold must be between 0.5 and 0.99" }, { status: 400 });
+      }
+      patch.responseCacheSemanticThreshold = th;
+    }
+
+    if (body?.l2Backend !== undefined) {
+      const b = String(body.l2Backend).trim().toLowerCase();
+      if (!VALID_BACKENDS.has(b)) {
+        return NextResponse.json({ error: "l2Backend must be 'sqlite' or 'redis'" }, { status: 400 });
+      }
+      patch.responseCacheL2Backend = b;
+    }
+
+    if (body?.redisUrl !== undefined) {
+      patch.responseCacheRedisUrl = String(body.redisUrl || "").trim();
+    }
+
+    if (body?.maskPatterns !== undefined) {
+      if (!Array.isArray(body.maskPatterns)) {
+        return NextResponse.json({ error: "maskPatterns must be an array of strings" }, { status: 400 });
+      }
+      patch.responseCacheMaskPatterns = body.maskPatterns
+        .map((s) => String(s || "").trim())
+        .filter(Boolean);
+    }
+
+    if (body?.routeRules !== undefined) {
+      if (!Array.isArray(body.routeRules)) {
+        return NextResponse.json({ error: "routeRules must be an array" }, { status: 400 });
+      }
+      patch.responseCacheRouteRules = body.routeRules;
+    }
+
     if (body?.ignoreFields !== undefined) {
       if (!Array.isArray(body.ignoreFields)) {
         return NextResponse.json({ error: "ignoreFields must be an array of strings" }, { status: 400 });
@@ -62,19 +125,24 @@ export async function PATCH(request) {
     if (Object.keys(patch).length > 0) {
       const updated = await updateSettings(patch);
       applyResponseCacheSettings(updated);
+      if (patch.responseCacheL2Backend !== undefined || patch.responseCacheRedisUrl !== undefined) {
+        applyActiveResponseCacheStore();
+      }
     }
 
-    return NextResponse.json(await getResponseCacheStatsAsync(), { headers: NO_STORE_HEADERS });
+    const period = parsePeriod(request);
+    return NextResponse.json(await getResponseCacheStatsAsync({ period }), { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to update response cache settings:", error);
     return NextResponse.json({ error: "Failed to update response cache settings" }, { status: 500 });
   }
 }
 
-export async function DELETE() {
+export async function DELETE(request) {
   try {
     await clearResponseCacheAsync();
-    return NextResponse.json({ cleared: true, ...(await getResponseCacheStatsAsync()) }, { headers: NO_STORE_HEADERS });
+    const period = parsePeriod(request);
+    return NextResponse.json({ cleared: true, ...(await getResponseCacheStatsAsync({ period })) }, { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("[API] Failed to clear response cache:", error);
     return NextResponse.json({ error: "Failed to clear response cache" }, { status: 500 });

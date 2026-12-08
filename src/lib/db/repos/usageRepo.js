@@ -809,7 +809,64 @@ export async function getUsageStats(period = "all") {
     stats.today = { done: 0, failed: 0, throughput: 0, total: 0 };
   }
 
+  await attachPromptCacheSavings(stats);
   return stats;
+}
+
+async function attachPromptCacheSavings(stats) {
+  try {
+    const { getPricingForModel } = await import("./pricingRepo.js");
+    const pricingCache = new Map();
+    const getPricing = async (provider, model) => {
+      const k = `${provider || ""}|${model || ""}`;
+      if (pricingCache.has(k)) return pricingCache.get(k);
+      let p = null;
+      try {
+        p = model ? await getPricingForModel(provider || "", model) : null;
+      } catch { p = null; }
+      pricingCache.set(k, p);
+      return p;
+    };
+
+    const computeSavings = async (provider, model, cachedTokens, cacheCreationTokens) => {
+      const cached = Number(cachedTokens) || 0;
+      const created = Number(cacheCreationTokens) || 0;
+      if (cached <= 0 && created <= 0) return 0;
+      const pricing = await getPricing(provider, model);
+      if (!pricing) return 0;
+      const inputRate = Number(pricing.input) || 0;
+      if (inputRate <= 0) return 0;
+      const cachedRate = pricing.cached !== undefined ? Number(pricing.cached) : inputRate;
+      const writeRate = pricing.cache_creation !== undefined ? Number(pricing.cache_creation) : inputRate;
+      const savings = ((cached * (inputRate - cachedRate)) - (created * Math.max(0, writeRate - inputRate))) / 1_000_000;
+      return Number.isFinite(savings) ? savings : 0;
+    };
+
+    const providerTotals = {};
+    for (const m of Object.values(stats.byModel || {})) {
+      const s = await computeSavings(m.provider, m.rawModel, m.cachedTokens, m.cacheCreationTokens);
+      m.promptCacheSavings = s;
+      const pKey = m.provider || "unknown";
+      providerTotals[pKey] = (providerTotals[pKey] || 0) + s;
+    }
+
+    for (const [prov, p] of Object.entries(stats.byProvider || {})) {
+      p.promptCacheSavings = providerTotals[prov] || 0;
+    }
+
+    for (const dim of ["byAccount", "byApiKey", "byEndpoint", "byCombo"]) {
+      for (const item of Object.values(stats[dim] || {})) {
+        item.promptCacheSavings = await computeSavings(item.provider, item.rawModel, item.cachedTokens, item.cacheCreationTokens);
+      }
+    }
+
+    stats.totalPromptCacheSavings = Object.values(stats.byModel || {}).reduce(
+      (sum, m) => sum + (m.promptCacheSavings || 0),
+      0
+    );
+  } catch {
+    stats.totalPromptCacheSavings = 0;
+  }
 }
 
 // Per-bucket breakdown for the line charts: { model|account|apiKey|endpoint: { [name]: { tokens, cost, requests } } }.

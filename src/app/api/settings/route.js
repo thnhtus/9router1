@@ -146,7 +146,17 @@ export async function PATCH(request) {
       Object.prototype.hasOwnProperty.call(body, "responseCacheSingleflightEnabled") ||
       Object.prototype.hasOwnProperty.call(body, "responseCacheL2Enabled") ||
       Object.prototype.hasOwnProperty.call(body, "responseCacheMaxDiskBytes") ||
-      Object.prototype.hasOwnProperty.call(body, "responseCacheIgnoreFields")
+      Object.prototype.hasOwnProperty.call(body, "responseCacheIgnoreFields") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheScope") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheCompressL2") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheToolsEnabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheAutoPromptCache") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheMaskPatterns") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheRouteRules") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheSemanticEnabled") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheSemanticThreshold") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheL2Backend") ||
+      Object.prototype.hasOwnProperty.call(body, "responseCacheRedisUrl")
     ) {
       applyResponseCacheSettings(settings);
     }

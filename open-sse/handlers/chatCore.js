@@ -50,7 +50,12 @@ import {
   buildCachedStreamResponse,
   resolveCacheIdentity,
   runWithSingleflight,
+  runStreamingWithSingleflight,
+  resolveEffectiveCachePolicy,
+  extractPromptText,
 } from "../services/responseCache.js";
+import { canonicalizeUsage } from "../utils/usageTracking.js";
+import { getPricingForModel, calculateCostFromTokens } from "../providers/pricing.js";
 import { getResponseCachePolicy } from "../config/responseCacheConfig.js";
 import { SMART_SIGNAL } from "../services/systemoneRouter.js";
 
@@ -476,19 +481,22 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Pin cache breakpoints to the final body — every saver above can reshape
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
-  if (finalFormat === FORMATS.CLAUDE) {
-    anchorClaudeCache(translatedBody);
-  } else if (provider === "openrouter" && isOpenRouterCacheModel(upstreamModel || model)) {
-    anchorOpenRouterCache(translatedBody);
-  }
+  const activeCachePolicy = getResponseCachePolicy();
+  if (activeCachePolicy.autoPromptCache !== false) {
+    if (finalFormat === FORMATS.CLAUDE) {
+      anchorClaudeCache(translatedBody);
+    } else if (provider === "openrouter" && isOpenRouterCacheModel(upstreamModel || model)) {
+      anchorOpenRouterCache(translatedBody);
+    }
 
-  // Inject stable prompt_cache_key for OpenAI / Codex / Responses upstreams when absent
-  if (
-    sessionSeed &&
-    !translatedBody.prompt_cache_key &&
-    (provider === "openai" || provider === "codex" || finalFormat === FORMATS.OPENAI_RESPONSES)
-  ) {
-    translatedBody.prompt_cache_key = sessionSeed;
+    // Inject stable prompt_cache_key for OpenAI / Codex / Responses upstreams when absent
+    if (
+      sessionSeed &&
+      !translatedBody.prompt_cache_key &&
+      (provider === "openai" || provider === "codex" || finalFormat === FORMATS.OPENAI_RESPONSES)
+    ) {
+      translatedBody.prompt_cache_key = sessionSeed;
+    }
   }
 
   const executor = getExecutor(provider);
@@ -500,11 +508,19 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
   // Response cache (opt-in, fail-open): identical non-tool requests return stored JSON or SSE replay.
-  const cacheBody = translatedBody || body;
+  const cacheEndpoint = clientRawRequest?.endpoint || "";
+  const effectiveCachePolicy = resolveEffectiveCachePolicy({ provider, model, endpoint: cacheEndpoint });
+  const activeCacheScope = effectiveCachePolicy.cacheScope;
+  const cacheBody = (activeCacheScope === "cross-provider" || activeCacheScope === "global")
+    ? body
+    : (translatedBody || body);
   const cacheBypass = shouldBypassResponseCache({
     clientRequestedStreaming,
     body: cacheBody,
     headers: clientRawRequest?.headers,
+    provider,
+    model,
+    endpoint: cacheEndpoint,
   });
   if (cacheBypass.bypass) {
     noteCacheBypass(cacheBypass.reason);
@@ -512,13 +528,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       log?.debug?.("RESPONSE_CACHE", `bypass reason=${cacheBypass.reason} provider=${provider} model=${model}`);
     }
   }
-  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody });
+  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint });
   const cacheTenantId = resolveCacheIdentity(credentials) || "anon";
+  const cachePromptText = effectiveCachePolicy.semanticEnabled ? extractPromptText(cacheBody) : "";
   const cacheBypassReason = cacheBypass.bypass
     ? cacheBypass.reason
     : (!cacheKey ? noteCacheBypass("no_identity") : null);
   if (cacheKey) {
-    const cached = await getCachedResponseAsync(cacheKey);
+    const cached = await getCachedResponseAsync(cacheKey, {
+      provider,
+      model,
+      endpoint: cacheEndpoint,
+      sourceFormat,
+      tenantId: cacheTenantId,
+      body: cacheBody,
+    });
     if (cached) {
       try {
         const hitResponse = clientRequestedStreaming
@@ -726,7 +750,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     }
 
-    const sharedCtx = { provider, model, sourceFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason, tenantId: cacheTenantId };
+    const sharedCtx = { provider, model, sourceFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason, tenantId: cacheTenantId, cacheEndpoint, cachePromptText };
     const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
     const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
@@ -745,20 +769,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
   };
 
-  if (!clientRequestedStreaming && cacheKey && getResponseCachePolicy().singleflightEnabled) {
+  const cachePolicy = getResponseCachePolicy();
+  if (!clientRequestedStreaming && cacheKey && cachePolicy.singleflightEnabled) {
     const sf = await runWithSingleflight(cacheKey, async () => {
       const outcome = await runUpstream();
       if (!outcome?.success || !outcome?.response) return { ok: false, outcome };
       try {
         const cloned = outcome.response.clone();
         const parsedBody = await cloned.json();
+        const canonical = canonicalizeUsage(parsedBody?.usage);
+        let savedCost = 0;
+        try {
+          const pricing = getPricingForModel(provider, model);
+          if (canonical && pricing) savedCost = calculateCostFromTokens(canonical, pricing);
+        } catch {}
         return {
           ok: true,
           outcome,
           body: parsedBody,
           status: outcome.response.status || 200,
-          usage: parsedBody?.usage || null,
-          savedCost: 0,
+          usage: canonical || parsedBody?.usage || null,
+          savedCost,
           createdAt: Date.now(),
         };
       } catch {
@@ -780,6 +811,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       };
     }
     if (sf.result?.outcome) return sf.result.outcome;
+  }
+
+  if (clientRequestedStreaming && cacheKey && cachePolicy.singleflightEnabled && cachePolicy.streamEnabled) {
+    const sfStream = await runStreamingWithSingleflight(cacheKey, runUpstream);
+    if (sfStream.shared && sfStream.outcome) {
+      trackPendingRequest(model, provider, connectionId, false);
+      appendRequestLog({ model, provider, connectionId, status: "200 CACHE_HIT" }).catch(() => { });
+      finishAgentRequest({ status: "completed" });
+      return sfStream.outcome;
+    }
+    if (sfStream.outcome) return sfStream.outcome;
   }
 
   return runUpstream();

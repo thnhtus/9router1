@@ -12,8 +12,9 @@ function isLLMProvider(id) {
 import Card from "./Card";
 import SegmentedControl from "./SegmentedControl";
 import OverviewCards from "@/app/(dashboard)/dashboard/usage/components/OverviewCards";
-const fmt = (n) => new Intl.NumberFormat().format(n || 0);
+const fmt = (n) => formatNumber(n || 0);
 import dynamic from "next/dynamic";
+import { formatNumber } from "@/i18n/format";
 // Lazy-load: keeps recharts out of the initial bundle
 const ProviderTopology = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/ProviderTopology"), { ssr: false });
 const LiveQueue = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/LiveQueue"), { ssr: false });
