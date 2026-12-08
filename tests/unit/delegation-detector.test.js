@@ -5,6 +5,7 @@ import {
   detectDelegationRedFlags,
   emitDelegationRedFlags,
   installDelegationAlertSink,
+  getDelegationAlertSink,
   clearDelegationDedupCache,
 } from "../../open-sse/services/delegationDetector.js";
 
@@ -91,5 +92,38 @@ describe("Passive Delegation Red-Flag Detector (US4)", () => {
     expect(detectDelegationRedFlags(null)).toEqual([]);
     expect(detectDelegationRedFlags({ messages: "corrupted" })).toEqual([]);
     expect(emitDelegationRedFlags({}, { input: [null, 123, { type: "function_call", arguments: "{bad json" }] })).toEqual([]);
+  });
+
+  it("shares alert sink and dedup cache across bundles via globalThis", () => {
+    const received = [];
+    const sink = (rec) => received.push(rec);
+
+    installDelegationAlertSink(sink);
+    expect(globalThis.__9routerDelegationAlertSink).toBe(sink);
+    expect(getDelegationAlertSink()).toBe(sink);
+
+    // Simulate separate bundle registering directly on globalThis
+    const externalSink = (rec) => received.push({ ...rec, via: "external" });
+    globalThis.__9routerDelegationAlertSink = externalSink;
+    expect(getDelegationAlertSink()).toBe(externalSink);
+
+    const body = {
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "1", name: "edit_file", input: { file_path: "src/auth/login.js" } }] },
+      ],
+    };
+    const emitted1 = emitDelegationRedFlags({ rig: "r-global", seat: "s-global" }, body);
+    const emitted2 = emitDelegationRedFlags({ rig: "r-global", seat: "s-global" }, body);
+
+    expect(emitted1).toHaveLength(1);
+    expect(emitted2).toHaveLength(0);
+    expect(received).toHaveLength(1);
+    expect(received[0].via).toBe("external");
+    expect(globalThis.__9routerDelegationDedupCache).toBeInstanceOf(Map);
+    expect(globalThis.__9routerDelegationDedupCache.size).toBe(1);
+
+    installDelegationAlertSink(null);
+    expect(globalThis.__9routerDelegationAlertSink).toBeNull();
+    expect(getDelegationAlertSink()).toBeNull();
   });
 });

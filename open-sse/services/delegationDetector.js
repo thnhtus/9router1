@@ -26,11 +26,22 @@ const MUTATING_TOOLS = new Set([
 
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const DEDUP_MAX = 500;
-const dedupCache = new Map();
-let alertSink = null;
+const SINK_KEY = "__9routerDelegationAlertSink";
+const DEDUP_KEY = "__9routerDelegationDedupCache";
+
+function getDedupCache() {
+  if (!(globalThis[DEDUP_KEY] instanceof Map)) {
+    globalThis[DEDUP_KEY] = new Map();
+  }
+  return globalThis[DEDUP_KEY];
+}
 
 export function installDelegationAlertSink(fn) {
-  alertSink = typeof fn === "function" ? fn : null;
+  globalThis[SINK_KEY] = typeof fn === "function" ? fn : null;
+}
+
+export function getDelegationAlertSink() {
+  return typeof globalThis[SINK_KEY] === "function" ? globalThis[SINK_KEY] : null;
 }
 
 function globToRegex(pattern) {
@@ -271,13 +282,14 @@ export function detectDelegationRedFlags(body, config = {}) {
 }
 
 export function clearDelegationDedupCache() {
-  dedupCache.clear();
+  getDedupCache().clear();
 }
 
 export function emitDelegationRedFlags(context = {}, body, config = {}) {
   try {
     const alerts = detectDelegationRedFlags(body, config);
-    if (!alerts.length || !alertSink) return [];
+    const sink = getDelegationAlertSink();
+    if (!alerts.length || !sink) return [];
 
     const rig = context?.rig || null;
     const seat = context?.seat || null;
@@ -285,6 +297,7 @@ export function emitDelegationRedFlags(context = {}, body, config = {}) {
       ? `rig:${rig || "-"}|seat:${seat || "-"}`
       : `key:${context?.apiKeyId || context?.model || "local"}`;
 
+    const dedupCache = getDedupCache();
     const now = Date.now();
     const emitted = [];
     for (const alert of alerts) {
@@ -299,7 +312,7 @@ export function emitDelegationRedFlags(context = {}, body, config = {}) {
 
       const record = { ...alert, sessionKey, rig, seat };
       emitted.push(record);
-      Promise.resolve(alertSink(record, context, config)).catch(() => {});
+      Promise.resolve(sink(record, context, config)).catch(() => {});
     }
     return emitted;
   } catch {
