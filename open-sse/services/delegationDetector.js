@@ -26,14 +26,45 @@ const MUTATING_TOOLS = new Set([
 
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const DEDUP_MAX = 500;
+const MAX_SCAN_HISTORY = 100;
 const SINK_KEY = "__9routerDelegationAlertSink";
 const DEDUP_KEY = "__9routerDelegationDedupCache";
+const SCAN_STATE_KEY = "__9routerDelegationScanState";
 
 function getDedupCache() {
   if (!(globalThis[DEDUP_KEY] instanceof Map)) {
     globalThis[DEDUP_KEY] = new Map();
   }
   return globalThis[DEDUP_KEY];
+}
+
+function getScanState() {
+  const cur = globalThis[SCAN_STATE_KEY];
+  if (!cur || typeof cur !== "object" || !Array.isArray(cur.items) || !cur.stats) {
+    globalThis[SCAN_STATE_KEY] = {
+      seq: 0,
+      stats: { totalScans: 0, cleanScans: 0, flaggedScans: 0, toolScans: 0 },
+      items: [],
+    };
+  }
+  return globalThis[SCAN_STATE_KEY];
+}
+
+export function getDelegationScanHistory(limit = 50) {
+  const state = getScanState();
+  const capped = Math.min(Math.max(Number(limit) || 50, 1), MAX_SCAN_HISTORY);
+  return {
+    stats: { ...state.stats },
+    items: state.items.slice(0, capped),
+  };
+}
+
+export function clearDelegationScanHistory() {
+  globalThis[SCAN_STATE_KEY] = {
+    seq: 0,
+    stats: { totalScans: 0, cleanScans: 0, flaggedScans: 0, toolScans: 0 },
+    items: [],
+  };
 }
 
 export function installDelegationAlertSink(fn) {
@@ -119,9 +150,14 @@ function looksLikeErrorText(text) {
   return false;
 }
 
-function firstErrorLineHash(text) {
+function extractFirstLine(text) {
   const line = String(text || "").split(/\r?\n/).find((l) => l.trim()) || "";
-  return crypto.createHash("sha1").update(line.trim().slice(0, 180)).digest("hex").slice(0, 10);
+  return line.trim().slice(0, 160);
+}
+
+function firstErrorLineHash(text) {
+  const line = extractFirstLine(text);
+  return crypto.createHash("sha1").update(line.slice(0, 180)).digest("hex").slice(0, 10);
 }
 
 /**
@@ -129,8 +165,12 @@ function firstErrorLineHash(text) {
  */
 function extractTurnTrace(body) {
   const callById = new Map(); // callId -> { name, target }
+  const toolCalls = []; // { toolName, target, mutating }
   const mutatingFiles = [];
-  const results = []; // chronological list of { toolName, target, isError, errorHash }
+  const results = []; // chronological list of { toolName, target, isError, errorHash, snippet }
+  const messageCount =
+    (Array.isArray(body?.messages) ? body.messages.length : 0) +
+    (Array.isArray(body?.input) ? body.input.length : 0);
 
   if (Array.isArray(body?.messages)) {
     for (const msg of body.messages) {
@@ -142,8 +182,10 @@ function extractTurnTrace(body) {
           if (!tc || (tc.type && tc.type !== OPENAI_BLOCK.FUNCTION && tc.type !== "function")) continue;
           const name = String(tc.function?.name || tc.name || "").trim();
           const target = extractTargetPath(tc.function?.arguments ?? tc.arguments);
+          const mutating = MUTATING_TOOLS.has(name.toLowerCase());
           if (tc.id) callById.set(tc.id, { name, target });
-          if (MUTATING_TOOLS.has(name.toLowerCase()) && target) mutatingFiles.push(target);
+          if (name) toolCalls.push({ toolName: name, target, mutating });
+          if (mutating && target) mutatingFiles.push(target);
         }
       }
 
@@ -157,6 +199,7 @@ function extractTurnTrace(body) {
           target: meta.target || "",
           isError: isErr,
           errorHash: isErr ? firstErrorLineHash(text) : "",
+          snippet: extractFirstLine(text),
         });
       }
 
@@ -167,8 +210,10 @@ function extractTurnTrace(body) {
           if (block.type === CLAUDE_BLOCK.TOOL_USE) {
             const name = String(block.name || "").trim();
             const target = extractTargetPath(block.input);
+            const mutating = MUTATING_TOOLS.has(name.toLowerCase());
             if (block.id) callById.set(block.id, { name, target });
-            if (MUTATING_TOOLS.has(name.toLowerCase()) && target) mutatingFiles.push(target);
+            if (name) toolCalls.push({ toolName: name, target, mutating });
+            if (mutating && target) mutatingFiles.push(target);
           } else if (block.type === CLAUDE_BLOCK.TOOL_RESULT) {
             const meta = callById.get(block.tool_use_id) || { name: "tool", target: "" };
             const text = extractTextContent(block.content);
@@ -178,6 +223,7 @@ function extractTurnTrace(body) {
               target: meta.target || "",
               isError: isErr,
               errorHash: isErr ? firstErrorLineHash(text) : "",
+              snippet: extractFirstLine(text),
             });
           }
         }
@@ -192,8 +238,10 @@ function extractTurnTrace(body) {
       if (item.type === RESPONSES_ITEM.FUNCTION_CALL || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
         const name = String(item.name || "").trim();
         const target = extractTargetPath(item.arguments ?? item.input);
+        const mutating = MUTATING_TOOLS.has(name.toLowerCase());
         if (item.call_id) callById.set(item.call_id, { name, target });
-        if (MUTATING_TOOLS.has(name.toLowerCase()) && target) mutatingFiles.push(target);
+        if (name) toolCalls.push({ toolName: name, target, mutating });
+        if (mutating && target) mutatingFiles.push(target);
       } else if (item.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
         const meta = callById.get(item.call_id) || { name: "tool", target: "" };
         const text = extractTextContent(item.output);
@@ -203,57 +251,81 @@ function extractTurnTrace(body) {
           target: meta.target || "",
           isError: isErr,
           errorHash: isErr ? firstErrorLineHash(text) : "",
+          snippet: extractFirstLine(text),
         });
       }
     }
   }
 
-  return { mutatingFiles, results };
+  return { messageCount, toolCalls, mutatingFiles, results };
 }
 
-export function detectDelegationRedFlags(body, config = {}) {
-  try {
-    const cfg = { ...DEFAULT_CONFIG, ...(config && typeof config === "object" ? config : {}) };
-    if (cfg.enabled === false || !body || typeof body !== "object") return [];
+function analyzeDelegationBody(body, config = {}) {
+  const cfg = { ...DEFAULT_CONFIG, ...(config && typeof config === "object" ? config : {}) };
+  const loopThreshold = Math.max(2, Number(cfg.loopThreshold) || DEFAULT_CONFIG.loopThreshold);
+  const maxDistinctFiles = Math.max(2, Number(cfg.maxDistinctFiles) || DEFAULT_CONFIG.maxDistinctFiles);
+  const sensitivePatterns = Array.isArray(cfg.sensitivePathPatterns)
+    ? cfg.sensitivePathPatterns
+    : DEFAULT_CONFIG.sensitivePathPatterns;
 
-    const loopThreshold = Math.max(2, Number(cfg.loopThreshold) || DEFAULT_CONFIG.loopThreshold);
-    const maxDistinctFiles = Math.max(2, Number(cfg.maxDistinctFiles) || DEFAULT_CONFIG.maxDistinctFiles);
-    const sensitivePatterns = Array.isArray(cfg.sensitivePathPatterns)
-      ? cfg.sensitivePathPatterns
-      : DEFAULT_CONFIG.sensitivePathPatterns;
+  if (!body || typeof body !== "object") {
+    return {
+      cfg,
+      loopThreshold,
+      maxDistinctFiles,
+      messageCount: 0,
+      toolCalls: [],
+      results: [],
+      maxErrorStreak: 0,
+      distinctFiles: [],
+      sensitiveHits: [],
+      toolsUsed: [],
+      alerts: [],
+    };
+  }
 
-    const { mutatingFiles, results } = extractTurnTrace(body);
-    const alerts = [];
+  const { messageCount, toolCalls, mutatingFiles, results } = extractTurnTrace(body);
+  const distinctFiles = [...new Set(mutatingFiles)];
+  const sensitiveHits = distinctFiles.filter((f) => matchesAnyPattern(f, sensitivePatterns));
 
+  let maxErrorStreak = 0;
+  const last = results[results.length - 1];
+  if (last?.isError) {
+    const sig = `${last.toolName}:${last.target}:${last.errorHash}`;
+    for (let i = results.length - 1; i >= 0; i -= 1) {
+      const r = results[i];
+      if (!r.isError) break;
+      if (`${r.toolName}:${r.target}:${r.errorHash}` !== sig) break;
+      maxErrorStreak += 1;
+    }
+  }
+
+  const toolCounts = new Map();
+  for (const tc of toolCalls) {
+    toolCounts.set(tc.toolName, (toolCounts.get(tc.toolName) || 0) + 1);
+  }
+  const toolsUsed = [...toolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12)
+    .map(([name, count]) => ({ name, count }));
+
+  const alerts = [];
+  if (cfg.enabled !== false) {
     // 1. Trailing consecutive identical tool errors
-    if (results.length >= loopThreshold) {
-      const last = results[results.length - 1];
-      if (last?.isError) {
-        const sig = `${last.toolName}:${last.target}:${last.errorHash}`;
-        let streak = 0;
-        for (let i = results.length - 1; i >= 0; i -= 1) {
-          const r = results[i];
-          if (!r.isError) break;
-          if (`${r.toolName}:${r.target}:${r.errorHash}` !== sig) break;
-          streak += 1;
-        }
-        if (streak >= loopThreshold) {
-          alerts.push({
-            alertType: "error-loop",
-            severity: streak >= loopThreshold + 2 ? "high" : "warning",
-            signature: sig,
-            consecutiveCount: streak,
-            affectedTargets: last.target ? [last.target] : [],
-            toolName: last.toolName,
-            summary: `${streak} consecutive matching errors on ${last.toolName}${last.target ? ` (${last.target})` : ""}`,
-          });
-        }
-      }
+    if (results.length >= loopThreshold && last?.isError && maxErrorStreak >= loopThreshold) {
+      const sig = `${last.toolName}:${last.target}:${last.errorHash}`;
+      alerts.push({
+        alertType: "error-loop",
+        severity: maxErrorStreak >= loopThreshold + 2 ? "high" : "warning",
+        signature: sig,
+        consecutiveCount: maxErrorStreak,
+        affectedTargets: last.target ? [last.target] : [],
+        toolName: last.toolName,
+        summary: `${maxErrorStreak} consecutive matching errors on ${last.toolName}${last.target ? ` (${last.target})` : ""}`,
+      });
     }
 
     // 2. Scope drift (distinct modified files or sensitive paths)
-    const distinctFiles = [...new Set(mutatingFiles)];
-    const sensitiveHits = distinctFiles.filter((f) => matchesAnyPattern(f, sensitivePatterns));
     if (sensitiveHits.length > 0 || distinctFiles.length >= maxDistinctFiles) {
       const reasons = [];
       if (sensitiveHits.length > 0) reasons.push(`sensitive paths (${sensitiveHits.slice(0, 3).join(", ")})`);
@@ -274,8 +346,27 @@ export function detectDelegationRedFlags(body, config = {}) {
         summary: `Scope drift detected: ${reasons.join(" & ")}`,
       });
     }
+  }
 
-    return alerts;
+  return {
+    cfg,
+    loopThreshold,
+    maxDistinctFiles,
+    messageCount,
+    toolCalls,
+    results,
+    maxErrorStreak,
+    distinctFiles,
+    sensitiveHits,
+    toolsUsed,
+    alerts,
+  };
+}
+
+export function detectDelegationRedFlags(body, config = {}) {
+  try {
+    if (config?.enabled === false || !body || typeof body !== "object") return [];
+    return analyzeDelegationBody(body, config).alerts;
   } catch {
     return [];
   }
@@ -285,37 +376,106 @@ export function clearDelegationDedupCache() {
   getDedupCache().clear();
 }
 
-export function emitDelegationRedFlags(context = {}, body, config = {}) {
+export function recordAndEmitDelegationRedFlags(context = {}, body, config = {}) {
   try {
-    const alerts = detectDelegationRedFlags(body, config);
-    const sink = getDelegationAlertSink();
-    if (!alerts.length || !sink) return [];
+    if (!body || typeof body !== "object") return { emitted: [], scanEntry: null };
+    const analysis = analyzeDelegationBody(body, config);
+    const {
+      cfg,
+      loopThreshold,
+      maxDistinctFiles,
+      messageCount,
+      toolCalls,
+      results,
+      maxErrorStreak,
+      distinctFiles,
+      sensitiveHits,
+      toolsUsed,
+      alerts,
+    } = analysis;
 
     const rig = context?.rig || null;
     const seat = context?.seat || null;
+    const modelAgentRunId = context?.modelAgentRunId || null;
     const sessionKey = rig || seat
       ? `rig:${rig || "-"}|seat:${seat || "-"}`
       : `key:${context?.apiKeyId || context?.model || "local"}`;
 
+    const sink = getDelegationAlertSink();
     const dedupCache = getDedupCache();
     const now = Date.now();
     const emitted = [];
-    for (const alert of alerts) {
-      const dedupKey = `${sessionKey}|${alert.alertType}|${alert.signature}`;
-      const prev = dedupCache.get(dedupKey);
-      if (prev && now - prev < DEDUP_TTL_MS) continue;
 
-      if (dedupCache.size >= DEDUP_MAX) {
-        dedupCache.delete(dedupCache.keys().next().value);
+    if (alerts.length && sink) {
+      for (const alert of alerts) {
+        const dedupKey = `${sessionKey}|${alert.alertType}|${alert.signature}`;
+        const prev = dedupCache.get(dedupKey);
+        if (prev && now - prev < DEDUP_TTL_MS) continue;
+
+        if (dedupCache.size >= DEDUP_MAX) {
+          dedupCache.delete(dedupCache.keys().next().value);
+        }
+        dedupCache.set(dedupKey, now);
+
+        const record = { ...alert, sessionKey, rig, seat, modelAgentRunId };
+        emitted.push(record);
+        Promise.resolve(sink(record, context, config)).catch(() => {});
       }
-      dedupCache.set(dedupKey, now);
-
-      const record = { ...alert, sessionKey, rig, seat };
-      emitted.push(record);
-      Promise.resolve(sink(record, context, config)).catch(() => {});
     }
-    return emitted;
+
+    const scanState = getScanState();
+    const status = alerts.length > 0 ? "flagged" : (cfg.enabled === false ? "disabled" : "clean");
+    scanState.stats.totalScans += 1;
+    if (alerts.length > 0) scanState.stats.flaggedScans += 1;
+    else scanState.stats.cleanScans += 1;
+    if (toolCalls.length > 0 || results.length > 0) scanState.stats.toolScans += 1;
+
+    const scanEntry = {
+      id: `dscan-${now}-${++scanState.seq}`,
+      timestamp: new Date(now).toISOString(),
+      sessionKey,
+      rig,
+      seat,
+      model: context?.model || null,
+      modelAgentRunId,
+      status,
+      loopThreshold,
+      maxDistinctFiles,
+      messageCount,
+      toolCallCount: toolCalls.length,
+      toolResultCount: results.length,
+      errorResultCount: results.filter((r) => r.isError).length,
+      maxErrorStreak,
+      toolsUsed,
+      mutatingFiles: distinctFiles.slice(0, 20),
+      sensitiveHits: sensitiveHits.slice(0, 10),
+      alerts: alerts.map((a) => ({
+        alertType: a.alertType,
+        severity: a.severity,
+        summary: a.summary,
+        affectedTargets: a.affectedTargets || [],
+      })),
+      emittedCount: emitted.length,
+      dedupedCount: Math.max(0, alerts.length - emitted.length),
+      recentTrace: results.slice(-15).map((r) => ({
+        toolName: r.toolName,
+        target: r.target || null,
+        isError: Boolean(r.isError),
+        snippet: r.snippet || null,
+      })),
+    };
+
+    scanState.items.unshift(scanEntry);
+    if (scanState.items.length > MAX_SCAN_HISTORY) {
+      scanState.items.length = MAX_SCAN_HISTORY;
+    }
+
+    return { emitted, scanEntry };
   } catch {
-    return [];
+    return { emitted: [], scanEntry: null };
   }
+}
+
+export function emitDelegationRedFlags(context = {}, body, config = {}) {
+  return recordAndEmitDelegationRedFlags(context, body, config).emitted;
 }

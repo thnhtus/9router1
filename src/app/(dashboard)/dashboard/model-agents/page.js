@@ -1,5 +1,14 @@
-import ModelAgentsClient from "./ModelAgentsClient";
+import { Suspense } from "react";
+import UnifiedAgentsClient from "./UnifiedAgentsClient";
+
+export const metadata = {
+  title: "Model Agents & Delegation",
+};
 
 export default function ModelAgentsPage() {
-  return <ModelAgentsClient />;
+  return (
+    <Suspense fallback={null}>
+      <UnifiedAgentsClient />
+    </Suspense>
+  );
 }

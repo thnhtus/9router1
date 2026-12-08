@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -329,6 +329,9 @@ export const TABLES = {
       source: "TEXT NOT NULL DEFAULT 'agent'", // agent | chat
       routeModel: "TEXT",
       endpoint: "TEXT",
+      delegationStatus: "TEXT", // clean | flagged | disabled
+      delegationSummary: "TEXT", // JSON
+      riskMeta: "TEXT", // JSON
       startedAt: "TEXT",
       endedAt: "TEXT",
       createdAt: "TEXT NOT NULL",
@@ -397,11 +400,13 @@ export const TABLES = {
       toolName: "TEXT",
       summary: "TEXT",
       acknowledged: "INTEGER NOT NULL DEFAULT 0",
+      modelAgentRunId: "TEXT",
       createdAt: "TEXT NOT NULL",
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_da_created ON delegationAlerts(createdAt DESC)",
       "CREATE INDEX IF NOT EXISTS idx_da_ack ON delegationAlerts(acknowledged, createdAt DESC)",
+      "CREATE INDEX IF NOT EXISTS idx_da_run ON delegationAlerts(modelAgentRunId, createdAt DESC)",
     ],
   },
   agentAutomations: {

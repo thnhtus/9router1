@@ -23,8 +23,11 @@ export async function register() {
       const { installDelegationAlertSink } = await import("open-sse/services/delegationDetector.js");
       const { createDelegationAlert, pruneOldDelegationAlerts } = await import("@/lib/db/repos/delegationAlertsRepo.js");
       const { fireAgentAutomation } = await import("@/lib/agentRunner/automations.js");
-      installDelegationAlertSink(async (record, _ctx, cfg) => {
-        await createDelegationAlert(record);
+      installDelegationAlertSink(async (record, ctx, cfg) => {
+        await createDelegationAlert({
+          ...record,
+          modelAgentRunId: record.modelAgentRunId || ctx?.modelAgentRunId || null,
+        });
         if (cfg?.fireAutomation) {
           await fireAgentAutomation("delegation-alert", {
             alertType: record.alertType,

@@ -32,7 +32,7 @@ export async function GET(request) {
         try {
           const runs = await listModelAgentRunsForUi(50);
           for (const run of runs) {
-            const stamp = `${run.status}|${run.updatedAt}|${(run.output || "").length}|${run.tokensTotal}`;
+            const stamp = `${run.status}|${run.updatedAt}|${(run.output || "").length}|${run.tokensTotal}|${run.delegationStatus || ""}|${run.riskMeta?.risk || ""}|${run.riskMeta?.level || ""}`;
             if (seen.get(run.id) === stamp) continue;
             seen.set(run.id, stamp);
             push({ type: "run", run });

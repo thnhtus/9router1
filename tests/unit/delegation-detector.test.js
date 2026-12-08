@@ -7,11 +7,15 @@ import {
   installDelegationAlertSink,
   getDelegationAlertSink,
   clearDelegationDedupCache,
+  getDelegationScanHistory,
+  clearDelegationScanHistory,
+  recordAndEmitDelegationRedFlags,
 } from "../../open-sse/services/delegationDetector.js";
 
 describe("Passive Delegation Red-Flag Detector (US4)", () => {
   beforeEach(() => {
     clearDelegationDedupCache();
+    clearDelegationScanHistory();
     installDelegationAlertSink(null);
   });
 
@@ -125,5 +129,69 @@ describe("Passive Delegation Red-Flag Detector (US4)", () => {
     installDelegationAlertSink(null);
     expect(globalThis.__9routerDelegationAlertSink).toBeNull();
     expect(getDelegationAlertSink()).toBeNull();
+  });
+
+  it("records clean and flagged proxy scan history in globalThis with a 100-item ring cap", () => {
+    const cleanBody = {
+      messages: [
+        { role: "user", content: "Inspect README" },
+        { role: "assistant", content: [{ type: "tool_use", id: "r1", name: "read", input: { file_path: "README.md" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "r1", is_error: false, content: "# 9Router\nOK" }] },
+      ],
+    };
+    const flaggedBody = {
+      messages: [
+        { role: "assistant", tool_calls: [{ id: "e1", type: "function", function: { name: "bash", arguments: "{\"target\":\"app.test.js\"}" } }] },
+        { role: "tool", tool_call_id: "e1", content: "Error: boom" },
+        { role: "assistant", tool_calls: [{ id: "e2", type: "function", function: { name: "bash", arguments: "{\"target\":\"app.test.js\"}" } }] },
+        { role: "tool", tool_call_id: "e2", content: "Error: boom" },
+        { role: "assistant", tool_calls: [{ id: "e3", type: "function", function: { name: "bash", arguments: "{\"target\":\"app.test.js\"}" } }] },
+        { role: "tool", tool_call_id: "e3", content: "Error: boom" },
+      ],
+    };
+
+    emitDelegationRedFlags({ model: "anthropic/claude-sonnet" }, cleanBody);
+    emitDelegationRedFlags({ rig: "r2", seat: "s2", model: "worker" }, flaggedBody, { loopThreshold: 3 });
+
+    const hist = getDelegationScanHistory(10);
+    expect(globalThis.__9routerDelegationScanState).toBeTruthy();
+    expect(hist.stats.totalScans).toBe(2);
+    expect(hist.stats.cleanScans).toBe(1);
+    expect(hist.stats.flaggedScans).toBe(1);
+    expect(hist.stats.toolScans).toBe(2);
+    expect(hist.items).toHaveLength(2);
+
+    // Most recent first
+    expect(hist.items[0].status).toBe("flagged");
+    expect(hist.items[0].maxErrorStreak).toBe(3);
+    expect(hist.items[0].toolsUsed[0]).toEqual({ name: "bash", count: 3 });
+    expect(hist.items[0].recentTrace).toHaveLength(3);
+    expect(hist.items[1].status).toBe("clean");
+    expect(hist.items[1].recentTrace[0].snippet).toBe("# 9Router");
+
+    for (let i = 0; i < 105; i += 1) {
+      emitDelegationRedFlags({ model: `m-${i}` }, { messages: [{ role: "user", content: `hi ${i}` }] });
+    }
+    const capped = getDelegationScanHistory(200);
+    expect(capped.items).toHaveLength(100);
+    expect(capped.stats.totalScans).toBe(107);
+  });
+
+  it("returns emitted and scanEntry with modelAgentRunId from recordAndEmitDelegationRedFlags", () => {
+    const received = [];
+    installDelegationAlertSink((rec) => received.push(rec));
+    const body = {
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "1", name: "edit_file", input: { file_path: "src/auth/jwt.js" } }] },
+      ],
+    };
+    const { emitted, scanEntry } = recordAndEmitDelegationRedFlags(
+      { model: "worker", modelAgentRunId: "mrun-123" },
+      body,
+    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].modelAgentRunId).toBe("mrun-123");
+    expect(scanEntry?.modelAgentRunId).toBe("mrun-123");
+    expect(received[0].modelAgentRunId).toBe("mrun-123");
   });
 });

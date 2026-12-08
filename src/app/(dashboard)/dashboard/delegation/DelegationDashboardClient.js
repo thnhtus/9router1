@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { Card, Button, Badge, Input, Toggle } from "@/shared/components";
+import { Card, Button, Badge, Input, Toggle, Modal } from "@/shared/components";
 
 const STATUS_TONE = {
   running: "info",
@@ -29,7 +29,7 @@ function duration(run) {
   return `${Math.floor(secs / 60)}m ${secs % 60}s`;
 }
 
-export default function DelegationDashboardClient() {
+export default function DelegationDashboardClient({ embedded = false, onInspectModelRun } = {}) {
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -40,6 +40,17 @@ export default function DelegationDashboardClient() {
   const [patternsText, setPatternsText] = useState("");
   const [savingCfg, setSavingCfg] = useState(false);
   const [cfgMsg, setCfgMsg] = useState("");
+  const [scanFilter, setScanFilter] = useState("all");
+  const [selectedScan, setSelectedScan] = useState(null);
+  const [selectedAlert, setSelectedAlert] = useState(null);
+  const [selectedTriage, setSelectedTriage] = useState(null);
+  const [selectedRunId, setSelectedRunId] = useState(null);
+  const [runDetail, setRunDetail] = useState(null);
+  const [runDiff, setRunDiff] = useState(null);
+  const [runInterventions, setRunInterventions] = useState([]);
+  const [loadingRunDetail, setLoadingRunDetail] = useState(false);
+  const [expandedPatchPath, setExpandedPatchPath] = useState(null);
+  const [rollingBackPath, setRollingBackPath] = useState("");
 
   const loadOverview = useCallback(async () => {
     try {
@@ -74,7 +85,51 @@ export default function DelegationDashboardClient() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ acknowledged: true }),
     });
+    setSelectedAlert((prev) => (prev?.id === id ? { ...prev, acknowledged: true } : prev));
     loadOverview();
+  };
+
+  const openRunDetail = useCallback(async (id) => {
+    setSelectedRunId(id);
+    setRunDetail(null);
+    setRunDiff(null);
+    setRunInterventions([]);
+    setExpandedPatchPath(null);
+    setLoadingRunDetail(true);
+    try {
+      const [detailRes, diffRes, intRes] = await Promise.all([
+        fetch(`/api/cli-agents/runs/${id}`, { cache: "no-store" }),
+        fetch(`/api/cli-agents/runs/${id}/diff`, { cache: "no-store" }),
+        fetch(`/api/cli-agents/runs/${id}/interventions`, { cache: "no-store" }),
+      ]);
+      if (detailRes.ok) setRunDetail(await detailRes.json());
+      if (diffRes.ok) setRunDiff(await diffRes.json());
+      if (intRes.ok) {
+        const d = await intRes.json();
+        setRunInterventions(d.interventions || []);
+      }
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingRunDetail(false);
+    }
+  }, []);
+
+  const rollbackFile = async (runId, filePath) => {
+    setRollingBackPath(filePath);
+    try {
+      const res = await fetch(`/api/cli-agents/runs/${runId}/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths: [filePath] }),
+      });
+      if (res.ok) {
+        await openRunDetail(runId);
+        loadOverview();
+      }
+    } finally {
+      setRollingBackPath("");
+    }
   };
 
   const clearAcknowledged = async () => {
@@ -112,8 +167,18 @@ export default function DelegationDashboardClient() {
 
   const runs = overview?.runs;
   const alertsData = overview?.alerts;
+  const scansData = overview?.scans;
   const guardrails = overview?.guardrails;
   const highRisk = overview?.highRiskTriage || [];
+
+  const scanStats = scansData?.stats || { totalScans: 0, cleanScans: 0, flaggedScans: 0, toolScans: 0 };
+  const scanItems = scansData?.items || [];
+  const filteredScans = scanItems.filter((s) => {
+    if (scanFilter === "flagged") return s.status === "flagged";
+    if (scanFilter === "clean") return s.status === "clean";
+    if (scanFilter === "tools") return s.toolCallCount > 0 || s.toolResultCount > 0;
+    return true;
+  });
 
   const filteredAlerts = (alertsData?.items || []).filter((a) => {
     if (onlyUnack && a.acknowledged) return false;
@@ -124,12 +189,16 @@ export default function DelegationDashboardClient() {
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold text-foreground">Delegation Tracking</h1>
-          <p className="text-sm text-muted-foreground">
-            Unified view of bounded CLI runs, workspace scope rollbacks, passive red-flag alerts, high-risk triage, and MCP policies.
-          </p>
-        </div>
+        {!embedded ? (
+          <div>
+            <h1 className="text-lg font-semibold text-foreground">Delegation Tracking</h1>
+            <p className="text-sm text-muted-foreground">
+              Unified view of bounded CLI runs, workspace scope rollbacks, passive red-flag alerts, high-risk triage, and MCP policies.
+            </p>
+          </div>
+        ) : (
+          <div />
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <Link href="/dashboard/cli-agents">
             <Button size="sm">Launch Bounded Run</Button>
@@ -187,14 +256,120 @@ export default function DelegationDashboardClient() {
         <Card padding="md">
           <p className="text-xs text-muted-foreground">Active Guardrails</p>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums">{guardrails?.mcpPolicies?.protectedCount ?? 0}</span>
-            <span className="text-xs text-muted-foreground">MCP profiles bounded</span>
+            <span className="text-2xl font-semibold tabular-nums">{scanStats.totalScans}</span>
+            <span className="text-xs text-muted-foreground">proxy scans</span>
           </div>
           <p className="mt-2 text-xs tabular-nums text-muted-foreground">
-            monitor {guardrails?.monitor?.enabled ? `ON (≥${guardrails.monitor.loopThreshold})` : "OFF"} · presets {guardrails?.presets?.enabledCount ?? 0}/{guardrails?.presets?.totalCount ?? 3}
+            clean {scanStats.cleanScans} · flagged {scanStats.flaggedScans} · MCP {guardrails?.mcpPolicies?.protectedCount ?? 0} · presets {guardrails?.presets?.enabledCount ?? 0}/{guardrails?.presets?.totalCount ?? 3}
           </p>
         </Card>
       </div>
+
+      <Card padding="none" className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
+          <div className="flex items-center gap-2">
+            <h2 className="text-[15px] font-semibold tracking-tight">Monitored Proxy Activity</h2>
+            <Badge variant="default">{scanStats.totalScans} scanned</Badge>
+            {scanStats.flaggedScans > 0 && (
+              <Badge variant="error">{scanStats.flaggedScans} flagged</Badge>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: "all", label: `All (${scanItems.length})` },
+              { id: "tools", label: `With tools (${scanItems.filter((s) => s.toolCallCount > 0 || s.toolResultCount > 0).length})` },
+              { id: "flagged", label: `Flagged (${scanItems.filter((s) => s.status === "flagged").length})` },
+              { id: "clean", label: `Clean (${scanItems.filter((s) => s.status === "clean").length})` },
+            ].map((tab) => (
+              <Button
+                key={tab.id}
+                size="sm"
+                variant={scanFilter === tab.id ? "primary" : "ghost"}
+                onClick={() => setScanFilter(tab.id)}
+              >
+                {tab.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[54rem] table-fixed text-sm">
+            <thead className="bg-card">
+              <tr className="border-b">
+                <th className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Time</th>
+                <th className="w-[6.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
+                <th className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Session / Model</th>
+                <th className="w-[13rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trace Activity</th>
+                <th className="w-[12rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Files / Alerts</th>
+                <th className="w-[6rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredScans.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-5 py-6 text-center text-muted-foreground">
+                    No matching proxy scans recorded in this server session yet.
+                  </td>
+                </tr>
+              )}
+              {filteredScans.slice(0, 25).map((s) => (
+                <tr
+                  key={s.id}
+                  onClick={() => setSelectedScan(s)}
+                  className="cursor-pointer border-b last:border-0 hover:bg-muted/30"
+                >
+                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{fmtTime(s.timestamp)}</td>
+                  <td className="px-5 py-2.5">
+                    <Badge variant={s.status === "flagged" ? "error" : s.status === "clean" ? "success" : "default"} dot>
+                      {s.status}
+                    </Badge>
+                  </td>
+                  <td className="px-5 py-2.5">
+                    <p className="truncate font-mono text-xs text-foreground">{s.model || "—"}</p>
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">{s.sessionKey}</p>
+                  </td>
+                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">
+                    {s.messageCount} msgs · {s.toolCallCount} tools · {s.errorResultCount} errs
+                  </td>
+                  <td className="px-5 py-2.5 text-xs">
+                    {s.alerts?.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {s.alerts.map((al, idx) => (
+                          <Badge key={idx} variant={al.severity === "high" ? "error" : "warning"}>{al.alertType}</Badge>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        {s.mutatingFiles?.length ? `${s.mutatingFiles.length} file(s)` : "No drift"}
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-5 py-2.5 text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      {s.modelAgentRunId && onInspectModelRun && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={(e) => { e.stopPropagation(); onInspectModelRun(s.modelAgentRunId); }}
+                        >
+                          Inspect Run
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={(e) => { e.stopPropagation(); setSelectedScan(s); }}
+                      >
+                        Details
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
 
       <Card padding="none" className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
@@ -279,7 +454,11 @@ export default function DelegationDashboardClient() {
             <p className="px-5 py-6 text-center text-sm text-muted-foreground">No matching red-flag alerts.</p>
           )}
           {filteredAlerts.map((a) => (
-            <div key={a.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs">
+            <div
+              key={a.id}
+              onClick={() => setSelectedAlert(a)}
+              className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-muted/30"
+            >
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant={a.severity === "high" ? "error" : "warning"}>{a.alertType}</Badge>
@@ -295,9 +474,33 @@ export default function DelegationDashboardClient() {
                   </p>
                 )}
               </div>
-              {!a.acknowledged && (
-                <Button size="sm" variant="outline" onClick={() => acknowledge(a.id)}>Acknowledge</Button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {a.modelAgentRunId && onInspectModelRun && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={(e) => { e.stopPropagation(); onInspectModelRun(a.modelAgentRunId); }}
+                  >
+                    Inspect Run
+                  </Button>
+                )}
+                {!a.acknowledged && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={(e) => { e.stopPropagation(); acknowledge(a.id); }}
+                  >
+                    Acknowledge
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={(e) => { e.stopPropagation(); setSelectedAlert(a); }}
+                >
+                  Details
+                </Button>
+              </div>
             </div>
           ))}
         </div>
@@ -320,14 +523,19 @@ export default function DelegationDashboardClient() {
                 <th className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Goal / Prompt</th>
                 <th className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Scope (in/out/forb/rb)</th>
                 <th className="w-[6rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Duration</th>
+                <th className="w-[6rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground">Action</th>
               </tr>
             </thead>
             <tbody>
               {(runs?.recentRuns || []).length === 0 && (
-                <tr><td colSpan={6} className="px-5 py-6 text-center text-muted-foreground">No local CLI agent runs yet.</td></tr>
+                <tr><td colSpan={7} className="px-5 py-6 text-center text-muted-foreground">No local CLI agent runs yet.</td></tr>
               )}
               {(runs?.recentRuns || []).map((r) => (
-                <tr key={r.id} className="border-b last:border-0">
+                <tr
+                  key={r.id}
+                  onClick={() => openRunDetail(r.id)}
+                  className="cursor-pointer border-b last:border-0 hover:bg-muted/30"
+                >
                   <td className="px-5 py-2.5">
                     <Badge variant={STATUS_TONE[r.status] || "default"} dot>{r.status}</Badge>
                   </td>
@@ -344,6 +552,15 @@ export default function DelegationDashboardClient() {
                     {r.counts.inScope}/{r.counts.outOfScope}/{r.counts.forbidden}/{r.rolledBackCount}
                   </td>
                   <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{duration(r)}</td>
+                  <td className="px-5 py-2.5 text-right">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={(e) => { e.stopPropagation(); openRunDetail(r.id); }}
+                    >
+                      Details
+                    </Button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -364,8 +581,12 @@ export default function DelegationDashboardClient() {
               <p className="px-5 py-6 text-center text-sm text-muted-foreground">No high-risk triage decisions logged yet.</p>
             )}
             {highRisk.map((ev) => (
-              <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs">
-                <div className="min-w-0">
+              <div
+                key={ev.id}
+                onClick={() => setSelectedTriage(ev)}
+                className="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs hover:bg-muted/30"
+              >
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant="error">L{ev.level ?? "?"}</Badge>
                     <span className="font-mono font-medium text-foreground break-all">{ev.choice}</span>
@@ -375,9 +596,18 @@ export default function DelegationDashboardClient() {
                   </div>
                   <p className="mt-0.5 text-muted-foreground">{ev.comboName} · {fmtTime(ev.createdAt)}</p>
                 </div>
-                {ev.latencyMs != null && (
-                  <span className="tabular-nums text-muted-foreground">{Math.round(ev.latencyMs)}ms</span>
-                )}
+                <div className="flex items-center gap-2">
+                  {ev.latencyMs != null && (
+                    <span className="tabular-nums text-muted-foreground">{Math.round(ev.latencyMs)}ms</span>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={(e) => { e.stopPropagation(); setSelectedTriage(ev); }}
+                  >
+                    Details
+                  </Button>
+                </div>
               </div>
             ))}
           </div>
@@ -415,6 +645,466 @@ export default function DelegationDashboardClient() {
           </div>
         </Card>
       </div>
+
+      {/* Proxy Scan Detail Modal */}
+      <Modal
+        isOpen={!!selectedScan}
+        onClose={() => setSelectedScan(null)}
+        title="Proxy Scan Details"
+        size="xl"
+        footer={
+          <div className="flex items-center gap-2">
+            {selectedScan?.modelAgentRunId && onInspectModelRun && (
+              <Button onClick={() => { const id = selectedScan.modelAgentRunId; setSelectedScan(null); onInspectModelRun(id); }}>
+                Inspect Model Run
+              </Button>
+            )}
+            <Button variant="outline" onClick={() => setSelectedScan(null)}>Close</Button>
+          </div>
+        }
+      >
+        {selectedScan && (
+          <div className="flex flex-col gap-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+              <div>
+                <p className="text-muted-foreground">Scan ID</p>
+                <p className="font-mono text-foreground break-all">{selectedScan.id}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Time</p>
+                <p className="text-foreground">{fmtTime(selectedScan.timestamp)}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Status</p>
+                <Badge variant={selectedScan.status === "flagged" ? "error" : selectedScan.status === "clean" ? "success" : "default"}>
+                  {selectedScan.status}
+                </Badge>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Model</p>
+                <p className="font-mono text-foreground break-all">{selectedScan.model || "—"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Session Key</p>
+                <p className="font-mono text-foreground break-all">{selectedScan.sessionKey}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Rig / Seat</p>
+                <p className="font-mono text-foreground">{selectedScan.rig || "—"} / {selectedScan.seat || "—"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Messages / Tools</p>
+                <p className="tabular-nums text-foreground">
+                  {selectedScan.messageCount} msgs · {selectedScan.toolCallCount} calls · {selectedScan.toolResultCount} results
+                </p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Errors / Streak</p>
+                <p className="tabular-nums text-foreground">
+                  {selectedScan.errorResultCount} errs · streak {selectedScan.maxErrorStreak}/{selectedScan.loopThreshold}
+                </p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Alerts Emitted / Deduped</p>
+                <p className="tabular-nums text-foreground">
+                  {selectedScan.emittedCount} emitted · {selectedScan.dedupedCount} deduped
+                </p>
+              </div>
+            </div>
+
+            {selectedScan.toolsUsed?.length > 0 && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Tools Used</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedScan.toolsUsed.map((t) => (
+                    <Badge key={t.name} variant="default">{t.name} ×{t.count}</Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedScan.mutatingFiles?.length > 0 && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">
+                  Modified Files ({selectedScan.mutatingFiles.length}/{selectedScan.maxDistinctFiles})
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedScan.mutatingFiles.map((f) => {
+                    const isSens = (selectedScan.sensitiveHits || []).includes(f);
+                    return (
+                      <Badge key={f} variant={isSens ? "error" : "default"}>
+                        {f}{isSens ? " (sensitive)" : ""}
+                      </Badge>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {selectedScan.alerts?.length > 0 && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Triggered Alerts</p>
+                <div className="flex flex-col gap-2">
+                  {selectedScan.alerts.map((al, i) => (
+                    <div key={i} className="rounded-md border border-destructive/30 bg-destructive/10 p-2.5">
+                      <div className="flex items-center gap-2">
+                        <Badge variant={al.severity === "high" ? "error" : "warning"}>{al.alertType}</Badge>
+                        <span className="font-medium text-foreground">{al.summary}</span>
+                      </div>
+                      {al.affectedTargets?.length > 0 && (
+                        <p className="mt-1 font-mono text-[11px] text-muted-foreground break-all">
+                          {al.affectedTargets.join(", ")}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <p className="mb-1.5 font-medium text-foreground">
+                Recent Tool Execution Trace ({selectedScan.recentTrace?.length || 0})
+              </p>
+              {!selectedScan.recentTrace?.length ? (
+                <p className="rounded-md border p-3 text-muted-foreground">No tool results in this request payload.</p>
+              ) : (
+                <div className="overflow-x-auto rounded-md border">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-muted/30">
+                      <tr className="border-b">
+                        <th className="w-8 px-3 py-2">#</th>
+                        <th className="w-32 px-3 py-2">Tool</th>
+                        <th className="w-40 px-3 py-2">Target</th>
+                        <th className="w-20 px-3 py-2">Result</th>
+                        <th className="px-3 py-2">Snippet</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedScan.recentTrace.map((t, idx) => (
+                        <tr key={idx} className="border-b last:border-0">
+                          <td className="px-3 py-1.5 tabular-nums text-muted-foreground">{idx + 1}</td>
+                          <td className="px-3 py-1.5 font-mono">{t.toolName}</td>
+                          <td className="px-3 py-1.5 font-mono text-muted-foreground break-all">{t.target || "—"}</td>
+                          <td className="px-3 py-1.5">
+                            <Badge variant={t.isError ? "error" : "success"}>{t.isError ? "error" : "ok"}</Badge>
+                          </td>
+                          <td className="px-3 py-1.5 font-mono text-[11px] text-muted-foreground break-all">
+                            {t.snippet || "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Alert Detail Modal */}
+      <Modal
+        isOpen={!!selectedAlert}
+        onClose={() => setSelectedAlert(null)}
+        title="Red-Flag Alert Details"
+        size="xl"
+        footer={
+          <div className="flex items-center gap-2">
+            {selectedAlert?.modelAgentRunId && onInspectModelRun && (
+              <Button variant="outline" onClick={() => { const id = selectedAlert.modelAgentRunId; setSelectedAlert(null); onInspectModelRun(id); }}>
+                Inspect Model Run
+              </Button>
+            )}
+            {selectedAlert && !selectedAlert.acknowledged && (
+              <Button onClick={() => acknowledge(selectedAlert.id)}>Acknowledge</Button>
+            )}
+            <Button variant="outline" onClick={() => setSelectedAlert(null)}>Close</Button>
+          </div>
+        }
+      >
+        {selectedAlert && (
+          <div className="flex flex-col gap-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+              <div>
+                <p className="text-muted-foreground">Alert ID</p>
+                <p className="font-mono text-foreground break-all">{selectedAlert.id}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Type / Severity</p>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <Badge variant={selectedAlert.severity === "high" ? "error" : "warning"}>{selectedAlert.alertType}</Badge>
+                  <span className="text-foreground">{selectedAlert.severity}</span>
+                </div>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Status</p>
+                <Badge variant={selectedAlert.acknowledged ? "success" : "warning"}>
+                  {selectedAlert.acknowledged ? "acknowledged" : "unacknowledged"}
+                </Badge>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Session Key</p>
+                <p className="font-mono text-foreground break-all">{selectedAlert.sessionKey}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Rig / Seat</p>
+                <p className="font-mono text-foreground">{selectedAlert.rig || "—"} / {selectedAlert.seat || "—"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Profile / Tool</p>
+                <p className="font-mono text-foreground">{selectedAlert.profileSlug || "—"} / {selectedAlert.toolName || "—"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Count</p>
+                <p className="tabular-nums text-foreground">{selectedAlert.consecutiveCount}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Signature</p>
+                <p className="font-mono text-foreground break-all">{selectedAlert.signature}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Created At</p>
+                <p className="text-foreground">{fmtTime(selectedAlert.createdAt)}</p>
+              </div>
+            </div>
+
+            <div>
+              <p className="mb-1 font-medium text-foreground">Summary</p>
+              <p className="rounded-md border bg-muted/10 p-3 text-sm text-foreground break-all">{selectedAlert.summary}</p>
+            </div>
+
+            {selectedAlert.affectedTargets?.length > 0 && (
+              <div>
+                <p className="mb-1 font-medium text-foreground">Affected Targets ({selectedAlert.affectedTargets.length})</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedAlert.affectedTargets.map((t) => (
+                    <Badge key={t} variant="default">{t}</Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Bounded Run Detail Modal */}
+      <Modal
+        isOpen={!!selectedRunId}
+        onClose={() => setSelectedRunId(null)}
+        title={`Bounded Run Details${runDetail?.provider ? ` (${runDetail.provider})` : ""}`}
+        size="xl"
+        footer={<Button variant="outline" onClick={() => setSelectedRunId(null)}>Close</Button>}
+      >
+        {loadingRunDetail ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">Loading run details, diff, and interventions...</p>
+        ) : !runDetail ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">Run details unavailable.</p>
+        ) : (
+          <div className="flex flex-col gap-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+              <div>
+                <p className="text-muted-foreground">Run ID</p>
+                <p className="font-mono text-foreground break-all">{runDetail.id}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Status / Level</p>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <Badge variant={STATUS_TONE[runDetail.status] || "default"}>{runDetail.status}</Badge>
+                  <Badge variant="info">{runDetail.delegationLevel || "full"}</Badge>
+                </div>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Duration</p>
+                <p className="tabular-nums text-foreground">{duration(runDetail)}</p>
+              </div>
+              <div className="col-span-2">
+                <p className="text-muted-foreground">Workspace (cwd)</p>
+                <p className="font-mono text-foreground break-all">{runDetail.cwd || "—"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Session / Parent</p>
+                <p className="font-mono text-foreground break-all">
+                  {runDetail.sessionRef || "—"} / {runDetail.parentRunId || "—"}
+                </p>
+              </div>
+            </div>
+
+            {runDetail.delegationContract && (
+              <div className="rounded-md border p-3">
+                <p className="mb-2 font-medium text-foreground">5-Part Delegation Contract</p>
+                <div className="grid gap-2">
+                  <p><span className="text-muted-foreground">Goal:</span> {runDetail.delegationContract.goal}</p>
+                  <p className="font-mono"><span className="font-sans text-muted-foreground">In-Scope:</span> {(runDetail.delegationContract.inScope || []).join(", ") || "(unbounded)"}</p>
+                  <p className="font-mono"><span className="font-sans text-muted-foreground">Out-of-Scope:</span> {(runDetail.delegationContract.outOfScope || []).join(", ") || "(none)"}</p>
+                  <p><span className="text-muted-foreground">Ambiguity Protocol:</span> {runDetail.delegationContract.ambiguityProtocol}</p>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <p className="mb-1.5 font-medium text-foreground">Workspace Diff ({runDiff?.files?.length || 0} files)</p>
+              {!runDiff?.available ? (
+                <p className="rounded-md border p-3 text-muted-foreground">{runDiff?.reason || "Diff unavailable for this workspace."}</p>
+              ) : runDiff.files.length === 0 ? (
+                <p className="rounded-md border p-3 text-muted-foreground">No file changes detected relative to baseline.</p>
+              ) : (
+                <div className="divide-y rounded-md border">
+                  {runDiff.files.map((f) => {
+                    const isActive = ["queued", "running", "soft_interrupting"].includes(runDetail.status);
+                    return (
+                      <div key={f.path} className="p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant={f.scopeClass === "forbidden" ? "error" : f.scopeClass === "out-of-scope" ? "warning" : "success"}>
+                              {f.scopeClass}
+                            </Badge>
+                            <span className="font-mono text-foreground break-all">{f.path}</span>
+                            {f.rolledBack && <Badge variant="info">rolled back</Badge>}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {f.patch && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setExpandedPatchPath((p) => (p === f.path ? null : f.path))}
+                              >
+                                {expandedPatchPath === f.path ? "Hide patch" : "View patch"}
+                              </Button>
+                            )}
+                            {!f.rolledBack && !isActive && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                loading={rollingBackPath === f.path}
+                                onClick={() => rollbackFile(runDetail.id, f.path)}
+                              >
+                                Rollback
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        {expandedPatchPath === f.path && f.patch && (
+                          <pre className="mt-2 max-h-56 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] whitespace-pre-wrap">
+                            {f.patch}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {runInterventions.length > 0 && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Interventions ({runInterventions.length})</p>
+                <div className="flex flex-col gap-2">
+                  {runInterventions.map((iv) => (
+                    <div key={iv.id} className="rounded-md border p-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="warning">{iv.triggerType}</Badge>
+                        {iv.degraded && <Badge variant="default">degraded</Badge>}
+                        <span className="text-muted-foreground">{fmtTime(iv.createdAt)}</span>
+                      </div>
+                      {iv.reason && <p className="mt-1 text-foreground">{iv.reason}</p>}
+                      {iv.stateReport && (
+                        <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] whitespace-pre-wrap">
+                          {iv.stateReport}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {runDetail.logTail && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Log Tail</p>
+                <pre className="max-h-48 overflow-auto rounded-md border bg-muted/30 p-2.5 font-mono text-[11px] whitespace-pre-wrap">
+                  {runDetail.logTail}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* High-Risk Triage Detail Modal */}
+      <Modal
+        isOpen={!!selectedTriage}
+        onClose={() => setSelectedTriage(null)}
+        title="High-Risk Triage Decision (Jev)"
+        size="xl"
+        footer={<Button variant="outline" onClick={() => setSelectedTriage(null)}>Close</Button>}
+      >
+        {selectedTriage && (
+          <div className="flex flex-col gap-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+              <div>
+                <p className="text-muted-foreground">Log ID</p>
+                <p className="font-mono text-foreground">{selectedTriage.id}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Level / Status</p>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <Badge variant="error">L{selectedTriage.level ?? "?"}</Badge>
+                  <span className="text-foreground">HTTP {selectedTriage.status ?? "—"}</span>
+                </div>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Latency / Confidence</p>
+                <p className="tabular-nums text-foreground">
+                  {selectedTriage.latencyMs != null ? `${Math.round(selectedTriage.latencyMs)}ms` : "—"} ·{" "}
+                  {selectedTriage.confidence != null ? selectedTriage.confidence : "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Combo / Router</p>
+                <p className="font-mono text-foreground">{selectedTriage.comboName} ({selectedTriage.routerModel || "—"})</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Selected Model</p>
+                <p className="font-mono text-foreground break-all">{selectedTriage.choice}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Jev Raw Choice</p>
+                <p className="font-mono text-foreground break-all">{selectedTriage.jevChoice || "—"}</p>
+              </div>
+            </div>
+
+            <div>
+              <p className="mb-1.5 font-medium text-foreground">Risk Reasons</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(selectedTriage.riskReasons || []).map((r) => (
+                  <Badge key={r} variant="warning">{r}</Badge>
+                ))}
+              </div>
+            </div>
+
+            {selectedTriage.peers?.length > 0 && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Eligible Peers at L{selectedTriage.level}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedTriage.peers.map((p) => (
+                    <Badge key={p} variant="default">{p}</Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selectedTriage.promptPreview && (
+              <div>
+                <p className="mb-1.5 font-medium text-foreground">Prompt Context Preview</p>
+                <pre className="max-h-56 overflow-auto rounded-md border bg-muted/30 p-3 font-mono text-[11px] whitespace-pre-wrap">
+                  {selectedTriage.promptPreview}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

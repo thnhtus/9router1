@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   appendModelAgentRequest, createChatModelAgentRun, incrementModelAgentTokens, updateModelAgentRun,
 } from "../db/repos/modelAgentRunsRepo.js";
+import { redactDelegationText, redactStringArray } from "../agentRunner/redact.js";
 
 const als = (globalThis.__modelAgentTraceAls ??= new AsyncLocalStorage());
 const RUN_HEADER = "x-9r-model-agent-run";
@@ -105,6 +106,47 @@ export function markModelAgentRequestProvider({ provider, model }) {
 }
 
 export const getModelAgentTrace = () => als.getStore();
+
+export function attachRunDelegationMeta(scanEntry) {
+  const trace = als.getStore();
+  if (!trace?.runId || !scanEntry) return;
+  try {
+    const delegationSummary = {
+      scanId: scanEntry.id || null,
+      status: scanEntry.status || "clean",
+      toolCallCount: Number(scanEntry.toolCallCount || 0),
+      toolResultCount: Number(scanEntry.toolResultCount || 0),
+      errorResultCount: Number(scanEntry.errorResultCount || 0),
+      maxErrorStreak: Number(scanEntry.maxErrorStreak || 0),
+      toolsUsed: Array.isArray(scanEntry.toolsUsed) ? scanEntry.toolsUsed.slice(0, 10) : [],
+      mutatingFiles: redactStringArray(scanEntry.mutatingFiles || []).slice(0, 20),
+      sensitiveHits: redactStringArray(scanEntry.sensitiveHits || []).slice(0, 10),
+      alerts: Array.isArray(scanEntry.alerts)
+        ? scanEntry.alerts.map((a) => ({
+            alertType: a.alertType,
+            severity: a.severity,
+            summary: redactDelegationText(a.summary || ""),
+            affectedTargets: redactStringArray(a.affectedTargets || []),
+          }))
+        : [],
+      updatedAt: new Date().toISOString(),
+    };
+    updateModelAgentRun(trace.runId, {
+      delegationStatus: scanEntry.status || null,
+      delegationSummary,
+    }).catch(() => {});
+  } catch {}
+}
+
+export function attachRunRiskMeta(riskMeta) {
+  const trace = als.getStore();
+  if (!trace?.runId || !riskMeta) return;
+  try {
+    updateModelAgentRun(trace.runId, {
+      riskMeta: { ...riskMeta, updatedAt: new Date().toISOString() },
+    }).catch(() => {});
+  } catch {}
+}
 
 const CHAT_RUN_IDLE_MS = 15 * 60 * 1000;
 

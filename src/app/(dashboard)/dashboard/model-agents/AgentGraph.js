@@ -492,6 +492,12 @@ export default function AgentGraph({ runs = [], onSelect }) {
             const failed = status === "failed";
             const pending = status === "queued" || status === "interrupted" || status === "pending";
             const busy = actor.type === "agent" && (actor.runs.some((r) => r.status === "running") || actor.reqItems?.some((x) => x.request.status === "pending"));
+            const flagged = actor.type === "agent"
+              ? actor.runs.some((r) => r.delegationStatus === "flagged")
+              : run?.delegationStatus === "flagged";
+            const highRiskRun = actor.type === "agent"
+              ? actor.runs.find((r) => r.riskMeta?.risk === "high")
+              : (run?.riskMeta?.risk === "high" ? run : null);
             const isLead = actor.type === "lead";
             const dimmed = focusSet && !focusSet.has(actor.id);
             const isSelected = selected === actor.id;
@@ -518,9 +524,9 @@ export default function AgentGraph({ runs = [], onSelect }) {
                     width: size,
                     height: size,
                     borderRadius: isLead ? 16 : 14,
-                    borderColor: failed
+                    borderColor: failed || flagged
                       ? "#ef4444"
-                      : pending
+                      : pending || highRiskRun
                         ? "#f59e0b"
                         : isLead || busy
                           ? `color-mix(in srgb, ${hue} 50%, var(--border))`
@@ -561,6 +567,24 @@ export default function AgentGraph({ runs = [], onSelect }) {
                         <circle cx="12" cy="12" r="9" />
                         <path d="M12 7v5l3 2" />
                       </svg>
+                    </span>
+                  )}
+                  {flagged && (
+                    <span
+                      title="Delegation red-flag detected"
+                      aria-hidden="true"
+                      className="absolute -bottom-1.5 -left-1.5 grid size-[18px] place-items-center rounded-full border-2 border-background bg-red-500 text-[10px] font-bold text-white"
+                    >
+                      ⚑
+                    </span>
+                  )}
+                  {highRiskRun && (
+                    <span
+                      title={`High-risk triage floor (L${highRiskRun.riskMeta?.level ?? "?"})`}
+                      aria-hidden="true"
+                      className="absolute -bottom-1.5 -right-1.5 rounded-full border-2 border-background bg-amber-500 px-1 text-[9px] font-bold leading-[14px] text-amber-950"
+                    >
+                      L{highRiskRun.riskMeta?.level ?? "!"}
                     </span>
                   )}
                 </button>
@@ -638,11 +662,27 @@ export default function AgentGraph({ runs = [], onSelect }) {
                 </div>
               ) : selectedActor.run ? (
                 <div className="grid gap-2 text-xs">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="size-2 rounded-full" style={{ background: STATUS_COLOR[selectedActor.run.status] || "var(--muted-foreground)" }} />
                     <span className="capitalize">{selectedActor.run.status}</span>
                     <span className="text-muted-foreground">·</span>
                     <span>{Number(selectedActor.run.tokensTotal || 0).toLocaleString()} tokens</span>
+                    {selectedActor.run.delegationStatus && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          selectedActor.run.delegationStatus === "flagged"
+                            ? "bg-red-500/15 text-red-600 dark:text-red-400"
+                            : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                        }`}
+                      >
+                        {selectedActor.run.delegationStatus}
+                      </span>
+                    )}
+                    {selectedActor.run.riskMeta?.risk === "high" && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                        L{selectedActor.run.riskMeta.level ?? "?"} high
+                      </span>
+                    )}
                   </div>
                   {selectedActor.run.error && <p className="text-red-600 dark:text-red-400">{selectedActor.run.error}</p>}
                   <div>

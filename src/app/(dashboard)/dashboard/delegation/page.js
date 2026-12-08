@@ -1,9 +1,5 @@
-import DelegationDashboardClient from "./DelegationDashboardClient";
-
-export const metadata = {
-  title: "Delegation Tracking",
-};
+import { redirect } from "next/navigation";
 
 export default function DelegationPage() {
-  return <DelegationDashboardClient />;
+  redirect("/dashboard/model-agents?tab=delegation");
 }

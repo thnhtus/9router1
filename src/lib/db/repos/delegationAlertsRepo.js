@@ -22,6 +22,7 @@ function rowToAlert(row) {
     toolName: row.toolName || null,
     summary: row.summary || "",
     acknowledged: Boolean(row.acknowledged),
+    modelAgentRunId: row.modelAgentRunId || null,
     createdAt: row.createdAt,
   };
 }
@@ -38,6 +39,7 @@ export async function createDelegationAlert({
   profileSlug = null,
   toolName = null,
   summary = "",
+  modelAgentRunId = null,
 }) {
   const db = await getAdapter();
   const id = newId();
@@ -49,8 +51,8 @@ export async function createDelegationAlert({
   db.run(
     `INSERT INTO ${TABLE}(
       id, sessionKey, rig, seat, alertType, severity, signature,
-      consecutiveCount, affectedTargets, profileSlug, toolName, summary, acknowledged, createdAt
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?)`,
+      consecutiveCount, affectedTargets, profileSlug, toolName, summary, acknowledged, modelAgentRunId, createdAt
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`,
     [
       id,
       String(sessionKey || "default").slice(0, 200),
@@ -64,13 +66,14 @@ export async function createDelegationAlert({
       profileSlug ? String(profileSlug).slice(0, 120) : null,
       toolName ? String(toolName).slice(0, 160) : null,
       safeSummary,
+      modelAgentRunId ? String(modelAgentRunId).slice(0, 120) : null,
       ts,
     ],
   );
   return rowToAlert(db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]));
 }
 
-export async function listDelegationAlerts({ acknowledged, alertType, limit = 50 } = {}) {
+export async function listDelegationAlerts({ acknowledged, alertType, modelAgentRunId, limit = 50 } = {}) {
   const db = await getAdapter();
   const clauses = [];
   const params = [];
@@ -81,6 +84,10 @@ export async function listDelegationAlerts({ acknowledged, alertType, limit = 50
   if (alertType && typeof alertType === "string") {
     clauses.push("alertType = ?");
     params.push(alertType);
+  }
+  if (modelAgentRunId && typeof modelAgentRunId === "string") {
+    clauses.push("modelAgentRunId = ?");
+    params.push(modelAgentRunId);
   }
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const capped = Math.min(Math.max(Number(limit) || 50, 1), 200);

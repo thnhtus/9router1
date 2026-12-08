@@ -1,4 +1,5 @@
 import { getAdapter } from "../driver.js";
+import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
 const TABLE = "modelAgentRuns";
 const OUTPUT_CAP = 64 * 1024;
@@ -13,7 +14,15 @@ function parseRequests(raw) {
 
 function shape(row) {
   if (!row) return null;
-  return { ...row, output: row.output || "", tokensTotal: Number(row.tokensTotal || 0), requests: parseRequests(row.requests) };
+  return {
+    ...row,
+    output: row.output || "",
+    tokensTotal: Number(row.tokensTotal || 0),
+    requests: parseRequests(row.requests),
+    delegationStatus: row.delegationStatus || null,
+    delegationSummary: parseJson(row.delegationSummary, null),
+    riskMeta: parseJson(row.riskMeta, null),
+  };
 }
 
 export async function createModelAgentRun({ id, model, prompt }) {
@@ -59,11 +68,19 @@ export async function listModelAgentRuns({ limit = 50 } = {}) {
 
 export async function updateModelAgentRun(id, patch) {
   const db = await getAdapter();
-  const allowed = ["status", "error", "tokensTotal", "startedAt", "endedAt", "output", "requests"];
+  const allowed = ["status", "error", "tokensTotal", "startedAt", "endedAt", "output", "requests", "delegationStatus", "delegationSummary", "riskMeta"];
+  const jsonCols = new Set(["delegationSummary", "riskMeta"]);
   const sets = [];
   const vals = [];
   for (const k of allowed) {
-    if (patch[k] !== undefined) { sets.push(`${k} = ?`); vals.push(patch[k]); }
+    if (patch[k] !== undefined) {
+      sets.push(`${k} = ?`);
+      if (jsonCols.has(k)) {
+        vals.push(patch[k] === null ? null : (typeof patch[k] === "string" ? patch[k] : stringifyJson(patch[k])));
+      } else {
+        vals.push(patch[k]);
+      }
+    }
   }
   if (!sets.length) return getModelAgentRun(id);
   sets.push("updatedAt = ?");

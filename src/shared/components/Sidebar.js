@@ -66,7 +66,6 @@ const navSections = [
     label: "Agents",
     items: [
       { href: "/dashboard/model-agents", label: "Model Agents", icon: "smart_toy" },
-      { href: "/dashboard/delegation", label: "Delegation", icon: "shield_person" },
       { href: "/dashboard/cli-agents", label: "CLI Agents", icon: "smart_toy" },
       { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
       { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
@@ -309,7 +308,7 @@ export default function Sidebar() {
                       i.href,
                       i.label,
                       i.icon,
-                      i.href === "/dashboard/delegation" && delegationAlertsCount > 0
+                      i.href === "/dashboard/model-agents" && delegationAlertsCount > 0
                         ? String(delegationAlertsCount)
                         : undefined,
                     ),

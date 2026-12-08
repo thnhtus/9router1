@@ -6,6 +6,8 @@ import { listDelegationAlerts, countUnacknowledgedAlerts } from "@/lib/db/repos/
 import { listMcpProfiles } from "@/lib/db/repos/mcpProfilesRepo.js";
 import { getSettings } from "@/lib/localDb";
 import { mergePresetsWithInstructions } from "@/lib/delegationPresets.js";
+import { getDelegationScanHistory } from "open-sse/services/delegationDetector.js";
+import { redactDelegationText, redactStringArray } from "@/lib/agentRunner/redact.js";
 
 export const dynamic = "force-dynamic";
 
@@ -25,21 +27,32 @@ async function listHighRiskTriageEvents(limit = 15) {
   try {
     const db = await getAdapter();
     const rows = db.all(
-      "SELECT id, createdAt, comboName, choice, latencyMs, response FROM jevLogs ORDER BY id DESC LIMIT 60",
+      "SELECT id, createdAt, comboName, routerModel, choice, confidence, latencyMs, status, request, response FROM jevLogs ORDER BY id DESC LIMIT 60",
     ) || [];
     const events = [];
     for (const r of rows) {
       const parsed = parseJson(r.response, null);
       const formula = parsed?._formula;
       if (formula?.risk !== "high") continue;
+      const reqParsed = parseJson(r.request, null);
+      const rawPrompt = typeof reqParsed?.state === "string"
+        ? reqParsed.state
+        : (typeof reqParsed?.prompt === "string" ? reqParsed.prompt : "");
+      const promptPreview = rawPrompt ? redactDelegationText(rawPrompt).slice(0, 800) : "";
       events.push({
         id: r.id,
         createdAt: r.createdAt,
         comboName: r.comboName || "—",
+        routerModel: r.routerModel || null,
         choice: r.choice || formula.pick || "—",
+        jevChoice: formula.jevChoice || null,
         level: formula.level ?? null,
+        confidence: r.confidence ?? null,
+        status: r.status ?? null,
         riskReasons: Array.isArray(formula.riskReasons) ? formula.riskReasons : [],
+        peers: Array.isArray(formula.peers) ? formula.peers : [],
         latencyMs: r.latencyMs ?? null,
+        promptPreview,
       });
       if (events.length >= limit) break;
     }
@@ -47,6 +60,28 @@ async function listHighRiskTriageEvents(limit = 15) {
   } catch {
     return [];
   }
+}
+
+function sanitizeScanItem(item) {
+  return {
+    ...item,
+    mutatingFiles: redactStringArray(item.mutatingFiles || []),
+    sensitiveHits: redactStringArray(item.sensitiveHits || []),
+    alerts: Array.isArray(item.alerts)
+      ? item.alerts.map((a) => ({
+          ...a,
+          summary: redactDelegationText(a.summary || ""),
+          affectedTargets: redactStringArray(a.affectedTargets || []),
+        }))
+      : [],
+    recentTrace: Array.isArray(item.recentTrace)
+      ? item.recentTrace.map((t) => ({
+          ...t,
+          target: t.target ? redactDelegationText(t.target) : null,
+          snippet: t.snippet ? redactDelegationText(t.snippet) : null,
+        }))
+      : [],
+  };
 }
 
 export async function GET() {
@@ -121,6 +156,12 @@ export async function GET() {
       deniedCount: Array.isArray(p.scopePolicy?.deniedPathPatterns) ? p.scopePolicy.deniedPathPatterns.length : 0,
     }));
 
+    const rawScans = getDelegationScanHistory(50);
+    const scans = {
+      stats: rawScans.stats,
+      items: (rawScans.items || []).map(sanitizeScanItem),
+    };
+
     return NextResponse.json({
       runs: {
         totalRuns: runs.length,
@@ -136,6 +177,7 @@ export async function GET() {
         byType: alertsByType,
         items: alerts,
       },
+      scans,
       guardrails: {
         monitor: settings?.delegationMonitor || null,
         presets: {

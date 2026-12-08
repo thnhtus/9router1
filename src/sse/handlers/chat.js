@@ -18,8 +18,8 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
-import { emitDelegationRedFlags } from "open-sse/services/delegationDetector.js";
-import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest } from "@/lib/modelAgent/requestTrace.js";
+import { recordAndEmitDelegationRedFlags } from "open-sse/services/delegationDetector.js";
+import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest, getModelAgentTrace, attachRunDelegationMeta } from "@/lib/modelAgent/requestTrace.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
@@ -626,11 +626,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     try {
       const rig = request?.headers?.get?.("x-rig") || null;
       const seat = request?.headers?.get?.("x-seat") || null;
-      emitDelegationRedFlags(
-        { rig, seat, apiKeyId: apiKey ? "key" : null, model: `${provider}/${model}` },
+      const trace = getModelAgentTrace();
+      const { scanEntry } = recordAndEmitDelegationRedFlags(
+        { rig, seat, apiKeyId: apiKey ? "key" : null, model: `${provider}/${model}`, modelAgentRunId: trace?.runId || null },
         body,
         chatSettings.delegationMonitor,
       );
+      if (scanEntry) attachRunDelegationMeta(scanEntry);
     } catch {}
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const promptInstructionEntries = chatSettings.promptInstructionsEnabled

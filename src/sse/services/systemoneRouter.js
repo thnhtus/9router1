@@ -8,6 +8,7 @@ import { appendJevLog, countJevSkip, recordBreakerEvent, loadOpenBreaker } from 
 import { recordSkillPick } from "@/lib/skillPickStats.js";
 import { handleSystemoneCore } from "open-sse/handlers/systemoneCore.js";
 import { assessDelegationRisk } from "open-sse/services/delegationRisk.js";
+import { attachRunRiskMeta } from "@/lib/modelAgent/requestTrace.js";
 import { getComboFairness, hydrateComboFairness, FAIR_ERR_TURNS } from "open-sse/services/combo.js";
 import {
   DEFAULT_SYSTEMONE_ROUTER_MODEL,
@@ -324,6 +325,16 @@ async function evaluate({
         ? { pick: trace.formulaPick, level: route.level, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, peers: route.peers }
         : { pick: null, level: route.level ?? null, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, reason: !route.level ? "no level" : !catalog?.models ? "no catalog" : "<2 catalogued" };
     }
+    try {
+      attachRunRiskMeta({
+        risk: riskAssessment.risk,
+        level: route.level ?? null,
+        reasons: Array.isArray(riskAssessment.reasons) ? riskAssessment.reasons : [],
+        comboName: comboName || null,
+        choice: route.choice || null,
+        jevChoice: jevChoice || null,
+      });
+    } catch {}
 
     return route;
   } catch (err) {
