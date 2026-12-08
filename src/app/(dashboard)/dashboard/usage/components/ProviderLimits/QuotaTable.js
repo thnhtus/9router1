@@ -129,7 +129,10 @@ export default function QuotaTable({
         {currentPageRows.map((quota) => {
           const isUnlimited = quota.unlimited === true;
           const isCreditBalance = quota.isCreditBalance === true;
-          const state = getMeterState(quota.colorPercentage ?? quota.remaining);
+          // A used-only row has no denominator (so no percentage, no meter):
+          // it reports what was forwarded, not what is left (specs/008 FR-016).
+          const isUsedOnly = quota.usedOnly === true || (quota.total == null && quota.used != null);
+          const state = getMeterState(quota.colorPercentage ?? quota.remaining ?? 0);
           const tone = isCreditBalance ? METER_TONES.credit : METER_TONES[state];
           // Qoder flags open-ended plans with `neverExpires` (its API reports a
           // year-9999 sentinel). Return "-"/"Never expires" rather than an empty
@@ -152,9 +155,11 @@ export default function QuotaTable({
           // and their resetAt is a hard expiry, so word it as "expires".
           const recurring = quota.recurring !== false;
           const countdownLabel = recurring ? `in ${countdown}` : `expires in ${countdown}`;
-          const showsAlert = !isUnlimited && !isCreditBalance && state !== "ok";
+          const showsAlert = !isUnlimited && !isCreditBalance && !isUsedOnly && state !== "ok";
 
-          const valueTitle = isUnlimited
+          const valueTitle = isUsedOnly
+            ? `${(quota.used ?? 0).toLocaleString()} ${quota.unit || ""} forwarded in this window — no provider allowance is readable`
+            : isUnlimited
             ? `${quota.used.toLocaleString()} used · Unlimited`
             : isCreditBalance
             ? `Credit balance: ${quota.total.toFixed(2)} ${quota.currency || ""}`
@@ -195,7 +200,15 @@ export default function QuotaTable({
                   className={`shrink-0 tabular-nums font-medium text-foreground ${compact ? "text-xs" : "text-sm"}`}
                   title={valueTitle}
                 >
-                  {isUnlimited ? (
+                  {isUsedOnly ? (
+                    <>
+                      {(quota.used ?? 0).toLocaleString()}
+                      <span className="font-normal text-muted-foreground">
+                        {quota.unit ? ` ${quota.unit}` : ""}
+                        {" used"}
+                      </span>
+                    </>
+                  ) : isUnlimited ? (
                     <>
                       {quota.used.toLocaleString()}
                       <span className="font-normal text-muted-foreground"> of ∞</span>
@@ -215,7 +228,7 @@ export default function QuotaTable({
                     </>
                   )}
                 </span>
-                {!isCreditBalance && (
+                {!isCreditBalance && !isUsedOnly && (
                   <span
                     className={`inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[11px] font-medium tabular-nums ${
                       isUnlimited ? METER_TONES.ok.pill : tone.pill
@@ -242,7 +255,13 @@ export default function QuotaTable({
               </div>
 
               <div className="mt-1.5 flex min-w-0 items-center gap-2.5 pl-[18px]">
-                {isUnlimited ? (
+                {isUsedOnly ? (
+                  <span
+                    className="h-1 flex-1 rounded-full bg-[repeating-linear-gradient(90deg,var(--color-border)_0_2px,transparent_2px_6px)]"
+                    role="img"
+                    aria-label={`${quota.name}: ${(quota.used ?? 0).toLocaleString()} ${quota.unit || "units"} used, no allowance readable`}
+                  />
+                ) : isUnlimited ? (
                   <span
                     className="h-1 flex-1 rounded-full bg-[repeating-linear-gradient(90deg,var(--color-border)_0_4px,transparent_4px_7px)]"
                     role="img"

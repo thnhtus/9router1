@@ -300,6 +300,8 @@ export function calculatePercentage(used, total) {
  * @returns {number} Remaining percentage (0-100)
  */
 export function getRemainingPercentage(quota) {
+  // A used-only row has no denominator, so it has no percentage at all.
+  if (quota?.usedOnly === true) return null;
   if (quota?.percentage !== undefined) {
     // Providers may report the used share; the UI renders the remaining one.
     const value = quota.percentageIsUsed === true ? 100 - quota.percentage : quota.percentage;
@@ -816,17 +818,26 @@ export function parseQuotaData(provider, data) {
         break;
 
       default:
-        // Generic fallback for unknown providers
+        // Generic fallback for unknown providers. Carries every field the bucket
+        // can hold so a fallback reading (wall/header/budget/usage) renders the
+        // same way a live account-quota read does — notably `total: null` and
+        // `usedOnly`, which must not be coerced into a 0-denominator row.
         if (data.quotas) {
           Object.entries(data.quotas).forEach(([name, quota]) => {
             normalizedQuotas.push({
-              name: quota.name || name,
-              used: quota.used || 0,
-              total: quota.total || 0,
+              name: quota.label || quota.name || name,
+              used: quota.used ?? 0,
+              total: quota.total ?? null,
+              unit: quota.unit || null,
               percentage: quota.percentage,
+              remainingPercentage: quota.remainingPercentage,
               colorPercentage: quota.colorPercentage,
               percentageIsUsed: quota.percentageIsUsed === true,
               resetAt: quota.resetAt || null,
+              unlimited: quota.unlimited === true,
+              isCreditBalance: quota.isCreditBalance === true,
+              currency: quota.currency || null,
+              usedOnly: quota.usedOnly === true,
               emptyMessage: quota.emptyMessage || null,
             });
           });

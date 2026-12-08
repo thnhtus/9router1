@@ -183,6 +183,7 @@ import p186 from "./plugsky.js";
 import p187 from "./kado.js";
 import p188 from "./token-harbor.js";
 import p189 from "./aethercomputee.js";
+import p190 from "./nvidia-nim.js";
 export default [
   p0,
   p1,
@@ -366,4 +367,5 @@ export default [
   p187,
   p188,
   p189,
+  p190,
 ];

@@ -7,6 +7,87 @@ import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
+import { resolveQuotaSource, resolveUnsupportedReason, QUOTA_SOURCE } from "open-sse/services/quotaSources.js";
+import { normalizeUsage, makeQuotaEnvelope, ERROR_CODE } from "open-sse/services/quota/normalize.js";
+import { composeFallback, readingEnvelope } from "open-sse/services/quota/fallback.js";
+import { collectFallbackReadings, badgeReading } from "@/sse/services/connectionQuotaStatus";
+
+/**
+ * Attach the fallback block and, when the live read produced nothing usable, promote
+ * the most restrictive fallback lane to the response body (specs/008 FR-030/FR-031).
+ *
+ * @param {object} connection
+ * @param {object} envelope normalizeUsage() output
+ * @returns {Promise<object>}
+ */
+async function withFallback(connection, envelope) {
+  let readings = [];
+  try {
+    readings = await collectFallbackReadings(connection);
+  } catch {
+    readings = [];
+  }
+  const fallback = composeFallback(readings);
+
+  // The live read keeps the envelope whenever it produced numbers or an explicit
+  // failure (auth/network) — only a "no data" answer is upgraded.
+  const liveHasNumbers = envelope?.supported === true && Object.keys(envelope.quotas || {}).length > 0;
+  const liveIsRealFailure = Boolean(envelope?.errorCode) && envelope.supported === true;
+  if (liveHasNumbers || liveIsRealFailure || !fallback) {
+    return fallback ? { ...envelope, fallback } : envelope;
+  }
+
+  const badge = badgeReading(readings);
+  const promoted = readingEnvelope(badge, { provider: connection.provider });
+  if (!promoted) return fallback ? { ...envelope, fallback } : envelope;
+  return { ...promoted, fallback };
+}
+
+/**
+ * Build the response for a connection whose provider has no readable quota
+ * source. Still HTTP 200 — an answer, not a failure.
+ * @param {object} connection
+ */
+function unavailableResponse(connection) {
+  const { source } = resolveQuotaSource(connection.provider);
+  // A header-bearing provider is a real source; before the first request there is
+  // simply nothing observed yet. Saying "unavailable" there is wrong (FR-023).
+  if (source === QUOTA_SOURCE.RATE_LIMIT_HEADER) {
+    return normalizeUsage(null, {
+      provider: connection.provider,
+      source: QUOTA_SOURCE.UNAVAILABLE,
+      reason: "no_request_seen_yet",
+      errorCode: ERROR_CODE.UNSUPPORTED,
+      message: "No request observed yet — quota for this provider is read from upstream rate-limit headers.",
+    });
+  }
+  return makeQuotaEnvelope(connection.provider, {
+    source: QUOTA_SOURCE.UNAVAILABLE,
+    reason: resolveUnsupportedReason(connection.provider),
+    message: describeUnavailableReason(connection.provider),
+  });
+}
+
+/** Operator-facing explanation for an `unavailable` provider (FR-030/FR-034). */
+function describeUnavailableReason(providerId) {
+  const reason = resolveUnsupportedReason(providerId);
+  if (reason === "web_only") {
+    return "Quota for this provider lives only in its web dashboard — no API read is available.";
+  }
+  if (reason === "admin_key_required") {
+    return "This provider's usage endpoint needs an admin/organization key, not the stored credential.";
+  }
+  return "Quota is not available for this provider.";
+}
+
+/**
+ * Answer for a connection with no live quota read: the registered source's reason,
+ * then upgraded by whatever fallback lane has data (specs/008 US1..US3).
+ * @param {object} connection
+ */
+async function unavailableWithFallback(connection) {
+  return withFallback(connection, unavailableResponse(connection));
+}
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -153,7 +234,10 @@ export async function GET(request, { params }) {
       isApikeyAuth && USAGE_APIKEY_PROVIDERS.includes(connection.provider);
 
     if (!isOAuth && !isApikeyEligible) {
-      return Response.json({ message: "Usage not available for this connection" });
+      // Not eligible for a live read, but the answer is still a well-formed
+      // envelope so every active provider reports a status instead of a bare
+      // message (spec FR-009). Fallback lanes (wall/header/budget) fill it in.
+      return Response.json(await unavailableWithFallback(connection));
     }
 
     // Resolve connection proxy config; force strictProxy=false so quota/refresh fall back to direct on failure
@@ -181,7 +265,6 @@ export async function GET(request, { params }) {
 
     // Fetch usage from provider API
     let usage = await getUsageForProvider(connection, proxyOptions, { force });
-
     // If provider returned an auth-expired message instead of throwing,
     // force-refresh token and retry once (OAuth only)
     if (isOAuth && isAuthExpiredMessage(usage) && connection.refreshToken) {
@@ -194,10 +277,16 @@ export async function GET(request, { params }) {
       }
     }
 
-    return Response.json(usage);
+    const liveEnvelope = normalizeUsage(usage, { provider: connection.provider, source: QUOTA_SOURCE.ACCOUNT_QUOTA });
+    return Response.json(await withFallback(connection, liveEnvelope));
   } catch (error) {
     const provider = connection?.provider ?? "unknown";
     console.warn(`[Usage] ${provider}: ${error.message}`);
-    return Response.json({ error: error.message }, { status: 500 });
+    const failed = normalizeUsage(
+      { message: error.message },
+      { provider, source: QUOTA_SOURCE.ACCOUNT_QUOTA, errorCode: ERROR_CODE.NETWORK },
+    );
+    const body = connection ? await withFallback(connection, failed) : failed;
+    return Response.json(body, { status: 500 });
   }
 }

@@ -566,6 +566,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
+      if (credentials?.allBudgetExhausted) {
+        // Over the declared budget is a client-facing allowance refusal, not a
+        // transient outage (FR-013): 402 + Retry-After, never a silent fallback.
+        const refusal = credentials.budgetResponse;
+        log.warn("CHAT", `[${provider}/${model}] ${refusal?.message || credentials.lastError}`);
+        return unavailableResponse(HTTP_STATUS.PAYMENT_REQUIRED, `[${provider}/${model}] ${refusal?.message || credentials.lastError}`, credentials.retryAfter, credentials.retryAfterHuman, refusal?.headers || null, { upstream_status: HTTP_STATUS.PAYMENT_REQUIRED });
+      }
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;

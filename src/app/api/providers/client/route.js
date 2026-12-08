@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getProviderConnections } from "@/lib/localDb";
 import { backfillCodexEmails } from "@/lib/oauth/providers";
 import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import { resolveQuotaSource, resolveUnsupportedReason, QUOTA_SOURCE } from "open-sse/services/quotaSources.js";
 
 const SAFE_FIELDS = [
   "id", "provider", "authType", "name", "email", "displayName",
@@ -9,6 +10,9 @@ const SAFE_FIELDS = [
   "testStatus", "lastError", "lastErrorAt", "errorCode",
   "expiresAt", "lastUsedAt", "consecutiveUseCount",
   "createdAt", "updatedAt",
+  // Quota source labelling (specs/006-quota-tracker-expansion US1) —
+  // without these in the allowlist sanitize() silently drops them.
+  "usageSource", "usageReason",
 ];
 
 const SAFE_PSD_FIELDS = [
@@ -49,6 +53,21 @@ function isUsageEligible(connection) {
   );
 }
 
+/**
+ * Attach the resolved quota source (and reason when unavailable) so the UI can
+ * render a badge without a second request. Unsupported providers are NOT dropped
+ * (FR-009) — they are labelled instead.
+ * @param {object} connection
+ */
+function withUsageSource(connection) {
+  const { source } = resolveQuotaSource(connection.provider);
+  const annotated = { ...connection, usageSource: source };
+  if (source === QUOTA_SOURCE.UNAVAILABLE) {
+    annotated.usageReason = resolveUnsupportedReason(connection.provider);
+  }
+  return annotated;
+}
+
 function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -86,10 +105,13 @@ export async function GET(request) {
     const pageSize = Math.min(parsePositiveInt(searchParams.get("pageSize"), DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE);
 
     const allConnections = await getProviderConnections();
-    const eligibleConnections = allConnections.filter(isUsageEligible);
-    const providerOptions = Array.from(new Set(eligibleConnections.map((conn) => conn.provider))).sort();
+    // Include every connection and label its quota source, instead of dropping
+    // the ones whose provider has no readable quota (FR-009).
+    const annotatedConnections = allConnections.map(withUsageSource);
+    const eligibleConnections = annotatedConnections.filter(isUsageEligible);
+    const providerOptions = Array.from(new Set(annotatedConnections.map((conn) => conn.provider))).sort();
 
-    const providerFilteredConnections = eligibleConnections.filter((conn) => (
+    const providerFilteredConnections = annotatedConnections.filter((conn) => (
       provider === "all" || conn.provider === provider
     ));
 
@@ -116,6 +138,7 @@ export async function GET(request) {
         totalPages,
       },
       totals: {
+        allConnections: annotatedConnections.length,
         eligibleConnections: eligibleConnections.length,
         providerFilteredConnections: providerFilteredConnections.length,
       },

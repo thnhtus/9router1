@@ -1,1 +1,3 @@
-{"feature_directory":"specs/006-quota-tracker-expansion"}
+{
+  "feature_directory": "specs/009-quota-source-expansion"
+}

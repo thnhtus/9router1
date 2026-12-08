@@ -150,6 +150,9 @@ const MODEL_PREFIX_PROVIDERS = [
   [/^gpt-/, "openai"],
   [/^o[134]/, "openai"],
   [/^deepseek-/, "openrouter"],
+  // Plugsky sends bare model ids (e.g. "plugsky-lite") that are NOT on any
+  // other provider. Without this rule they fall through to openai and 404.
+  [/^plugsky-/, "plugsky"],
 ];
 
 /**

@@ -13,6 +13,7 @@ import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { isNetworkError } from "../services/accountFallback.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+import { recordRateLimitHeaders } from "../services/usage/rateLimitHeaderCache.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -615,6 +616,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       providerHeaders = result.headers;
       finalBody = result.transformedBody;
       providerResponseFormat = result.responseFormat || targetFormat;
+      // Rate-limit headers ride on normal traffic (specs/008 FR-020). Recorded here,
+      // fire-and-forget: never awaited, never allowed to touch the response (FR-024).
+      try {
+        recordRateLimitHeaders(connectionId, providerResponse?.headers);
+      } catch { /* fail-open */ }
       const renamedToolNames = takeRenamedToolNames(translatedBody);
       if (renamedToolNames?.size) {
         toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);

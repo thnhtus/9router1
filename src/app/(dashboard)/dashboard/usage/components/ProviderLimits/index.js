@@ -319,10 +319,38 @@ export default function ProviderLimits() {
       // Parse quota data using provider-specific parser
       const parsedQuotas = parseQuotaData(provider, data);
 
+      // The forwarded-total lane carries no denominator, so it never becomes the
+      // badge — append it to whatever the badge row shows, because "how much have
+      // I burned" is useful next to "am I blocked" (specs/008 FR-016).
+      for (const reading of data.fallback?.readings || []) {
+        if (!reading?.usedOnly) continue;
+        for (const [key, bucket] of Object.entries(reading.quotas || {})) {
+          if (parsedQuotas.some((row) => row.key === key)) continue;
+          parsedQuotas.push({
+            key,
+            name: bucket.label || key,
+            used: bucket.used ?? 0,
+            total: null,
+            unit: bucket.unit || null,
+            resetAt: null,
+            usedOnly: true,
+          });
+        }
+      }
+
+      // Keep the envelope's provenance: which lane produced these numbers and why
+      // a provider has none (specs/008 FR-030/FR-033). Dropping them here is what
+      // left every fallback reading as bare muted text.
       const quotaEntry = {
         quotas: parsedQuotas,
         plan: data.plan || null,
         message: data.message || null,
+        supported: data.supported ?? null,
+        source: data.source || null,
+        reason: data.reason || null,
+        errorCode: data.errorCode || null,
+        updatedAt: data.updatedAt || null,
+        fallback: data.fallback || null,
         raw: data,
       };
 
@@ -1369,11 +1397,7 @@ export default function ProviderLimits() {
                     </span>
                     <p className="mt-1.5 text-xs text-muted-foreground">{error}</p>
                   </div>
-                ) : quota?.message ? (
-                  <div className="text-center py-5">
-                    <p className="text-xs text-muted-foreground">{quota.message}</p>
-                  </div>
-                ) : (
+                ) : visibleQuotas.length > 0 ? (
                   <QuotaTable
                     quotas={visibleQuotas}
                     compact
@@ -1383,9 +1407,22 @@ export default function ProviderLimits() {
                     }
                     onHideQuota={(quotaRow) => handleHideQuota(conn.provider, quotaRow)}
                   />
+                ) : (
+                  <div className="text-center py-5">
+                    <p className="text-xs text-muted-foreground">
+                      {quota?.message || "No quota data returned for this provider."}
+                    </p>
+                    {quota?.source && (
+                      <p className="mt-1 text-[10px] uppercase tracking-wide text-muted-foreground/70">
+                        source: {quota.source}
+                        {quota.reason ? ` · ${quota.reason}` : ""}
+                      </p>
+                    )}
+                  </div>
                 )}
-                {quota?.message && !error && !isLoading && (
+                {quota?.message && !error && !isLoading && visibleQuotas.length > 0 && (
                   <p className="mt-2 px-1 text-[10px] leading-relaxed text-muted-foreground">
+                    {quota.source ? `[${quota.source}] ` : ""}
                     {quota.message}
                   </p>
                 )}

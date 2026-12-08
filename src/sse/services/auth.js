@@ -4,6 +4,7 @@ import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLock
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+import { partitionByBudget, budgetExhaustedResponse } from "./connectionBudget.js";
 import * as log from "../utils/logger.js";
 
 // Mutex to prevent race conditions during account selection
@@ -113,6 +114,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     });
 
+    // Declared per-connection budget (specs/008 FR-013). Fail-open: an unreadable
+    // budget keeps every candidate, it never removes one (FR-015).
+    const budgetCheck = await partitionByBudget(availableConnections);
+    if (budgetCheck.overBudget.length > 0) {
+      log.warn("AUTH", `${provider} | ${budgetCheck.overBudget.length} connection(s) over their declared budget`);
+    }
+
     if (availableConnections.length === 0) {
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
       const lockedConns = connections.filter(c => isModelLockActive(c, model));
@@ -141,6 +149,25 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       return null;
     }
 
+    // Every candidate is within its declared budget: refuse instead of falling back
+    // to an account that is out of allowance (FR-013).
+    const candidates = budgetCheck.allowed;
+    if (candidates.length === 0) {
+      const refusal = budgetExhaustedResponse(budgetCheck.overBudget);
+      log.warn("AUTH", `${provider} | every account is over its declared budget`);
+      // Shape is the one every handler already understands, so include is reported
+      // everywhere; chat.js upgrades it to the 402 the contract asks for.
+      return {
+        allBudgetExhausted: true,
+        allRateLimited: true,
+        retryAfter: refusal.retryAfter || null,
+        retryAfterHuman: refusal.retryAfter ? formatRetryAfter(Date.now() + refusal.retryAfter * 1000) : null,
+        lastError: refusal.message,
+        lastErrorCode: refusal.status,
+        budgetResponse: refusal,
+      };
+    }
+
     const settings = await getSettings();
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
@@ -149,7 +176,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     let connection;
     // Pin to preferred connection if specified and available
     if (preferredConnectionId) {
-      connection = availableConnections.find((c) => c.id === preferredConnectionId);
+      connection = candidates.find((c) => c.id === preferredConnectionId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
@@ -160,7 +187,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
 
       // Sort by lastUsed (most recent first) to find current candidate
-      const byRecency = [...availableConnections].sort((a, b) => {
+      const byRecency = [...candidates].sort((a, b) => {
         if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
         if (!a.lastUsedAt) return 1;
         if (!b.lastUsedAt) return -1;
@@ -180,7 +207,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         });
       } else {
         // Pick the least recently used (excluding current if possible)
-        const sortedByOldest = [...availableConnections].sort((a, b) => {
+        const sortedByOldest = [...candidates].sort((a, b) => {
           if (!a.lastUsedAt && !b.lastUsedAt) return (a.priority || 999) - (b.priority || 999);
           if (!a.lastUsedAt) return -1;
           if (!b.lastUsedAt) return 1;
@@ -197,7 +224,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     } else {
       // Default: fill-first (already sorted by priority in getProviderConnections)
-      connection = availableConnections[0];
+      connection = candidates[0];
     }
 
     const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});

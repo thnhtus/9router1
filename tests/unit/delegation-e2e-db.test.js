@@ -94,6 +94,15 @@ describe("Bounded Delegation DB Migration & Secret Redaction E2E (T038)", () => 
     const settings = await getSettings();
     expect(settings.delegationMonitor?.loopThreshold).toBe(3);
 
+    const { GET: getOverview } = await import("../../src/app/api/delegation/overview/route.js");
+    const ovRes = await getOverview();
+    expect(ovRes.status).toBe(200);
+    const ov = await ovRes.json();
+    expect(ov.runs?.totalRuns).toBeGreaterThanOrEqual(1);
+    expect(ov.alerts?.byType).toBeTruthy();
+    expect(ov.guardrails?.mcpPolicies?.protectedCount).toBeGreaterThanOrEqual(1);
+    expect(Array.isArray(ov.highRiskTriage)).toBe(true);
+
     await deleteInterventionsForRun("run-e2e-1");
     await deleteAgentRun("run-e2e-1");
   });

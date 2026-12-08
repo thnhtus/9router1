@@ -2,6 +2,33 @@
 
 **Date**: 2026-12-07 | **Scope**: expand quota coverage to all 130 active providers
 
+## Baseline (verified)
+
+Source: `docs/quota-tracker-active-inventory.json` (`summary.generatedAt = 2026-12-07T03:14:38.556Z`).
+
+| Metric | Value | How measured |
+|---|---|---|
+| totalRegistry | 179 | `REGISTRY.length` |
+| active | 130 | `transport` truthy AND `hidden !== true` |
+| supported | 29 | has handler in `USAGE_HANDLERS` AND `features.usage === true` |
+| missingUsage | 101 | active minus supported |
+| flaggedNoHandler | 0 | — |
+| handlerNoFlag | 0 | — |
+
+Missing-101 breakdown by category: `apikey` 52, `freeTier` 35, `webCookie` 7, `oauth` 5, `free` 2.
+
+Registry files on disk: 183 in `open-sse/providers/registry/`; 30 files declare `usage: true`; 19 declare `usageApikey: true`.
+
+### Constitution §I gate (T003)
+
+Checked engine→app import direction:
+
+```
+rg -n 'from ["\']@/' open-sse/ --glob '*.js'
+```
+
+Result: `open-sse/` DOES import from `src/lib/*` and `src/shared/*` (e.g. `open-sse/services/memoryGraph.js:4-6`, `open-sse/handlers/chatCore.js:10,18-20`, `open-sse/utils/stream.js:5,12`). It does **not** import from `src/app/` — the single textual match for `src/app` is a docstring example at `open-sse/config/codexInstructions.js:119`. Conclusion: the §I boundary that matters (engine must not depend on Next.js route handlers) holds; the existing `src/lib` / `src/shared` coupling is pre-existing and out of scope for this feature. New quota modules therefore import only from `open-sse/` and `src/shared/constants/providers.js` is read on the app side, not the engine side.
+
 ## Findings
 
 1. **Current coverage (real, verified in repo)**

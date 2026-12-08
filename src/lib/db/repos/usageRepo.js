@@ -339,6 +339,48 @@ export async function saveRequestUsage(entry) {
   }
 }
 
+/**
+ * Forwarded usage for ONE connection since an ISO instant (specs/008 FR-011).
+ * Uses the existing `idx_uh_conn` index; one aggregate per connection per request.
+ *
+ * @param {string} connectionId
+ * @param {string} since ISO instant (budget period start)
+ * @returns {Promise<{tokens: number, cost: number, requests: number}>}
+ */
+export async function readConnectionUsage(connectionId, since) {
+  if (!connectionId) return { tokens: 0, cost: 0, requests: 0 };
+  const db = await getAdapter();
+  const row = db.get(
+    `SELECT COUNT(*) AS requests,
+            COALESCE(SUM(promptTokens), 0) + COALESCE(SUM(completionTokens), 0) AS tokens,
+            COALESCE(SUM(cost), 0) AS cost
+       FROM usageHistory
+      WHERE connectionId = ? AND timestamp >= ?`,
+    [connectionId, since],
+  );
+  return {
+    requests: Number(row?.requests || 0),
+    tokens: Number(row?.tokens || 0),
+    cost: Number(row?.cost || 0),
+  };
+}
+
+/**
+ * ISO instant of the most recent SUCCESSFUL request on a connection, or null.
+ * Used to retire a quota wall that has already reset (spec FR-004).
+ */
+export async function getConnectionLastSuccessAt(connectionId) {
+  if (!connectionId) return null;
+  const db = await getAdapter();
+  const row = db.get(
+    `SELECT MAX(timestamp) AS ts FROM usageHistory
+      WHERE connectionId = ?
+        AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%'))`,
+    [connectionId],
+  );
+  return row?.ts || null;
+}
+
 export async function getUsageHistory(filter = {}) {
   const db = await getAdapter();
   const conds = [];

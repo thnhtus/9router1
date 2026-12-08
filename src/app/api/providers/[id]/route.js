@@ -6,6 +6,7 @@ import {
   deleteProviderConnection,
 } from "@/models";
 import { toProviderConnectionResponse, usesAwsCredentialForm } from "@/lib/providerConnectionResponse";
+import { validateConnectionBudgetInput } from "@/shared/utils/connectionBudget.js";
 
 function normalizeProxyConfig(body = {}) {
   const hasAnyProxyField =
@@ -60,8 +61,20 @@ function shouldMergeProviderSpecificData(existing, incoming, hasLegacyProxy, has
   return existing !== undefined || incoming !== undefined || hasLegacyProxy || hasProxyPoolField;
 }
 
+/**
+ * Merge a validated budget onto whatever providerSpecificData the update already carries.
+ * A budget with both ceilings at zero removes the declaration (contract rule 3).
+ */
+function applyBudgetUpdate(updateData, existing, budgetUpdate) {
+  const merged = { ...(updateData.providerSpecificData || existing.providerSpecificData || {}) };
+  const unset = budgetUpdate.tokens <= 0 && budgetUpdate.cost <= 0;
+  if (unset) delete merged.budget;
+  else merged.budget = { ...budgetUpdate, declaredAt: new Date().toISOString() };
+  return { ...updateData, providerSpecificData: merged };
+}
+
 // GET /api/providers/[id] - Get single connection
-export async function GET(request, { params }) {
+export async function GET(_request, { params }) {
   try {
     const { id } = await params;
     const connection = await getProviderConnectionById(id);
@@ -108,6 +121,17 @@ export async function PUT(request, { params }) {
     const proxyPoolResult = await normalizeProxyPoolUpdate(body.proxyPoolId);
     if (proxyPoolResult.error) {
       return NextResponse.json({ error: proxyPoolResult.error }, { status: 400 });
+    }
+
+    // Per-connection budget (specs/008 FR-010): validated before persisting, rejected
+    // rather than repaired so a declared ceiling is never silently changed.
+    let budgetUpdate = null;
+    if (providerSpecificData && Object.hasOwn(providerSpecificData, "budget")) {
+      const validated = validateConnectionBudgetInput(providerSpecificData.budget);
+      if (!validated.ok) {
+        return NextResponse.json({ error: `budget ${validated.error}` }, { status: 400 });
+      }
+      budgetUpdate = validated.value;
     }
 
     const updateData = {};
@@ -159,7 +183,10 @@ export async function PUT(request, { params }) {
       }
     }
 
-    const updated = await updateProviderConnection(id, updateData);
+    // Stored under providerSpecificData so it round-trips through this same PUT
+    // without a schema migration (plan.md Complexity Tracking).
+    const finalUpdate = budgetUpdate ? applyBudgetUpdate(updateData, existing, budgetUpdate) : updateData;
+    const updated = await updateProviderConnection(id, finalUpdate);
 
     return NextResponse.json({ connection: toProviderConnectionResponse(updated) });
   } catch (error) {
@@ -169,7 +196,7 @@ export async function PUT(request, { params }) {
 }
 
 // DELETE /api/providers/[id] - Delete connection
-export async function DELETE(request, { params }) {
+export async function DELETE(_request, { params }) {
   try {
     const { id } = await params;
 

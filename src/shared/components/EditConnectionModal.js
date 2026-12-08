@@ -7,6 +7,7 @@ import Input from "@/shared/components/Input";
 import Button from "@/shared/components/Button";
 import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
+import { validateConnectionBudgetInput } from "@/shared/utils/connectionBudget";
 import Select from "@/shared/components/Select";
 
 export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
@@ -25,6 +26,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const [awsData, setAwsData] = useState({ profile: "", region: "", accessKeyId: "", sessionToken: "" });
   const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
   const [region, setRegion] = useState("");
+  const [declaredBudget, setDeclaredBudget] = useState({ tokens: "", cost: "", period: "monthly" });
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [validating, setValidating] = useState(false);
@@ -66,6 +68,13 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         const savedRegion = connection.providerSpecificData?.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || "";
         setRegion(savedRegion);
       }
+      // Load declared budget (stored at providerSpecificData.budget)
+      const db = connection.providerSpecificData?.budget || {};
+      setDeclaredBudget({
+        tokens: db.tokens ? String(db.tokens) : "",
+        cost: db.cost ? String(db.cost) : "",
+        period: db.period || "monthly",
+      });
       setTestResult(null);
       setValidationResult(null);
     }
@@ -197,6 +206,25 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       // Persist updated region for region-aware providers
       if (providerRegions && region) {
         updates.providerSpecificData = buildRegionSpecificData();
+      }
+
+      // Persist declared budget in providerSpecificData.budget (server contract).
+      const tokens = Number.parseInt(declaredBudget.tokens, 10);
+      const cost = Number.parseFloat(declaredBudget.cost);
+      const period = declaredBudget.period || "monthly";
+      const hasPeriod = period === "daily" || period === "monthly";
+      const hasAny = (Number.isInteger(tokens) && tokens > 0) || (Number.isFinite(cost) && cost > 0) || hasPeriod;
+      if (hasAny) {
+        const validated = validateConnectionBudgetInput({
+          tokens: Number.isInteger(tokens) && tokens > 0 ? tokens : 0,
+          cost: Number.isFinite(cost) && cost > 0 ? cost : 0,
+          period: hasPeriod ? period : undefined,
+        });
+        if (validated.ok) {
+          const psd = updates.providerSpecificData || {};
+          psd.budget = validated.value;
+          updates.providerSpecificData = psd;
+        }
       }
       
       await onSave(updates);
@@ -359,6 +387,43 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
             )}
           </div>
         )}
+
+        <div className="bg-sidebar/50 p-4 rounded-lg border border-border/60">
+          <h3 className="font-semibold mb-3 text-sm">Declared budget (optional)</h3>
+          <p className="text-xs text-muted-foreground mb-3">
+            For providers without a public usage API, declare your plan limits so 9router can track them against the wall clock window. Leave blank to skip.
+          </p>
+          <div className="flex gap-2 flex-wrap">
+            <Input
+              label="Token budget"
+              type="number"
+              min="0"
+              value={declaredBudget.tokens}
+              onChange={(e) => setDeclaredBudget({ ...declaredBudget, tokens: e.target.value })}
+              placeholder="e.g. 200000000"
+              className="flex-1"
+            />
+            <Input
+              label="Cost budget ($)"
+              type="number"
+              min="0"
+              step="0.01"
+              value={declaredBudget.cost}
+              onChange={(e) => setDeclaredBudget({ ...declaredBudget, cost: e.target.value })}
+              placeholder="e.g. 20"
+              className="flex-1"
+            />
+            <select
+              value={declaredBudget.period}
+              onChange={(e) => setDeclaredBudget({ ...declaredBudget, period: e.target.value })}
+              className="w-40 rounded-md border border-border bg-background px-3 py-2 text-sm"
+              aria-label="Budget period"
+            >
+              <option value="monthly">Monthly</option>
+              <option value="daily">Daily</option>
+            </select>
+          </div>
+        </div>
 
         <div className="flex gap-2">
           <Button onClick={handleSubmit} fullWidth disabled={saving}>{saving ? "Saving..." : "Save"}</Button>

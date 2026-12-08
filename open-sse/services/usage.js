@@ -31,6 +31,7 @@ import {
   getVercelAiGatewayUsage,
   getQoderUsage,
 } from "./usage/misc.js";
+import { makeQuotaEnvelope, ERROR_CODE } from "./quota/normalize.js";
 
 /**
  * Get usage data for a provider connection
@@ -89,7 +90,16 @@ export async function getUsageForProvider(connection, proxyOptions = null, optio
   };
 
   const handler = USAGE_HANDLERS[provider];
-  if (!handler) return { message: `Usage API not implemented for ${provider}` };
+  if (!handler) {
+    // No live handler — still return a well-formed unavailable envelope so every
+    // consumer sees one contract instead of a bare `{ message }` (spec T020).
+    return makeQuotaEnvelope(provider, {
+      source: "unavailable",
+      reason: "no_public_endpoint",
+      errorCode: ERROR_CODE.UNSUPPORTED,
+      message: `Usage API not implemented for ${provider}`,
+    });
+  }
   return await handler({
     provider,
     accessToken,

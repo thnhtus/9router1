@@ -159,10 +159,21 @@ export function getProvidersByKind(kind) {
 }
 
 // Derive từ registry features flags
+// CONTRACT (single source of truth):
+//   features.usage          → provider có usage endpoint (USAGE_SUPPORTED_PROVIDERS)
+//   features.usageApikey    → usage dùng API key thay vì OAuth (USAGE_APIKEY_PROVIDERS)
+//   features.usageRateLimit → quota đọc từ rate-limit headers trong response thường
+// Backend handler, UI badge và fetch strategy đều phải đọc các derived list này,
+// không hardcode danh sách provider ở nơi khác. Thêm provider mới: chỉ sửa REGISTRY.
+// usage sẽ có 3 nguồn: usage endpoint (usage/usageApikey) + rate-limit header (usageRateLimit).
 export const USAGE_SUPPORTED_PROVIDERS = REGISTRY
   .filter(r => r.features?.usage)
   .map(r => r.id);
 
 export const USAGE_APIKEY_PROVIDERS = REGISTRY
   .filter(r => r.features?.usageApikey)
+  .map(r => r.id);
+
+export const USAGE_RATE_LIMIT_PROVIDERS = REGISTRY
+  .filter(r => r.features?.usageRateLimit)
   .map(r => r.id);

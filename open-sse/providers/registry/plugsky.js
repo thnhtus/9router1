@@ -31,4 +31,9 @@ export default {
     }
 ],
   serviceKinds: ["llm"],
+  features: {
+    // Quota + rate-limit are reported via x-plugsky-quota-* / x-ratelimit-* headers
+    // on every response (no separate usage endpoint needed).
+    usageRateLimit: true,
+  },
 };
