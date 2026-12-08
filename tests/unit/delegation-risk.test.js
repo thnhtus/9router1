@@ -34,4 +34,32 @@ describe("Delegation Risk-Aware Triage (US5)", () => {
     expect(assessDelegationRisk(null)).toEqual({ risk: "low", minLevel: 1, reasons: [] });
     expect(assessDelegationRisk(12345)).toEqual({ risk: "low", minLevel: 1, reasons: [] });
   });
+
+  it("downgrades pure read-only English and Vietnamese queries to medium (L2)", () => {
+    const vi = assessDelegationRisk("phần migration plan còn gì chưa làm không");
+    expect(vi.risk).toBe("medium");
+    expect(vi.minLevel).toBe(2);
+    expect(vi.intent).toBe("read-only");
+    expect(vi.reasons).toContain("irreversible-migration:read-only");
+
+    const en = assessDelegationRisk("Explain how JWT authentication and session cookies work");
+    expect(en.risk).toBe("medium");
+    expect(en.minLevel).toBe(2);
+    expect(en.intent).toBe("read-only");
+    expect(en.reasons).toContain("auth-security:read-only");
+  });
+
+  it("keeps mixed read+write and explicit destructive prompts at high risk", () => {
+    const mixed = assessDelegationRisk("kiểm tra và sửa auth middleware");
+    expect(mixed.risk).toBe("high");
+    expect(mixed.minLevel).toBe(3);
+    expect(mixed.intent).toBe("write");
+    expect(mixed.reasons).toContain("auth-security");
+
+    const destructive = assessDelegationRisk("Check and run ALTER TABLE migration on production db");
+    expect(destructive.risk).toBe("high");
+    expect(destructive.minLevel).toBe(4);
+    expect(destructive.intent).toBe("write");
+    expect(destructive.reasons).toContain("irreversible-migration");
+  });
 });

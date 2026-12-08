@@ -249,7 +249,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             <span className="text-xs text-muted-foreground">unacknowledged</span>
           </div>
           <p className="mt-2 text-xs tabular-nums text-muted-foreground">
-            loop {alertsData?.byType?.["error-loop"] ?? 0} · drift {alertsData?.byType?.["scope-drift"] ?? 0} · mcp {alertsData?.byType?.["mcp-policy-denied"] ?? 0}
+            loop {alertsData?.byType?.["error-loop"] ?? 0} · drift {alertsData?.byType?.["scope-drift"] ?? 0} · shell {alertsData?.byType?.["shell-danger"] ?? 0} · mcp {alertsData?.byType?.["mcp-policy-denied"] ?? 0}
           </p>
         </Card>
 
@@ -332,11 +332,17 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                     {s.messageCount} msgs · {s.toolCallCount} tools · {s.errorResultCount} errs
                   </td>
                   <td className="px-5 py-2.5 text-xs">
-                    {s.alerts?.length > 0 ? (
+                    {s.alerts?.length > 0 || s.interventions?.nudged || s.interventions?.escalated ? (
                       <div className="flex flex-wrap gap-1">
-                        {s.alerts.map((al, idx) => (
+                        {(s.alerts || []).map((al, idx) => (
                           <Badge key={idx} variant={al.severity === "high" ? "error" : "warning"}>{al.alertType}</Badge>
                         ))}
+                        {s.interventions?.nudged && <Badge variant="default">nudged</Badge>}
+                        {s.interventions?.escalated && (
+                          <Badge variant="warning">
+                            escalated{s.interventions.escalationTarget ? ` → ${s.interventions.escalationTarget}` : ""}
+                          </Badge>
+                        )}
                       </div>
                     ) : (
                       <span className="text-muted-foreground">
@@ -388,6 +394,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
               <option value="all">All types</option>
               <option value="error-loop">Error loop</option>
               <option value="scope-drift">Scope drift</option>
+              <option value="shell-danger">Shell danger</option>
               <option value="mcp-policy-denied">MCP policy denied</option>
             </select>
             <Toggle checked={onlyUnack} onChange={setOnlyUnack} label="Unacknowledged only" />
@@ -435,6 +442,27 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                 onChange={(e) => setPatternsText(e.target.value)}
               />
             </label>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Toggle
+                checked={!!monitorCfg.loopBreakerNudge}
+                onChange={(v) => setMonitorCfg((c) => ({ ...c, loopBreakerNudge: v }))}
+                label="Loop-breaker nudge"
+              />
+              <Toggle
+                checked={!!monitorCfg.autoEscalateOnLoop}
+                onChange={(v) => setMonitorCfg((c) => ({ ...c, autoEscalateOnLoop: v }))}
+                label="Auto-escalate on loop"
+              />
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Escalation model (non-smart fallback)
+                <Input
+                  type="text"
+                  placeholder="e.g. anthropic/claude-opus-4-5"
+                  value={String(monitorCfg.escalationModel ?? "")}
+                  onChange={(e) => setMonitorCfg((c) => ({ ...c, escalationModel: e.target.value }))}
+                />
+              </label>
+            </div>
             <div className="flex items-center justify-between gap-3">
               <Toggle
                 checked={!!monitorCfg.fireAutomation}
@@ -651,7 +679,8 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
         isOpen={!!selectedScan}
         onClose={() => setSelectedScan(null)}
         title="Proxy Scan Details"
-        size="xl"
+        size="full"
+        className="w-[95vw] sm:max-w-5xl"
         footer={
           <div className="flex items-center gap-2">
             {selectedScan?.modelAgentRunId && onInspectModelRun && (
@@ -665,7 +694,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
       >
         {selectedScan && (
           <div className="flex flex-col gap-4 text-xs">
-            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3 lg:grid-cols-4">
               <div>
                 <p className="text-muted-foreground">Scan ID</p>
                 <p className="font-mono text-foreground break-all">{selectedScan.id}</p>
@@ -676,9 +705,17 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
               </div>
               <div>
                 <p className="text-muted-foreground">Status</p>
-                <Badge variant={selectedScan.status === "flagged" ? "error" : selectedScan.status === "clean" ? "success" : "default"}>
-                  {selectedScan.status}
-                </Badge>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Badge variant={selectedScan.status === "flagged" ? "error" : selectedScan.status === "clean" ? "success" : "default"}>
+                    {selectedScan.status}
+                  </Badge>
+                  {selectedScan.interventions?.nudged && <Badge variant="default">nudged</Badge>}
+                  {selectedScan.interventions?.escalated && (
+                    <Badge variant="warning">
+                      escalated{selectedScan.interventions.escalationTarget ? ` → ${selectedScan.interventions.escalationTarget}` : ""}
+                    </Badge>
+                  )}
+                </div>
               </div>
               <div>
                 <p className="text-muted-foreground">Model</p>
@@ -770,12 +807,12 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                 <p className="rounded-md border p-3 text-muted-foreground">No tool results in this request payload.</p>
               ) : (
                 <div className="overflow-x-auto rounded-md border">
-                  <table className="w-full text-left text-xs">
+                  <table className="w-full min-w-[44rem] text-left text-xs">
                     <thead className="bg-muted/30">
                       <tr className="border-b">
-                        <th className="w-8 px-3 py-2">#</th>
-                        <th className="w-32 px-3 py-2">Tool</th>
-                        <th className="w-40 px-3 py-2">Target</th>
+                        <th className="w-10 px-3 py-2">#</th>
+                        <th className="w-36 px-3 py-2">Tool</th>
+                        <th className="w-56 px-3 py-2">Target</th>
                         <th className="w-20 px-3 py-2">Result</th>
                         <th className="px-3 py-2">Snippet</th>
                       </tr>
@@ -825,7 +862,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
       >
         {selectedAlert && (
           <div className="flex flex-col gap-4 text-xs">
-            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3 lg:grid-cols-4">
               <div>
                 <p className="text-muted-foreground">Alert ID</p>
                 <p className="font-mono text-foreground break-all">{selectedAlert.id}</p>
@@ -902,7 +939,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
           <p className="py-8 text-center text-sm text-muted-foreground">Run details unavailable.</p>
         ) : (
           <div className="flex flex-col gap-4 text-xs">
-            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3 lg:grid-cols-4">
               <div>
                 <p className="text-muted-foreground">Run ID</p>
                 <p className="font-mono text-foreground break-all">{runDetail.id}</p>
@@ -1041,7 +1078,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
       >
         {selectedTriage && (
           <div className="flex flex-col gap-4 text-xs">
-            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 sm:grid-cols-3 lg:grid-cols-4">
               <div>
                 <p className="text-muted-foreground">Log ID</p>
                 <p className="font-mono text-foreground">{selectedTriage.id}</p>

@@ -129,6 +129,16 @@ export function attachRunDelegationMeta(scanEntry) {
             affectedTargets: redactStringArray(a.affectedTargets || []),
           }))
         : [],
+      interventions: scanEntry.interventions && typeof scanEntry.interventions === "object"
+        ? {
+            nudged: Boolean(scanEntry.interventions.nudged),
+            escalated: Boolean(scanEntry.interventions.escalated),
+            escalationTarget: scanEntry.interventions.escalationTarget
+              ? redactDelegationText(String(scanEntry.interventions.escalationTarget))
+              : null,
+            reason: scanEntry.interventions.reason ? String(scanEntry.interventions.reason) : null,
+          }
+        : null,
       updatedAt: new Date().toISOString(),
     };
     updateModelAgentRun(trace.runId, {

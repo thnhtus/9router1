@@ -81,6 +81,16 @@ function sanitizeScanItem(item) {
           snippet: t.snippet ? redactDelegationText(t.snippet) : null,
         }))
       : [],
+    interventions: item.interventions && typeof item.interventions === "object"
+      ? {
+          nudged: Boolean(item.interventions.nudged),
+          escalated: Boolean(item.interventions.escalated),
+          escalationTarget: item.interventions.escalationTarget
+            ? redactDelegationText(String(item.interventions.escalationTarget))
+            : null,
+          reason: item.interventions.reason ? String(item.interventions.reason) : null,
+        }
+      : null,
   };
 }
 
@@ -141,7 +151,7 @@ export async function GET() {
       };
     });
 
-    const alertsByType = { "error-loop": 0, "scope-drift": 0, "mcp-policy-denied": 0 };
+    const alertsByType = { "error-loop": 0, "scope-drift": 0, "shell-danger": 0, "mcp-policy-denied": 0 };
     for (const a of alerts) {
       alertsByType[a.alertType] = (alertsByType[a.alertType] || 0) + 1;
     }

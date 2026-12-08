@@ -329,6 +329,14 @@ export default function ModelAgentsClient({
                       L{selected.riskMeta.level ?? "?"} {selected.riskMeta.risk}
                     </Badge>
                   )}
+                  {selected.delegationSummary?.interventions?.nudged && (
+                    <Badge variant="default">nudged</Badge>
+                  )}
+                  {selected.delegationSummary?.interventions?.escalated && (
+                    <Badge variant="warning">
+                      escalated{selected.delegationSummary.interventions.escalationTarget ? ` → ${selected.delegationSummary.interventions.escalationTarget}` : ""}
+                    </Badge>
+                  )}
                 </div>
                 {onOpenDelegationTab && (
                   <Button size="sm" variant="ghost" onClick={() => { closeRunModal(); onOpenDelegationTab(); }}>

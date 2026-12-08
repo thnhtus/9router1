@@ -108,6 +108,22 @@ export async function PATCH(request) {
         }
         dm.sensitivePathPatterns = patRes.patterns;
       }
+      if (dm.loopBreakerNudge !== undefined && typeof dm.loopBreakerNudge !== "boolean") {
+        return NextResponse.json({ error: "delegationMonitor.loopBreakerNudge must be a boolean" }, { status: 400 });
+      }
+      if (dm.autoEscalateOnLoop !== undefined && typeof dm.autoEscalateOnLoop !== "boolean") {
+        return NextResponse.json({ error: "delegationMonitor.autoEscalateOnLoop must be a boolean" }, { status: 400 });
+      }
+      if (dm.escalationModel !== undefined) {
+        if (typeof dm.escalationModel !== "string") {
+          return NextResponse.json({ error: "delegationMonitor.escalationModel must be a string" }, { status: 400 });
+        }
+        const trimmedModel = dm.escalationModel.trim();
+        if (trimmedModel.length > 200) {
+          return NextResponse.json({ error: "delegationMonitor.escalationModel must be at most 200 characters" }, { status: 400 });
+        }
+        dm.escalationModel = trimmedModel;
+      }
     }
 
     const settings = await updateSettings(body);

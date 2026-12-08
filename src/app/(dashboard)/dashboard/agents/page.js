@@ -24,6 +24,9 @@ export default function AgentsPage() {
     sensitivePathPatterns: ["**/auth/**", "**/payment*/**", "**/migrations/**", "**/.env*"],
     fireAutomation: false,
     retentionDays: 14,
+    loopBreakerNudge: false,
+    autoEscalateOnLoop: false,
+    escalationModel: "",
   });
   const [patternsText, setPatternsText] = useState("**/auth/**\n**/payment*/**\n**/migrations/**\n**/.env*");
   const [savingCfg, setSavingCfg] = useState(false);
@@ -157,6 +160,7 @@ export default function AgentsPage() {
               <option value="all">All types</option>
               <option value="error-loop">Error loop</option>
               <option value="scope-drift">Scope drift</option>
+              <option value="shell-danger">Shell danger</option>
               <option value="mcp-policy-denied">MCP policy denied</option>
             </select>
             <Toggle checked={onlyUnack} onChange={setOnlyUnack} label="Unacknowledged only" />
@@ -204,6 +208,27 @@ export default function AgentsPage() {
                 onChange={(e) => setPatternsText(e.target.value)}
               />
             </label>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Toggle
+                checked={!!monitorCfg.loopBreakerNudge}
+                onChange={(v) => setMonitorCfg((c) => ({ ...c, loopBreakerNudge: v }))}
+                label="Loop-breaker nudge"
+              />
+              <Toggle
+                checked={!!monitorCfg.autoEscalateOnLoop}
+                onChange={(v) => setMonitorCfg((c) => ({ ...c, autoEscalateOnLoop: v }))}
+                label="Auto-escalate on loop"
+              />
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Escalation model (non-smart fallback)
+                <Input
+                  type="text"
+                  placeholder="e.g. anthropic/claude-opus-4-5"
+                  value={String(monitorCfg.escalationModel ?? "")}
+                  onChange={(e) => setMonitorCfg((c) => ({ ...c, escalationModel: e.target.value }))}
+                />
+              </label>
+            </div>
             <div className="flex items-center justify-between gap-3">
               <Toggle
                 checked={!!monitorCfg.fireAutomation}

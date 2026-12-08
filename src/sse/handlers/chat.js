@@ -18,7 +18,7 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
-import { recordAndEmitDelegationRedFlags } from "open-sse/services/delegationDetector.js";
+import { recordAndEmitDelegationRedFlags, recordScanIntervention } from "open-sse/services/delegationDetector.js";
 import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest, getModelAgentTrace, attachRunDelegationMeta } from "@/lib/modelAgent/requestTrace.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
@@ -91,6 +91,8 @@ async function filterDisabledPoolModels(pooled, protectedModels) {
 
 // request -> memory block; computed once in handleChat, read by every handleSingleModelChat attempt.
 const memoryPrompts = new WeakMap();
+// request -> passive delegation scan result; computed once in dispatchChat, read by routing & handleSingleModelChat.
+const delegationScans = new WeakMap();
 
 function lastUserText(body) {
   const msgs = body?.messages || (Array.isArray(body?.input) ? body.input : []);
@@ -222,13 +224,66 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
     }
   }
 
+  // Passive delegation red-flag scan: run once per incoming request before routing.
+  let scanResult = request && delegationScans.has(request) ? delegationScans.get(request) : null;
+  if (!scanResult) {
+    try {
+      const rig = request?.headers?.get?.("x-rig") || null;
+      const seat = request?.headers?.get?.("x-seat") || null;
+      const trace = getModelAgentTrace();
+      scanResult = recordAndEmitDelegationRedFlags(
+        { rig, seat, apiKeyId: apiKey ? "key" : null, model: modelStr, modelAgentRunId: trace?.runId || null },
+        body,
+        settings.delegationMonitor,
+      );
+      if (request) delegationScans.set(request, scanResult);
+      if (scanResult?.scanEntry) attachRunDelegationMeta(scanResult.scanEntry);
+    } catch {}
+  }
+  const scanEntry = scanResult?.scanEntry || null;
+  const errorLoopAlert = scanEntry?.alerts?.find((a) => a.alertType === "error-loop") || null;
+
   const requiredCapabilities = detectRequiredCapabilities(body);
 
   // Check if model is a combo (has multiple models with fallback)
-  const comboModels = await getComboModels(modelStr);
-  const effectiveComboStrategy = comboModels
+  let comboModels = await getComboModels(modelStr);
+  let effectiveComboStrategy = comboModels
     ? (settings.comboStrategies?.[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback")
     : null;
+
+  // Opt-in active auto-escalation on error-loop: floor smart combos at L4, or route a single turn to escalationModel.
+  let smartForceMinLevel = 0;
+  let smartEscalationReason = null;
+  if (settings.delegationMonitor?.autoEscalateOnLoop === true && errorLoopAlert) {
+    try {
+      if (comboModels && effectiveComboStrategy === "smart") {
+        smartForceMinLevel = 4;
+        smartEscalationReason = "error-loop";
+        if (scanEntry?.id) {
+          recordScanIntervention(scanEntry.id, { escalated: true, escalationTarget: "L4-floor", reason: "error-loop" });
+          attachRunDelegationMeta(scanEntry);
+        }
+      } else {
+        const escModel = typeof settings.delegationMonitor?.escalationModel === "string"
+          ? settings.delegationMonitor.escalationModel.trim()
+          : "";
+        if (escModel && escModel !== modelStr) {
+          const denied = await enforceKeyAccess(keyAccess, escModel);
+          if (!denied) {
+            modelStr = escModel;
+            comboModels = await getComboModels(modelStr);
+            effectiveComboStrategy = comboModels
+              ? (settings.comboStrategies?.[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback")
+              : null;
+            if (scanEntry?.id) {
+              recordScanIntervention(scanEntry.id, { escalated: true, escalationTarget: escModel, reason: "error-loop" });
+              attachRunDelegationMeta(scanEntry);
+            }
+          }
+        }
+      }
+    } catch {}
+  }
 
   // Auto skill injection (option 2): for direct targets and non-smart combos.
   // Smart combos let the Jev call pick the skill (option 4) instead.
@@ -346,6 +401,8 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
             skillAutoInject: !!settings.skillAutoInject,
             skillProfileSlug: settings.skillAutoInjectProfile || "default",
             skillMaxChars: Number(settings.skillMaxChars) || 8000,
+            forceMinLevel: smartForceMinLevel,
+            escalationReason: smartEscalationReason,
           })
         : null,
     });
@@ -623,24 +680,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings();
-    try {
-      const rig = request?.headers?.get?.("x-rig") || null;
-      const seat = request?.headers?.get?.("x-seat") || null;
-      const trace = getModelAgentTrace();
-      const { scanEntry } = recordAndEmitDelegationRedFlags(
-        { rig, seat, apiKeyId: apiKey ? "key" : null, model: `${provider}/${model}`, modelAgentRunId: trace?.runId || null },
-        body,
-        chatSettings.delegationMonitor,
-      );
-      if (scanEntry) attachRunDelegationMeta(scanEntry);
-    } catch {}
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const promptInstructionEntries = chatSettings.promptInstructionsEnabled
       ? selectPromptInstructions(chatSettings.promptInstructions, provider, model)
       : [];
-    const promptInstructionsText = promptInstructionEntries
+    let promptInstructionsText = promptInstructionEntries
       .map((e) => e.text.trim())
       .join("\n\n");
+    try {
+      const scanEntry = request && delegationScans.has(request) ? delegationScans.get(request)?.scanEntry : null;
+      const errorLoopAlert = scanEntry?.alerts?.find((a) => a.alertType === "error-loop") || null;
+      if (chatSettings.delegationMonitor?.loopBreakerNudge === true && errorLoopAlert) {
+        const nudgeText = `[Delegation Loop-Breaker] Recent tool calls repeated the same error ${errorLoopAlert.consecutiveCount || "multiple"} times (${errorLoopAlert.toolName || "tool"}). Do NOT repeat the identical command or edit. Diagnose the root cause, try a fundamentally different approach, or report the exact blocker clearly.`;
+        promptInstructionsText = promptInstructionsText ? `${promptInstructionsText}\n\n${nudgeText}` : nudgeText;
+        if (scanEntry?.id && !scanEntry.interventions?.nudged) {
+          recordScanIntervention(scanEntry.id, { nudged: true, reason: "error-loop" });
+          attachRunDelegationMeta(scanEntry);
+        }
+      }
+    } catch {}
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },

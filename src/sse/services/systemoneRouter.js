@@ -83,9 +83,9 @@ export function recentFailures(comboName) {
   return out;
 }
 
-function cacheKey(body, models, skillOn, skillProfileSlug = "default", catalogVersion = "") {
+function cacheKey(body, models, skillOn, skillProfileSlug = "default", catalogVersion = "", forceMinLevel = 0) {
   return createHash("sha256")
-    .update(JSON.stringify([extractPromptState(body), models, skillOn, skillProfileSlug, catalogVersion]))
+    .update(JSON.stringify([extractPromptState(body), models, skillOn, skillProfileSlug, catalogVersion, forceMinLevel]))
     .digest("hex");
 }
 
@@ -133,7 +133,7 @@ export async function resolveSmartChoice(opts) {
   const catalogVersion = opts.skillAutoInject
     ? (await getSkillCatalog({ profileSlug: skillProfileSlug }).catch(() => ({ version: "" }))).version
     : "";
-  const key = cacheKey(opts.body, opts.models, !!opts.skillAutoInject, skillProfileSlug, catalogVersion);
+  const key = cacheKey(opts.body, opts.models, !!opts.skillAutoInject, skillProfileSlug, catalogVersion, Number(opts.forceMinLevel) || 0);
   const hit = routeCache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
     await applySkill(opts, hit.route);
@@ -192,6 +192,8 @@ async function evaluate({
   request = null,
   skillAutoInject = false,
   skillProfileSlug = "default",
+  forceMinLevel = 0,
+  escalationReason = null,
 }, trace) {
   const targetModel = (typeof routerModel === "string" && routerModel.trim())
     ? routerModel.trim()
@@ -208,7 +210,7 @@ async function evaluate({
   const riskAssessment = assessDelegationRisk(baseState);
 
   // ponytail: greeting/arithmetic-only fast path skips the ~340ms (p50) Jev call; widen TRIVIAL_RE if logs show more cheap repeats.
-  if (riskAssessment.risk !== "high" && models.includes("worker") && isTrivialPrompt(baseState)) {
+  if (riskAssessment.risk !== "high" && !(Number(forceMinLevel) >= 2) && models.includes("worker") && isTrivialPrompt(baseState)) {
     trace.fastPath = true;
     return { choice: "worker", confidence: 0.95, probabilities: { worker: 0.95 }, level: 1, levelConfidence: 0.95, rationale: "fast-path: trivial prompt" };
   }
@@ -310,6 +312,12 @@ async function evaluate({
     if (riskAssessment.risk === "high") {
       route.level = Math.max(Number(route.level) || 0, riskAssessment.minLevel);
     }
+    let escalatedBy = null;
+    const minLvl = Number(forceMinLevel) || 0;
+    if (minLvl > 0) {
+      route.level = Math.max(Number(route.level) || 0, minLvl);
+      escalatedBy = escalationReason || "error-loop";
+    }
     const catalog = await readCatalog();
     const jevChoice = route.choice;
     if (catalog?.models && route.level) {
@@ -322,14 +330,15 @@ async function evaluate({
     }
     if (json && typeof json === "object") {
       json._formula = trace.formulaPick
-        ? { pick: trace.formulaPick, level: route.level, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, peers: route.peers }
-        : { pick: null, level: route.level ?? null, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, jevChoice, reason: !route.level ? "no level" : !catalog?.models ? "no catalog" : "<2 catalogued" };
+        ? { pick: trace.formulaPick, level: route.level, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, escalatedBy, jevChoice, peers: route.peers }
+        : { pick: null, level: route.level ?? null, risk: riskAssessment.risk, riskReasons: riskAssessment.reasons, escalatedBy, jevChoice, reason: !route.level ? "no level" : !catalog?.models ? "no catalog" : "<2 catalogued" };
     }
     try {
       attachRunRiskMeta({
         risk: riskAssessment.risk,
         level: route.level ?? null,
         reasons: Array.isArray(riskAssessment.reasons) ? riskAssessment.reasons : [],
+        escalatedBy,
         comboName: comboName || null,
         choice: route.choice || null,
         jevChoice: jevChoice || null,

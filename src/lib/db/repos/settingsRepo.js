@@ -109,6 +109,9 @@ const DEFAULT_SETTINGS = {
     sensitivePathPatterns: ["**/auth/**", "**/payment*/**", "**/migrations/**", "**/.env*"],
     fireAutomation: false,
     retentionDays: 14,
+    loopBreakerNudge: false,
+    autoEscalateOnLoop: false,
+    escalationModel: "",
   },
 };
 
