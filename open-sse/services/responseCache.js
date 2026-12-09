@@ -92,7 +92,7 @@ export function installSemanticEmbedder(fn) {
   globalThis[EMBEDDER_KEY] = typeof fn === "function" ? fn : null;
 }
 
-const SEMANTIC_DIMS = 128;
+const SEMANTIC_DIMS = 2048;
 
 function fnv1aHash(str) {
   let h = 0x811c9dc5;
@@ -115,11 +115,6 @@ export function computeTextEmbedding(text) {
     vec[fnv1aHash(`w:${w}`) % SEMANTIC_DIMS] += 2.0;
     if (i + 1 < words.length) {
       vec[fnv1aHash(`b:${w}_${words[i + 1]}`) % SEMANTIC_DIMS] += 1.5;
-    }
-    if (w.length >= 3) {
-      for (let j = 0; j <= w.length - 3; j++) {
-        vec[fnv1aHash(`c:${w.slice(j, j + 3)}`) % SEMANTIC_DIMS] += 0.5;
-      }
     }
   }
   let mag = 0;
@@ -157,15 +152,34 @@ export function cosineSimilarity(a, b) {
   return dot / (Math.sqrt(magA) * Math.sqrt(magB));
 }
 
+export function extractSystemHash(body) {
+  if (!body || typeof body !== "object") return "";
+  const sysParts = [];
+  if (typeof body.system === "string") sysParts.push(body.system);
+  else if (Array.isArray(body.system)) {
+    for (const s of body.system) if (typeof s?.text === "string") sysParts.push(s.text);
+  }
+  if (typeof body.instructions === "string") sysParts.push(body.instructions);
+  if (Array.isArray(body.messages)) {
+    for (const m of body.messages) {
+      if (m?.role !== "system" && m?.role !== "developer") continue;
+      if (typeof m?.content === "string") sysParts.push(m.content);
+      else if (Array.isArray(m?.content)) {
+        for (const c of m.content) if (typeof c?.text === "string") sysParts.push(c.text);
+      }
+    }
+  }
+  const norm = sysParts.join("\n").replace(/\s+/g, " ").trim();
+  if (!norm) return "";
+  return crypto.createHash("sha256").update(norm).digest("hex");
+}
+
 export function extractPromptText(body) {
   if (!body || typeof body !== "object") return "";
   const parts = [];
-  if (typeof body.system === "string") parts.push(body.system);
-  else if (Array.isArray(body.system)) {
-    for (const s of body.system) if (typeof s?.text === "string") parts.push(s.text);
-  }
   if (Array.isArray(body.messages)) {
     for (const m of body.messages) {
+      if (m?.role === "system" || m?.role === "developer") continue;
       if (typeof m?.content === "string") parts.push(`${m.role || "user"}:${m.content}`);
       else if (Array.isArray(m?.content)) {
         for (const c of m.content) if (typeof c?.text === "string") parts.push(`${m.role || "user"}:${c.text}`);
@@ -175,6 +189,7 @@ export function extractPromptText(body) {
     parts.push(body.input);
   } else if (Array.isArray(body.input)) {
     for (const item of body.input) {
+      if (item?.role === "system" || item?.role === "developer") continue;
       if (typeof item?.content === "string") parts.push(item.content);
       else if (Array.isArray(item?.content)) {
         for (const c of item.content) if (typeof c?.text === "string") parts.push(c.text);
@@ -183,7 +198,8 @@ export function extractPromptText(body) {
   } else if (typeof body.prompt === "string") {
     parts.push(body.prompt);
   }
-  return parts.join("\n").slice(0, 8000);
+  const joined = parts.join("\n");
+  return joined.length > 8000 ? joined.slice(-8000) : joined;
 }
 
 function createInitialStats() {
@@ -465,9 +481,21 @@ function recordMissTelemetry() {
   emitTelemetryDelta({ misses: 1 });
 }
 
+function countNonSystemTurns(body) {
+  if (Array.isArray(body.messages)) {
+    return body.messages.filter((m) => m?.role !== "system" && m?.role !== "developer").length;
+  }
+  if (Array.isArray(body.input)) {
+    return body.input.filter((item) => item?.role !== "system" && item?.role !== "developer").length;
+  }
+  return 1;
+}
+
 function isSemanticEligible(body, policy) {
   if (!policy?.semanticEnabled || !body || typeof body !== "object") return false;
-  if (requestHasToolSignals(body, { allowToolRequests: Boolean(policy.allowToolRequests) })) return false;
+  // Tool-bearing or multi-turn agentic requests depend on full state and must not match semantic cache.
+  if (requestHasToolSignals(body, { allowToolRequests: false })) return false;
+  if (countNonSystemTurns(body) > 2) return false;
   if (body.temperature !== undefined && Number(body.temperature) > 0.3) return false;
   return true;
 }
@@ -475,6 +503,7 @@ function isSemanticEligible(body, policy) {
 function matchesSemanticScope(entry, ctx, policy) {
   if (!entry || !ctx) return false;
   if ((entry.sourceFormat || "") !== (ctx.sourceFormat || "")) return false;
+  if ((entry.systemHash || "") !== (ctx.systemHash || "")) return false;
   const scope = policy.cacheScope || "per-identity";
   if (scope === "global") return true;
   if ((entry.model || "") !== (ctx.model || "")) return false;
@@ -556,6 +585,7 @@ export async function getCachedResponseAsync(key, semanticCtx = null) {
             tenantId: l2Entry.tenantId || "anon",
             promptText: l2Entry.promptText || "",
             embedding: l2Entry.embedding || null,
+            systemHash: l2Entry.systemHash || "",
           });
           prune(policy);
           const hit = { ...l2Entry, layer: "l2" };
@@ -570,17 +600,22 @@ export async function getCachedResponseAsync(key, semanticCtx = null) {
         const queryText = extractPromptText(semanticCtx.body);
         const queryVec = await computeEmbeddingAsync(queryText);
         if (queryVec) {
+          const ctxWithSystem = semanticCtx.systemHash !== undefined
+            ? semanticCtx
+            : { ...semanticCtx, systemHash: extractSystemHash(semanticCtx.body) };
           const t = now();
           let best = null;
+          let bestKey = "";
           let bestScore = 0;
 
-          for (const v of state.store.values()) {
+          for (const [k, v] of state.store.entries()) {
             if (!v || v.expiresAt <= t || !v.embedding) continue;
-            if (!matchesSemanticScope(v, semanticCtx, policy)) continue;
+            if (!matchesSemanticScope(v, ctxWithSystem, policy)) continue;
             const score = cosineSimilarity(queryVec, v.embedding);
             if (score >= policy.semanticThreshold && score > bestScore) {
               bestScore = score;
               best = v;
+              bestKey = k;
             }
           }
 
@@ -591,18 +626,21 @@ export async function getCachedResponseAsync(key, semanticCtx = null) {
             });
             for (const c of candidates || []) {
               if (!c || !c.embedding || c.expiresAt <= t) continue;
-              if (!matchesSemanticScope(c, semanticCtx, policy)) continue;
+              if (!matchesSemanticScope(c, ctxWithSystem, policy)) continue;
               const score = cosineSimilarity(queryVec, c.embedding);
               if (score >= policy.semanticThreshold && score > bestScore) {
                 bestScore = score;
                 const full = await l2Store.get(c.key);
-                if (full?.body) best = full;
+                if (full?.body) {
+                  best = full;
+                  bestKey = c.key;
+                }
               }
             }
           }
 
           if (best) {
-            const hit = { ...best, layer: "semantic", semanticScore: bestScore };
+            const hit = { ...best, key: bestKey || best.key || "", layer: "semantic", semanticScore: bestScore };
             recordHitTelemetry(hit, "l1");
             return hit;
           }
@@ -618,7 +656,7 @@ export async function getCachedResponseAsync(key, semanticCtx = null) {
   }
 }
 
-export function recordCachedResponse(key, { body, status = 200, headers = {}, usage = null, savedCost = 0, provider = "", model = "", sourceFormat = "", tenantId = "anon", endpoint = "", promptText = "", embedding = null } = {}) {
+export function recordCachedResponse(key, { body, status = 200, headers = {}, usage = null, savedCost = 0, provider = "", model = "", sourceFormat = "", tenantId = "anon", endpoint = "", promptText = "", embedding = null, systemHash = "" } = {}) {
   try {
     const { store } = getState();
     const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
@@ -665,6 +703,7 @@ export function recordCachedResponse(key, { body, status = 200, headers = {}, us
       tenantId: tenantId || "anon",
       promptText: finalPromptText,
       embedding: finalEmbedding,
+      systemHash: typeof systemHash === "string" ? systemHash : "",
     };
     store.set(key, entry);
     prune(policy);

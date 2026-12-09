@@ -128,7 +128,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, sessionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, tokenSavers, reqTag, log, responseCacheKey, sourceFormat, tenantId, cacheEndpoint, cachePromptText }) {
+export function buildOnStreamComplete({ provider, model, connectionId, sessionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, tokenSavers, reqTag, log, responseCacheKey, sourceFormat, tenantId, cacheEndpoint, cachePromptText, cacheSystemHash }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
@@ -162,6 +162,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, sessionId
           tenantId,
           endpoint: cacheEndpoint,
           promptText: cachePromptText,
+          systemHash: cacheSystemHash,
         });
         log?.debug?.("RESPONSE_CACHE", `stream ${stored ? "store" : "bypass"} provider=${provider} model=${model}`);
       } catch { /* fail-open */ }

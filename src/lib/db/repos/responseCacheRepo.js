@@ -52,7 +52,7 @@ export async function getL2CachedResponse(key) {
   try {
     const db = await getAdapter();
     const row = db.get(
-      `SELECT key, tenantId, provider, model, sourceFormat, body, bodyEncoding, rawBytes, hitCount, status, headers, usage, savedCost, bytes, createdAt, expiresAt, lastAccessedAt, promptText, embedding FROM responseCache WHERE key = ?`,
+      `SELECT key, tenantId, provider, model, sourceFormat, body, bodyEncoding, rawBytes, hitCount, status, headers, usage, savedCost, bytes, createdAt, expiresAt, lastAccessedAt, promptText, embedding, systemHash FROM responseCache WHERE key = ?`,
       [key]
     );
     if (!row) return null;
@@ -81,6 +81,7 @@ export async function getL2CachedResponse(key) {
       tenantId: row.tenantId || "anon",
       promptText: row.promptText || "",
       embedding: row.embedding ? parseJson(row.embedding, null) : null,
+      systemHash: row.systemHash || "",
       layer: "l2",
     };
   } catch {
@@ -117,8 +118,8 @@ export async function setL2CachedResponse(key, entry, maxDiskBytes = DEFAULT_MAX
     db.transaction(() => {
       db.run(`DELETE FROM responseCache WHERE expiresAt <= ?`, [t]);
       db.run(
-        `INSERT OR REPLACE INTO responseCache(key, tenantId, provider, model, sourceFormat, body, bodyEncoding, rawBytes, hitCount, status, headers, usage, savedCost, bytes, createdAt, expiresAt, lastAccessedAt, promptText, embedding)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO responseCache(key, tenantId, provider, model, sourceFormat, body, bodyEncoding, rawBytes, hitCount, status, headers, usage, savedCost, bytes, createdAt, expiresAt, lastAccessedAt, promptText, embedding, systemHash)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           key,
           String(entry.tenantId || "anon"),
@@ -139,6 +140,7 @@ export async function setL2CachedResponse(key, entry, maxDiskBytes = DEFAULT_MAX
           t,
           entry.promptText ? String(entry.promptText).slice(0, 8000) : null,
           Array.isArray(entry.embedding) ? stringifyJson(entry.embedding) : null,
+          entry.systemHash ? String(entry.systemHash) : null,
         ]
       );
 
@@ -380,14 +382,14 @@ export async function listL2SemanticCandidates({ sourceFormat = "", limit = 100 
     const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 100)));
     const rows = sourceFormat
       ? db.all(
-          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding
+          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding, systemHash
            FROM responseCache
            WHERE expiresAt > ? AND embedding IS NOT NULL AND sourceFormat = ?
            ORDER BY lastAccessedAt DESC LIMIT ?`,
           [t, String(sourceFormat), safeLimit]
         )
       : db.all(
-          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding
+          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding, systemHash
            FROM responseCache
            WHERE expiresAt > ? AND embedding IS NOT NULL
            ORDER BY lastAccessedAt DESC LIMIT ?`,
@@ -401,6 +403,7 @@ export async function listL2SemanticCandidates({ sourceFormat = "", limit = 100 
       sourceFormat: r.sourceFormat || "",
       expiresAt: Number(r.expiresAt) || 0,
       embedding: parseJson(r.embedding, null),
+      systemHash: r.systemHash || "",
     }));
   } catch {
     return [];

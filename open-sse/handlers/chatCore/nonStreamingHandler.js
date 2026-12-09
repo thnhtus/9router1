@@ -292,7 +292,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 /**
  * Handle non-streaming response from provider.
  */
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason, tenantId, cacheEndpoint, cachePromptText }) {
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, sessionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, tokenSavers, reqTag, log, responseCacheKey, responseCacheBypassReason, tenantId, cacheEndpoint, cachePromptText, cacheSystemHash }) {
   trackDone();
   const contentType = providerResponse.headers.get("content-type") || "";
   let responseBody;
@@ -441,6 +441,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       tenantId,
       endpoint: cacheEndpoint,
       promptText: cachePromptText,
+      systemHash: cacheSystemHash,
     });
     cacheHeaders["x-9router-cache"] = stored ? "miss" : "bypass";
     log?.debug?.("RESPONSE_CACHE", `${stored ? "store" : "bypass"} provider=${provider} model=${model}`);

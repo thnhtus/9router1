@@ -53,6 +53,7 @@ import {
   runStreamingWithSingleflight,
   resolveEffectiveCachePolicy,
   extractPromptText,
+  extractSystemHash,
 } from "../services/responseCache.js";
 import { canonicalizeUsage } from "../utils/usageTracking.js";
 import { getPricingForModel, calculateCostFromTokens } from "../providers/pricing.js";
@@ -531,6 +532,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint });
   const cacheTenantId = resolveCacheIdentity(credentials) || "anon";
   const cachePromptText = effectiveCachePolicy.semanticEnabled ? extractPromptText(cacheBody) : "";
+  const cacheSystemHash = effectiveCachePolicy.semanticEnabled ? extractSystemHash(cacheBody) : "";
   const cacheBypassReason = cacheBypass.bypass
     ? cacheBypass.reason
     : (!cacheKey ? noteCacheBypass("no_identity") : null);
@@ -542,6 +544,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       sourceFormat,
       tenantId: cacheTenantId,
       body: cacheBody,
+      systemHash: cacheSystemHash,
     });
     if (cached) {
       try {
@@ -558,7 +561,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           tokens: { prompt_tokens: 0, completion_tokens: 0 },
           request: extractRequestConfig(body, stream),
           providerRequest: translatedBody || null,
-          response: { success: true, thinking: null, usage: cached.usage || null, cached: true, layer: cached.layer || "l1" },
+          response: {
+            success: true,
+            thinking: null,
+            usage: cached.usage || null,
+            cached: true,
+            layer: cached.layer || "l1",
+            ...(cached.layer === "semantic" ? { semanticScore: cached.semanticScore ?? null, matchedCacheKey: cached.key || null } : {}),
+          },
           pxpipe: pxpipeSummary,
           tokenSavers,
           sessionId: sessionSeed,
@@ -750,7 +760,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     }
 
-    const sharedCtx = { provider, model, sourceFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason, tenantId: cacheTenantId, cacheEndpoint, cachePromptText };
+    const sharedCtx = { provider, model, sourceFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, tokenSavers, sessionId: sessionSeed, reqTag, log, responseCacheKey: cacheKey, responseCacheBypassReason: cacheBypassReason, tenantId: cacheTenantId, cacheEndpoint, cachePromptText, cacheSystemHash };
     const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
     const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
