@@ -68,8 +68,8 @@ export default function AgentsTab() {
   }, [handleSubChange]);
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.06] bg-card/60 px-3 py-2.5 shadow-soft dark:border-white/[0.07]">
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <SegmentedControl
           size="sm"
           options={[
@@ -93,27 +93,27 @@ export default function AgentsTab() {
           onChange={handleSubChange}
         />
 
-        {summary && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.06] bg-background/80 px-2.5 py-1 text-muted-foreground tabular-nums dark:border-white/[0.08]">
-              <span
-                className={`size-1.5 rounded-full ${activeCount > 0 ? "animate-pulse bg-blue-500" : "bg-muted-foreground/40"}`}
-                aria-hidden="true"
-              />
-              <strong className="font-medium text-foreground">{activeCount}</strong> active
-            </span>
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.06] bg-background/80 px-2.5 py-1 text-muted-foreground tabular-nums dark:border-white/[0.08]">
-              <span className="material-symbols-outlined text-[14px] text-muted-foreground" aria-hidden="true">account_tree</span>
-              <strong className="font-medium text-foreground">{enabledWorkflows}</strong> workflows
-            </span>
+        {summary && (activeCount > 0 || alertCount > 0 || enabledWorkflows > 0) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+            {activeCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-card px-2.5 py-1">
+                <span className="size-1.5 animate-pulse rounded-full bg-blue-500" aria-hidden="true" />
+                <strong className="font-medium text-foreground">{activeCount}</strong> active
+              </span>
+            )}
+            {enabledWorkflows > 0 && (
+              <span className="rounded-md border border-border/70 bg-card px-2.5 py-1">
+                <strong className="font-medium text-foreground">{enabledWorkflows}</strong> workflows
+              </span>
+            )}
             {alertCount > 0 && (
               <button
                 type="button"
                 onClick={() => handleSubChange("delegation")}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg transition-opacity hover:opacity-85"
+                className="inline-flex cursor-pointer items-center transition-opacity hover:opacity-85"
                 title="View unacknowledged delegation alerts"
               >
-                <Badge variant="error" dot>{alertCount} unacked {alertCount === 1 ? "alert" : "alerts"}</Badge>
+                <Badge variant="error" dot>{alertCount} unacked</Badge>
               </button>
             )}
           </div>

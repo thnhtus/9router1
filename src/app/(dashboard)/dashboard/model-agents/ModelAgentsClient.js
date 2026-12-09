@@ -197,8 +197,8 @@ export default function ModelAgentsClient({
   }), [runs]);
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex min-w-0 flex-col gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-2">
         {!embedded ? (
           <div>
             <p className="mb-1 text-xs font-medium uppercase tracking-[0.14em] text-muted-foreground">Workspace / orchestration</p>
@@ -206,70 +206,70 @@ export default function ModelAgentsClient({
             <p className="mt-1 text-sm text-muted-foreground">Run independent tasks through the models already connected to 9router.</p>
           </div>
         ) : (
-          <div className="flex items-center gap-2.5 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-              <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">hub</span>
-              Live execution topology
-            </span>
-            <span className="hidden sm:inline">· Click any node or run row to inspect</span>
-          </div>
+          <Toggle
+            size="sm"
+            checked={autoTrack}
+            disabled={savingAutoTrack}
+            onChange={toggleAutoTrack}
+            label="Auto-track chat"
+            title="Automatically track real chat requests here (skips warmup, bypass and internal calls)"
+          />
         )}
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
-          <div className="rounded-lg border border-border/80 bg-card px-3 py-1.5">
-            <Toggle
-              size="sm"
-              checked={autoTrack}
-              disabled={savingAutoTrack}
-              onChange={toggleAutoTrack}
-              label="Auto-track chat"
-              title="Automatically track real chat requests here (skips warmup, bypass and internal calls)"
-            />
-          </div>
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-card px-3 py-1.5">
+          {!embedded && (
+            <div className="rounded-lg border border-border/80 bg-card px-2.5 py-1">
+              <Toggle
+                size="sm"
+                checked={autoTrack}
+                disabled={savingAutoTrack}
+                onChange={toggleAutoTrack}
+                label="Auto-track chat"
+                title="Automatically track real chat requests here (skips warmup, bypass and internal calls)"
+              />
+            </div>
+          )}
+          <span className="inline-flex items-center gap-1.5">
             <span className={`size-1.5 rounded-full ${(stats?.running ?? 0) > 0 ? "animate-pulse bg-blue-500" : "bg-muted-foreground/40"}`} aria-hidden="true" />
-            <b className="font-medium text-foreground">{stats?.running ?? 0}</b> running
+            <strong className="font-medium text-foreground">{stats?.running ?? 0}</strong> running
           </span>
-          <span className="rounded-lg border border-border/80 bg-card px-3 py-1.5"><b className="font-medium text-foreground">{stats?.queued ?? 0}</b> queued</span>
-          <span className="rounded-lg border border-border/80 bg-card px-3 py-1.5">limit <b className="font-medium text-foreground">{stats?.maxConcurrency ?? "—"}</b></span>
+          <span>·</span>
+          <span><strong className="font-medium text-foreground">{stats?.queued ?? 0}</strong> queued</span>
+          <span>·</span>
+          <span>limit <strong className="font-medium text-foreground">{stats?.maxConcurrency ?? "—"}</strong></span>
         </div>
       </header>
 
       <AgentGraph runs={runs} onSelect={(id) => setSelectedId(id)} />
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
-              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">smart_toy</span>
-            </div>
-            <div>
-              <h2 className="text-[15px] font-semibold tracking-tight">Spawn model agent</h2>
-              <p className="text-xs text-muted-foreground">Dispatch an isolated task to any connected model</p>
-            </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">smart_toy</span>
+            <h2 className="text-sm font-semibold tracking-tight">Spawn model agent</h2>
           </div>
           <span className="text-xs tabular-nums text-muted-foreground">
-            {prompt.length.toLocaleString()} / 32,000 chars · timeout {Math.round((stats?.timeoutMs || 180000) / 1000)}s
+            {prompt.length.toLocaleString()}/32,000 · {Math.round((stats?.timeoutMs || 180000) / 1000)}s timeout
           </span>
         </div>
-        <form onSubmit={spawn} className="grid gap-4 p-5 lg:grid-cols-[minmax(15rem,0.85fr)_minmax(0,1.6fr)]">
-          <div className="flex flex-col gap-3">
-            <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">Model
+        <form onSubmit={spawn} className="grid gap-3 p-4 lg:grid-cols-[minmax(14rem,0.85fr)_minmax(0,1.6fr)]">
+          <div className="flex flex-col gap-2.5">
+            <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">Model
               <NativeSelect className="w-full" value={model} onChange={(e) => setModel(e.target.value)} disabled={!models.length}>
                 {!models.length && <NativeSelectOption value="">Loading models…</NativeSelectOption>}
                 {models.map((id) => <NativeSelectOption key={id} value={id}>{id}</NativeSelectOption>)}
               </NativeSelect>
             </label>
-            <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
-              <span>System instructions <span className="font-normal text-muted-foreground/80">(optional)</span></span>
-              <textarea className="min-h-28 resize-y rounded-lg border border-input bg-background p-3 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50" value={system} onChange={(e) => setSystem(e.target.value)} placeholder="Role, constraints, or output format…" />
+            <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
+              <span>System instructions <span className="font-normal text-muted-foreground/70">(optional)</span></span>
+              <textarea className="min-h-20 resize-y rounded-lg border border-input bg-background p-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50" value={system} onChange={(e) => setSystem(e.target.value)} placeholder="Role, constraints, or output format…" />
             </label>
           </div>
-          <div className="flex flex-col gap-3">
-            <label className="flex flex-1 flex-col gap-1.5 text-xs font-medium text-muted-foreground">Task prompt
-              <textarea required className="min-h-44 flex-1 resize-y rounded-lg border border-input bg-background p-3 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Give this model a focused, independent task…" />
+          <div className="flex flex-col gap-2.5">
+            <label className="flex flex-1 flex-col gap-1 text-xs font-medium text-muted-foreground">Task prompt
+              <textarea required className="min-h-28 flex-1 resize-y rounded-lg border border-input bg-background p-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Give this model a focused, independent task…" />
             </label>
-            <div className="flex flex-wrap items-center justify-end gap-3">
-              <Button type="submit" icon="play_arrow" loading={spawning} disabled={!model || !prompt.trim()}>Start agent</Button>
+            <div className="flex justify-end">
+              <Button size="sm" type="submit" icon="play_arrow" loading={spawning} disabled={!model || !prompt.trim()}>Start agent</Button>
             </div>
           </div>
           {error && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive lg:col-span-2">{error}</p>}
@@ -277,16 +277,13 @@ export default function ModelAgentsClient({
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
               <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">history</span>
-              <div>
-                <h2 className="text-[15px] font-semibold tracking-tight">Recent runs</h2>
-                <p className="text-xs text-muted-foreground">Live status and output · newest first</p>
-              </div>
+              <h2 className="text-sm font-semibold tracking-tight">Recent runs</h2>
             </div>
-            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border/70 bg-muted/30 p-0.5">
+            <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-border/70 bg-muted/30 p-0.5">
               {[
                 { id: "all", label: "All" },
                 { id: "flagged", label: "Flagged" },
@@ -298,7 +295,7 @@ export default function ModelAgentsClient({
                   key={qf.id}
                   type="button"
                   onClick={() => setQuickFilter(qf.id)}
-                  className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors ${
                     quickFilter === qf.id
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -306,33 +303,33 @@ export default function ModelAgentsClient({
                 >
                   {qf.label}
                   {quickCounts[qf.id] > 0 && (
-                    <span className="ml-1 text-[11px] tabular-nums opacity-70">{quickCounts[qf.id]}</span>
+                    <span className="ml-1 text-[11px] tabular-nums opacity-65">{quickCounts[qf.id]}</span>
                   )}
                 </button>
               ))}
             </div>
           </div>
-          <div className="relative w-full sm:w-64">
-            <span className="material-symbols-outlined pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[17px] text-muted-foreground" aria-hidden="true">search</span>
+          <div className="relative w-full sm:w-56">
+            <span className="material-symbols-outlined pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[16px] text-muted-foreground" aria-hidden="true">search</span>
             <input
               aria-label="Filter runs"
-              className="h-9 w-full rounded-lg border border-input bg-background pr-3 pl-8 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-              placeholder="Filter model, prompt, status…"
+              className="h-8 w-full rounded-lg border border-input bg-background pr-3 pl-8 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+              placeholder="Filter runs…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
           </div>
         </div>
-        <div className="max-h-[min(58vh,640px)] overflow-auto">
+        <div className="max-h-[min(52vh,520px)] overflow-auto">
           <table className="w-full min-w-[54rem] table-fixed text-sm">
-            <colgroup><col className="w-32"/><col className="w-48"/><col/><col className="w-40"/><col className="w-32"/><col className="w-44"/></colgroup>
+            <colgroup><col className="w-32"/><col className="w-48"/><col/><col className="w-40"/><col className="w-28"/><col className="w-44"/></colgroup>
             <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs"><tr className="border-b border-border/70">
-              {[["Status", "w-32"], ["Model", "w-48"], ["Task", ""], ["Guardrail", "w-40"], ["Tokens", "w-32"], ["Started", "w-44"]].map(([label]) => <th key={label} scope="col" className="px-4 py-2.5 text-left text-xs font-medium text-muted-foreground">{label}</th>)}
+              {[["Status", "w-32"], ["Model", "w-48"], ["Task", ""], ["Guardrail", "w-40"], ["Tokens", "w-28"], ["Started", "w-44"]].map(([label]) => <th key={label} scope="col" className="px-4 py-2 text-left text-xs font-medium text-muted-foreground">{label}</th>)}
             </tr></thead>
             <tbody>
               {loading && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-muted-foreground">
+                  <td colSpan={6} className="px-4 py-8 text-center text-xs text-muted-foreground">
                     <span className="inline-flex items-center gap-2">
                       <span className="material-symbols-outlined animate-spin text-[16px]">progress_activity</span>
                       Loading runs…
@@ -342,20 +339,16 @@ export default function ModelAgentsClient({
               )}
               {!loading && !visibleRuns.length && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center">
-                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
-                      <span className="material-symbols-outlined text-[28px] text-muted-foreground/50" aria-hidden="true">smart_toy</span>
-                      <p className="text-sm font-medium text-foreground">No matching runs</p>
-                      <p className="text-xs text-muted-foreground">Choose a model and start your first agent above, or clear active filters.</p>
-                    </div>
+                  <td colSpan={6} className="px-4 py-8 text-center text-xs text-muted-foreground">
+                    No matching runs.
                   </td>
                 </tr>
               )}
               {visibleRuns.map((run) => <tr key={run.id} tabIndex={0} role="button" aria-label={`Open ${run.model} run`} onClick={() => setSelectedId(run.id)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelectedId(run.id); } }} className="cursor-pointer border-b border-border/50 outline-none transition-colors last:border-0 hover:bg-muted/40 focus-visible:bg-muted/50">
-                <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={tone[run.status] || "default"} dot>{run.status}</Badge>{run.source === "chat" && <Badge variant="default">chat</Badge>}</div></td>
-                <td className="truncate px-4 py-3 font-mono text-xs text-foreground" title={run.model}>{run.model}</td>
-                <td className="px-4 py-3"><p className="line-clamp-2 break-words text-[13px] text-foreground">{run.prompt}</p></td>
-                <td className="px-4 py-3">
+                <td className="px-4 py-2.5"><div className="flex flex-wrap items-center gap-1"><Badge variant={tone[run.status] || "default"} dot>{run.status}</Badge>{run.source === "chat" && <Badge variant="default">chat</Badge>}</div></td>
+                <td className="truncate px-4 py-2.5 font-mono text-xs text-foreground" title={run.model}>{run.model}</td>
+                <td className="px-4 py-2.5"><p className="line-clamp-1 break-words text-[13px] text-foreground">{run.prompt}</p></td>
+                <td className="px-4 py-2.5">
                   <div className="flex flex-wrap items-center gap-1">
                     {run.delegationStatus ? (
                       <Badge variant={run.delegationStatus === "flagged" ? "error" : run.delegationStatus === "clean" ? "success" : "default"}>
@@ -369,13 +362,13 @@ export default function ModelAgentsClient({
                     )}
                   </div>
                 </td>
-                <td className="px-4 py-3 text-xs tabular-nums text-muted-foreground">{Number(run.tokensTotal || 0).toLocaleString()}</td>
-                <td className="px-4 py-3 text-xs whitespace-nowrap text-muted-foreground"><span className="tabular-nums">{when(run.startedAt || run.createdAt)}</span><span className="ml-1.5 text-[11px] opacity-70">· {elapsed(run)}</span></td>
+                <td className="px-4 py-2.5 text-xs tabular-nums text-muted-foreground">{Number(run.tokensTotal || 0).toLocaleString()}</td>
+                <td className="px-4 py-2.5 text-xs whitespace-nowrap text-muted-foreground"><span className="tabular-nums">{when(run.startedAt || run.createdAt)}</span><span className="ml-1.5 text-[11px] opacity-70">· {elapsed(run)}</span></td>
               </tr>)}
             </tbody>
           </table>
         </div>
-        <div className="flex justify-between border-t border-border/70 px-5 py-2.5 text-xs text-muted-foreground tabular-nums"><span>{visibleRuns.length} shown</span><span className="inline-flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />Live SSE stream</span></div>
+        <div className="flex justify-between border-t border-border/70 px-4 py-2 text-xs text-muted-foreground tabular-nums"><span>{visibleRuns.length} shown</span><span className="inline-flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />Live SSE</span></div>
       </Card>
 
       <Modal isOpen={!!selected} onClose={closeRunModal} title="Agent run" size="full">
