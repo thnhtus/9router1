@@ -49,7 +49,7 @@ export async function handleEmbeddingsCore({
     headers = adapter.buildHeaders(credentials, ctx);
     requestBody = adapter.buildBody(model, {
       input,
-      encoding_format: body.encoding_format || "float",
+      encoding_format: body.encoding_format || (adapter.omitDefaultEncodingFormat ? undefined : "float"),
       dimensions: body.dimensions,
     });
   } catch (error) {

@@ -26,5 +26,8 @@ export default {
     { id: "voyage-multilingual-2", name: "Voyage Multilingual 2", kind: "embedding" },
   ],
   serviceKinds: ["embedding"],
-  embeddingConfig: { baseUrl: "https://api.voyageai.com/v1/embeddings" },
+  embeddingConfig: {
+    baseUrl: "https://api.voyageai.com/v1/embeddings",
+    omitDefaultEncodingFormat: true,
+  },
 };

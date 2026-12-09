@@ -13,6 +13,7 @@ const embedUrl = (id) => embedCfg(id).baseUrl || ENDPOINTS[id];
 export default function createOpenAIEmbeddingAdapter(providerId) {
   const cfg = embedCfg(providerId);
   return {
+    omitDefaultEncodingFormat: Boolean(cfg.omitDefaultEncodingFormat),
     buildUrl: () => embedUrl(providerId),
     buildHeaders: (creds) => {
       return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}) };

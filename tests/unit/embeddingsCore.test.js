@@ -142,6 +142,20 @@ describe("buildEmbeddingsBody", () => {
     expect(sent.encoding_format).toBe("float");
   });
 
+  it("voyage-ai without encoding_format omits default float", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(makeProviderResponse(VALID_EMBEDDING_RESPONSE));
+
+    await handleEmbeddingsCore(makeOptions({
+      body: { model: "voyage/voyage-3.5-lite", input: "test" },
+      modelInfo: { provider: "voyage-ai", model: "voyage-3.5-lite" },
+      credentials: { apiKey: "voyage-key" },
+    }));
+
+    const [, init] = vi.mocked(fetch).mock.calls[0];
+    const sent = JSON.parse(init.body);
+    expect(sent).not.toHaveProperty("encoding_format");
+  });
+
   it("gemini single input forwards dimensions as outputDimensionality", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(makeProviderResponse({
       embedding: { values: [0.1, 0.2, 0.3] },
