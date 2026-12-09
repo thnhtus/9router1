@@ -184,6 +184,7 @@ import p187 from "./kado.js";
 import p188 from "./token-harbor.js";
 import p189 from "./aethercomputee.js";
 import p190 from "./nvidia-nim.js";
+import p191 from "./zro.js";
 export default [
   p0,
   p1,
@@ -368,4 +369,5 @@ export default [
   p188,
   p189,
   p190,
+  p191,
 ];
