@@ -637,7 +637,7 @@ export async function buildModelsList(kindFilter, options = {}) {
     }
   }
 
-  if (allowedKinds.includes(LLM_KIND)) {
+  if (kindFilter.includes(LLM_KIND)) {
     try {
       const workflows = await listWorkflows();
       for (const wf of workflows || []) {

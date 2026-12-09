@@ -22,6 +22,7 @@ const UsageCalendar = dynamic(() => import("@/app/(dashboard)/dashboard/usage/co
 const ProviderBarChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/ProviderBarChart"), { ssr: false });
 const UsageLinesChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/UsageLinesChart"), { ssr: false });
 const TopModelsChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/TopModelsChart"), { ssr: false });
+const AgentsOverviewStrip = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/AgentsOverviewStrip"), { ssr: false });
 
 function timeAgo(timestamp, now = Date.now()) {
   const diff = Math.max(0, Math.floor((now - new Date(timestamp)) / 1000));
@@ -310,6 +311,9 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
 
       {/* Overview cards */}
       {loading ? spinner : <OverviewCards stats={stats} />}
+
+      {/* Unified Agent & Workflow KPI strip */}
+      {!loading && <AgentsOverviewStrip period={period} />}
 
       {/* Live queue: in-flight lanes + depth over the last 96s */}
       {!loading && (

@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Card, Button, Input, Badge, Toggle, Modal } from "@/shared/components";
+import { Card, Button, Input, Badge, Toggle, Modal, SegmentedControl } from "@/shared/components";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import AgentWorkflowsSection from "./AgentWorkflowsSection";
 
 const ACTIVE = new Set(["queued", "running", "soft_interrupting"]);
@@ -48,6 +49,7 @@ export default function CLIAgentsClient() {
   const [supportedAgents, setSupportedAgents] = useState(["claude", "devin", "goose"]);
   const [autoModal, setAutoModal] = useState(null); // null | { id?, name, triggerType, agent, prompt, cwd, enabled, cooldownSeconds }
   const [savingAuto, setSavingAuto] = useState(false);
+  const [autoFeedback, setAutoFeedback] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [provider, setProvider] = useState("");
@@ -401,6 +403,7 @@ export default function CLIAgentsClient() {
   };
 
   const fireAutomationTest = async (trigger) => {
+    setAutoFeedback("");
     try {
       const res = await fetch(`/api/cli-agents/automations?trigger=${encodeURIComponent(trigger)}`, {
         method: "PUT",
@@ -410,7 +413,8 @@ export default function CLIAgentsClient() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to test trigger");
       await loadRuns();
-      window.alert(`Trigger: ${trigger}\\n${(data.results || []).filter((r) => r.fired).length} agent(s) spawned.`);
+      const firedCount = (data.results || []).filter((r) => r.fired).length;
+      setAutoFeedback(`Trigger "${trigger}" fired: ${firedCount} agent(s) spawned.`);
     } catch (err) {
       setError(err.message);
     }
@@ -419,67 +423,69 @@ export default function CLIAgentsClient() {
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">smart_toy</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">terminal</span>
+            </div>
             <div>
-              <h2 className="text-[15px] font-semibold tracking-tight">Spawn local CLI agent</h2>
-              <p className="text-[13px] text-muted-foreground">
-                Runs a headless CLI agent on this machine. Only allowlisted agents can be spawned.
+              <h2 className="text-[15px] font-semibold tracking-tight text-foreground">Spawn local CLI agent</h2>
+              <p className="text-xs text-muted-foreground">
+                Run a headless CLI agent on this machine. Only allowlisted agents can be spawned.
               </p>
             </div>
           </div>
           {stats && (
-            <div className="flex items-center gap-3 text-xs text-muted-foreground">
-              <span>running {stats.running}/{stats.maxConcurrency}</span>
-              <span>queued {stats.queued}</span>
-              <span>timeout {Math.round(stats.timeoutMs / 1000)}s</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-background/80 px-2.5 py-1">
+                <span className={`size-1.5 rounded-full ${stats.running > 0 ? "animate-pulse bg-blue-500" : "bg-muted-foreground/40"}`} aria-hidden="true" />
+                <strong className="font-medium text-foreground">{stats.running}/{stats.maxConcurrency}</strong> running
+              </span>
+              <span className="rounded-lg border border-border/80 bg-background/80 px-2.5 py-1">
+                <strong className="font-medium text-foreground">{stats.queued}</strong> queued
+              </span>
+              <span className="rounded-lg border border-border/80 bg-background/80 px-2.5 py-1">
+                timeout <strong className="font-medium text-foreground">{Math.round(stats.timeoutMs / 1000)}s</strong>
+              </span>
             </div>
           )}
         </div>
-        <div className="flex flex-col gap-3 px-5 py-4">
+        <div className="flex flex-col gap-4 px-5 py-4">
           <div className="flex flex-wrap items-end gap-3">
-            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
               Agent
-              <select
-                className="h-9 min-w-44 rounded-md border bg-background px-2 text-sm text-foreground"
+              <NativeSelect
+                className="min-w-44"
                 value={provider}
                 onChange={(e) => setProvider(e.target.value)}
               >
-                {spawnable.length === 0 && <option value="">No allowlisted agents</option>}
+                {spawnable.length === 0 && <NativeSelectOption value="">No allowlisted agents</NativeSelectOption>}
                 {spawnable.map((a) => (
-                  <option key={a.id} value={a.id} disabled={!a.installed}>
+                  <NativeSelectOption key={a.id} value={a.id} disabled={!a.installed}>
                     {a.name}{a.installed ? "" : " (not installed)"}
-                  </option>
+                  </NativeSelectOption>
                 ))}
-              </select>
+              </NativeSelect>
             </label>
-            <label className="flex min-w-64 flex-1 flex-col gap-1 text-xs text-muted-foreground">
-              Working directory (optional, must be under home or tmp)
+            <label className="flex min-w-64 flex-1 flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+              Working directory <span className="font-normal text-muted-foreground/80">(optional, under home or tmp)</span>
               <Input value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="~/projects/app" />
             </label>
-            <div className="flex items-center gap-1 rounded-md border bg-muted/40 p-0.5 text-xs">
-              <button
-                type="button"
-                className={`rounded px-2.5 py-1.5 font-medium transition ${launchMode === "bounded" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}
-                onClick={() => setLaunchMode("bounded")}
-              >
-                Bounded Delegation
-              </button>
-              <button
-                type="button"
-                className={`rounded px-2.5 py-1.5 font-medium transition ${launchMode === "quick" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"}`}
-                onClick={() => setLaunchMode("quick")}
-              >
-                Quick Prompt
-              </button>
-            </div>
-            <Button onClick={spawn} loading={spawning} disabled={!canSpawn}>Spawn</Button>
+            <SegmentedControl
+              size="sm"
+              value={launchMode}
+              onChange={setLaunchMode}
+              options={[
+                { value: "bounded", label: "Bounded Delegation" },
+                { value: "quick", label: "Quick Prompt" },
+              ]}
+            />
+            <Button onClick={spawn} loading={spawning} disabled={!canSpawn} icon="play_arrow">Spawn</Button>
           </div>
 
           {selectedAgent?.capabilities && (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span>Capabilities:</span>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground/80">Capabilities</span>
               <Badge variant={selectedAgent.capabilities.postureEnforcement === "native" ? "success" : "warning"}>
                 Posture: {selectedAgent.capabilities.postureEnforcement}
               </Badge>
@@ -495,25 +501,25 @@ export default function CLIAgentsClient() {
           )}
 
           {launchMode === "quick" ? (
-            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
               <span className="flex items-center justify-between">
                 <span>Prompt</span>
-                <span className="tabular-nums">{prompt.length}/{maxPromptChars}</span>
+                <span className="tabular-nums font-normal">{prompt.length.toLocaleString()}/{maxPromptChars.toLocaleString()}</span>
               </span>
               <textarea
-                className="min-h-24 w-full resize-y rounded-md border bg-background p-2 text-sm text-foreground"
+                className="min-h-28 w-full resize-y rounded-lg border border-input bg-background p-3 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 placeholder="Describe the task for the agent…"
               />
             </label>
           ) : (
-            <div className="grid gap-3 rounded-md border bg-muted/20 p-3">
+            <div className="grid gap-3.5 rounded-xl border border-border/70 bg-muted/20 p-4">
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
                   Delegation Level
-                  <select
-                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                  <NativeSelect
+                    className="w-full"
                     value={delegationLevel}
                     onChange={(e) => {
                       const next = e.target.value;
@@ -521,130 +527,173 @@ export default function CLIAgentsClient() {
                       setAmbiguityProtocol(next === "full" ? "assume-and-flag" : "stop-and-ask");
                     }}
                   >
-                    <option value="advise-only">Advise-only (read-only analysis)</option>
-                    <option value="partial">Partial (guarded posture + checkpoints)</option>
-                    <option value="full">Full (auto-edits within scope)</option>
-                  </select>
+                    <NativeSelectOption value="advise-only">Advise-only (read-only analysis)</NativeSelectOption>
+                    <NativeSelectOption value="partial">Partial (guarded posture + checkpoints)</NativeSelectOption>
+                    <NativeSelectOption value="full">Full (auto-edits within scope)</NativeSelectOption>
+                  </NativeSelect>
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
                   Ambiguity Protocol
-                  <select
-                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                  <NativeSelect
+                    className="w-full"
                     value={ambiguityProtocol}
                     onChange={(e) => setAmbiguityProtocol(e.target.value)}
                   >
-                    <option value="stop-and-ask">Stop and ask before guessing</option>
-                    <option value="assume-and-flag">Assume safest option & flag in summary</option>
-                  </select>
+                    <NativeSelectOption value="stop-and-ask">Stop and ask before guessing</NativeSelectOption>
+                    <NativeSelectOption value="assume-and-flag">Assume safest option &amp; flag in summary</NativeSelectOption>
+                  </NativeSelect>
                 </label>
               </div>
-              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                1. Goal
+              <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+                <span>1. Goal</span>
                 <textarea
-                  className="min-h-16 w-full resize-y rounded-md border bg-background p-2 text-sm text-foreground"
+                  className="min-h-18 w-full resize-y rounded-lg border border-input bg-background p-2.5 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
-                  placeholder="Business/engineering outcome to achieve…"
+                  placeholder="Business or engineering outcome to achieve…"
                 />
               </label>
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                  2. Out-of-Scope / Do-Not-Touch (one glob per line — takes precedence)
+                <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+                  <span>2. Out-of-Scope / Do-Not-Touch <span className="font-normal">(one glob per line)</span></span>
                   <textarea
-                    className="min-h-20 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    className="min-h-22 w-full resize-y rounded-lg border border-input bg-background p-2.5 font-mono text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                     value={outOfScopeText}
                     onChange={(e) => setOutOfScopeText(e.target.value)}
                     placeholder={"src/auth/**\npackage.json"}
                   />
                 </label>
-                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                  3. In-Scope Paths (one glob per line; empty = unbounded)
+                <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+                  <span>3. In-Scope Paths <span className="font-normal">(one glob per line; empty = unbounded)</span></span>
                   <textarea
-                    className="min-h-20 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    className="min-h-22 w-full resize-y rounded-lg border border-input bg-background p-2.5 font-mono text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                     value={inScopeText}
                     onChange={(e) => setInScopeText(e.target.value)}
                     placeholder={"src/routes/products.js\ntests/unit/**"}
                   />
                 </label>
               </div>
-              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-                4. Constraints (one per line)
+              <label className="flex flex-col gap-1.5 text-xs font-medium text-muted-foreground">
+                <span>4. Constraints <span className="font-normal">(one per line)</span></span>
                 <textarea
-                  className="min-h-16 w-full resize-y rounded-md border bg-background p-2 text-xs text-foreground"
+                  className="min-h-16 w-full resize-y rounded-lg border border-input bg-background p-2.5 text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                   value={constraintsText}
                   onChange={(e) => setConstraintsText(e.target.value)}
                   placeholder={"Do not add new dependencies\nPreserve existing error shapes"}
                 />
               </label>
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <Toggle
+                  size="sm"
                   checked={autoInterrupt}
                   onChange={setAutoInterrupt}
                   label="Auto soft-interrupt when out-of-scope or forbidden files are touched"
                 />
                 {!inScopeText.trim() && (
-                  <span className="text-xs text-amber-600 dark:text-amber-400">
-                    Unbounded scope: no In-Scope allowlist specified
-                  </span>
+                  <Badge variant="warning" icon="warning">
+                    Unbounded scope: no In-Scope allowlist
+                  </Badge>
                 )}
               </div>
             </div>
           )}
 
           {launchWarnings.length > 0 && (
-            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
               Launch warnings: {launchWarnings.map((w) => (w === "non_vcs_workspace" ? "Workspace is not a git repository (diff/rollback disabled)" : w === "unbounded_scope" ? "Unbounded In-Scope paths" : w)).join(" · ")}
             </div>
           )}
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {error && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
         </div>
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-          <h2 className="text-[15px] font-semibold tracking-tight">Runs</h2>
-          <span className="text-xs text-muted-foreground">{runs.length} total</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">history</span>
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-tight">CLI Agent Runs</h2>
+              <p className="text-xs text-muted-foreground">Click any run to inspect logs, workspace diff, and interventions</p>
+            </div>
+          </div>
+          <Badge variant="default">{runs.length} total</Badge>
         </div>
-        <div className="overflow-x-auto">
+        <div className="max-h-[min(48vh,520px)] overflow-auto">
           <table className="w-full min-w-[56rem] table-fixed text-sm">
             <colgroup>
-              <col className="w-[7rem]" />
-              <col className="w-[8rem]" />
+              <col className="w-[7.5rem]" />
+              <col className="w-[7.5rem]" />
+              <col className="w-[7.5rem]" />
               <col />
-              <col className="w-[9rem]" />
-              <col className="w-[8rem]" />
+              <col className="w-[7rem]" />
+              <col className="w-[11rem]" />
             </colgroup>
-            <thead className="sticky top-0 z-10 bg-card">
-              <tr className="border-b">
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Status</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Agent</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Prompt</th>
+                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Mode</th>
+                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Prompt / Goal</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Duration</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Created</th>
               </tr>
             </thead>
             <tbody>
               {loading && (
-                <tr><td colSpan={5} className="px-5 py-6 text-center text-muted-foreground">Loading…</td></tr>
+                <tr>
+                  <td colSpan={6} className="px-5 py-10 text-center text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="material-symbols-outlined animate-spin text-[16px]">progress_activity</span>
+                      Loading runs…
+                    </span>
+                  </td>
+                </tr>
               )}
               {!loading && runs.length === 0 && (
-                <tr><td colSpan={5} className="px-5 py-6 text-center text-muted-foreground">No runs yet.</td></tr>
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[28px] text-muted-foreground/50" aria-hidden="true">terminal</span>
+                      <p className="text-sm font-medium text-foreground">No CLI agent runs yet</p>
+                      <p className="text-xs text-muted-foreground">Configure a bounded delegation or quick prompt above and click Spawn.</p>
+                    </div>
+                  </td>
+                </tr>
               )}
               {runs.map((run) => (
                 <tr
                   key={run.id}
-                  className="cursor-pointer border-b last:border-0 hover:bg-muted/50"
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`Open ${run.provider} run`}
+                  className="cursor-pointer border-b border-border/50 outline-none transition-colors last:border-0 hover:bg-muted/40 focus-visible:bg-muted/50"
                   onClick={() => { setDetailId(run.id); setDetail(run); }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setDetailId(run.id);
+                      setDetail(run);
+                    }
+                  }}
                 >
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3">
                     <Badge variant={STATUS_TONE[run.status] || "default"} dot>{run.status}</Badge>
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{run.provider}</td>
-                  <td className="px-5 py-2.5">
-                    <p className="line-clamp-2 break-all text-[13px]">{run.prompt}</p>
+                  <td className="px-5 py-3 font-mono text-xs text-foreground">{run.provider}</td>
+                  <td className="px-5 py-3">
+                    {run.delegationLevel ? (
+                      <Badge variant={run.delegationLevel === "advise-only" ? "info" : run.delegationLevel === "partial" ? "warning" : "default"}>
+                        {run.delegationLevel}
+                      </Badge>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">quick</span>
+                    )}
                   </td>
-                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{duration(run)}</td>
-                  <td className="px-5 py-2.5 text-xs whitespace-nowrap text-muted-foreground">{fmtTime(run.createdAt)}</td>
+                  <td className="px-5 py-3">
+                    <p className="line-clamp-2 break-words text-[13px] text-foreground">{run.delegationContract?.goal || run.prompt}</p>
+                  </td>
+                  <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{duration(run)}</td>
+                  <td className="px-5 py-3 text-xs whitespace-nowrap tabular-nums text-muted-foreground">{fmtTime(run.createdAt)}</td>
                 </tr>
               ))}
             </tbody>
@@ -653,53 +702,70 @@ export default function CLIAgentsClient() {
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">bolt</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">bolt</span>
+            </div>
             <div>
               <h2 className="text-[15px] font-semibold tracking-tight">Automations</h2>
-              <p className="text-[13px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 Inbound triggers (webhook / task-done / combo-fail) that spawn a CLI agent automatically.
               </p>
             </div>
           </div>
-          <Button size="sm" onClick={() => setAutoModal({ name: `auto-${triggers[0] || "webhook"}-${Date.now()}`, triggerType: triggers[0] || "webhook", agent: supportedAgents[0], prompt: "", enabled: true, cooldownSeconds: 300, cwd: "" })}>
+          <Button size="sm" icon="add" onClick={() => setAutoModal({ name: `auto-${triggers[0] || "webhook"}-${Date.now()}`, triggerType: triggers[0] || "webhook", agent: supportedAgents[0], prompt: "", enabled: true, cooldownSeconds: 300, cwd: "" })}>
             New automation
           </Button>
         </div>
+        {autoFeedback && (
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-primary/5 px-5 py-2 text-xs text-foreground">
+            <span>{autoFeedback}</span>
+            <button type="button" onClick={() => setAutoFeedback("")} className="text-muted-foreground hover:text-foreground">Dismiss</button>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full min-w-[56rem] table-fixed text-sm">
-            <thead className="sticky top-0 z-10 bg-card">
-              <tr className="border-b">
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Enabled</th>
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
+                <th scope="col" className="w-[5.5rem] px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Enabled</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Name</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Trigger</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Agent</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Cooldown</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Last fired</th>
-                <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground"></th>
+                <th scope="col" className="w-[9rem] px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Trigger</th>
+                <th scope="col" className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Agent</th>
+                <th scope="col" className="w-[6.5rem] px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Cooldown</th>
+                <th scope="col" className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium whitespace-nowrap text-muted-foreground">Last fired</th>
+                <th scope="col" className="w-[12rem] px-5 py-2.5 text-right text-xs font-medium whitespace-nowrap text-muted-foreground">Actions</th>
               </tr>
             </thead>
             <tbody>
               {automations.length === 0 && (
-                <tr><td colSpan={7} className="px-5 py-6 text-center text-muted-foreground">No automations yet.</td></tr>
+                <tr>
+                  <td colSpan={7} className="px-5 py-10 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[26px] text-muted-foreground/50" aria-hidden="true">bolt</span>
+                      <p className="text-sm font-medium text-foreground">No automations configured</p>
+                      <p className="text-xs text-muted-foreground">Automatically spawn a CLI agent on combo failures, task completions, or webhooks.</p>
+                    </div>
+                  </td>
+                </tr>
               )}
               {automations.map((auto) => (
-                <tr key={auto.id} className="border-b last:border-0">
-                  <td className="px-5 py-2.5">
+                <tr key={auto.id} className="border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30">
+                  <td className="px-5 py-3">
                     <Toggle
+                      size="sm"
                       checked={!!auto.enabled}
                       onChange={(v) => toggleAutomation(auto, v)}
-                      label={auto.enabled ? "Enabled" : "Disabled"}
+                      aria-label={`Toggle ${auto.name}`}
                     />
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{auto.name}</td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{auto.triggerType}</td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{auto.agent}</td>
-                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{auto.cooldownSeconds}s</td>
-                  <td className="px-5 py-2.5 text-xs whitespace-nowrap text-muted-foreground">{fmtTime(auto.lastFiredAt)}</td>
-                  <td className="px-5 py-2.5">
-                    <div className="flex items-center justify-end gap-1.5">
+                  <td className="truncate px-5 py-3 font-mono text-xs text-foreground" title={auto.name}>{auto.name}</td>
+                  <td className="px-5 py-3"><Badge variant="default">{auto.triggerType}</Badge></td>
+                  <td className="px-5 py-3"><Badge variant="info">{auto.agent}</Badge></td>
+                  <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{auto.cooldownSeconds}s</td>
+                  <td className="px-5 py-3 text-xs whitespace-nowrap tabular-nums text-muted-foreground">{fmtTime(auto.lastFiredAt)}</td>
+                  <td className="px-5 py-3">
+                    <div className="flex items-center justify-end gap-1">
                       <Button
                         size="sm"
                         variant="ghost"
@@ -708,7 +774,7 @@ export default function CLIAgentsClient() {
                         Test
                       </Button>
                       <Button size="sm" variant="ghost" onClick={() => setAutoModal({ ...auto })}>Edit</Button>
-                      <Button size="sm" variant="ghost" onClick={() => deleteAutomation(auto.id)}>Delete</Button>
+                      <Button size="sm" variant="ghost" className="hover:text-destructive" onClick={() => deleteAutomation(auto.id)}>Delete</Button>
                     </div>
                   </td>
                 </tr>

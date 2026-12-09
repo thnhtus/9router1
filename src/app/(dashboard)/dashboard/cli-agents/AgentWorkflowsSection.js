@@ -138,7 +138,7 @@ export default function AgentWorkflowsSection() {
   }, []);
 
   useEffect(() => {
-    loadAll();
+    const t = setTimeout(loadAll, 0);
     fetch("/api/v1/models", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -146,6 +146,7 @@ export default function AgentWorkflowsSection() {
         setModels(list);
       })
       .catch(() => {});
+    return () => clearTimeout(t);
   }, [loadAll]);
 
   const hasActiveRun = workflowRuns.some((r) => ACTIVE_WF.has(r.status));
@@ -338,57 +339,68 @@ export default function AgentWorkflowsSection() {
   return (
     <>
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">account_tree</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">account_tree</span>
+            </div>
             <div>
               <h2 className="text-[15px] font-semibold tracking-tight">Workflows (Model + CLI Pipeline)</h2>
-              <p className="text-[13px] text-muted-foreground">
-                Chain Model Agents and CLI Agents (including pi, claude, devin, goose) into multi-step pipelines with {"{prevOutput}"} & {"{prevDiff}"} passing.
+              <p className="text-xs text-muted-foreground">
+                Chain Model Agents and CLI Agents (pi, claude, devin, goose) into multi-step pipelines with {"{prevOutput}"} &amp; {"{prevDiff}"} passing.
               </p>
             </div>
           </div>
-          <Button size="sm" onClick={openNewWorkflow}>New workflow</Button>
+          <Button size="sm" icon="add" onClick={openNewWorkflow}>New workflow</Button>
         </div>
 
-        {error && <p className="px-5 pt-3 text-xs text-destructive">{error}</p>}
+        {error && <p role="alert" className="mx-5 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
 
         <div className="overflow-x-auto">
           <table className="w-full min-w-[56rem] table-fixed text-sm">
-            <thead className="sticky top-0 z-10 bg-card">
-              <tr className="border-b">
-                <th scope="col" className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Enabled</th>
-                <th scope="col" className="w-[12rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Name</th>
-                <th scope="col" className="w-[9rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trigger</th>
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
+                <th scope="col" className="w-[5.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Enabled</th>
+                <th scope="col" className="w-[12.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Name</th>
+                <th scope="col" className="w-[9.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trigger</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Pipeline</th>
-                <th scope="col" className="w-[10rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Last fired</th>
-                <th scope="col" className="w-[13rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground"></th>
+                <th scope="col" className="w-[10.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Last fired</th>
+                <th scope="col" className="w-[13rem] px-5 py-2.5 text-right text-xs font-medium text-muted-foreground">Actions</th>
               </tr>
             </thead>
             <tbody>
               {workflows.length === 0 && (
-                <tr><td colSpan={6} className="px-5 py-6 text-center text-muted-foreground">No workflows yet.</td></tr>
+                <tr>
+                  <td colSpan={6} className="px-5 py-10 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[26px] text-muted-foreground/50" aria-hidden="true">account_tree</span>
+                      <p className="text-sm font-medium text-foreground">No workflows yet</p>
+                      <p className="text-xs text-muted-foreground">Create a pipeline to chain model reasoning with local CLI execution.</p>
+                    </div>
+                  </td>
+                </tr>
               )}
               {workflows.map((wf) => (
-                <tr key={wf.id} className="border-b last:border-0">
-                  <td className="px-5 py-2.5">
+                <tr key={wf.id} className="border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30">
+                  <td className="px-5 py-3">
                     <Toggle
+                      size="sm"
                       checked={!!wf.enabled}
                       onChange={(v) => toggleWorkflow(wf, v)}
-                      label={wf.enabled ? "On" : "Off"}
+                      aria-label={`Toggle ${wf.name}`}
                     />
                   </td>
-                  <td className="px-5 py-2.5">
-                    <div className="font-mono text-xs">{wf.name}</div>
-                    <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">model: workflow/{wf.name}</div>
+                  <td className="px-5 py-3">
+                    <div className="truncate font-mono text-xs text-foreground" title={wf.name}>{wf.name}</div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">workflow/{wf.name}</div>
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs">
-                    <div>{wf.triggerType}</div>
+                  <td className="px-5 py-3">
+                    <Badge variant="default">{wf.triggerType}</Badge>
                     {wf.triggerType === "chat-message" && wf.chatFilter && (
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">filter: {wf.chatFilter}</div>
+                      <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={wf.chatFilter}>filter: {wf.chatFilter}</div>
                     )}
                   </td>
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       {(wf.steps || []).map((s, idx) => (
                         <span key={s.id || idx} className="inline-flex items-center gap-1">
@@ -400,9 +412,9 @@ export default function AgentWorkflowsSection() {
                       ))}
                     </div>
                   </td>
-                  <td className="px-5 py-2.5 text-xs whitespace-nowrap text-muted-foreground">{fmtTime(wf.lastFiredAt)}</td>
-                  <td className="px-5 py-2.5">
-                    <div className="flex items-center justify-end gap-1.5">
+                  <td className="px-5 py-3 text-xs whitespace-nowrap tabular-nums text-muted-foreground">{fmtTime(wf.lastFiredAt)}</td>
+                  <td className="px-5 py-3">
+                    <div className="flex items-center justify-end gap-1">
                       <Button size="sm" variant="outline" onClick={() => setRunModal({ workflow: wf, inputText: "" })}>Run</Button>
                       <Button
                         size="sm"
@@ -414,7 +426,7 @@ export default function AgentWorkflowsSection() {
                       >
                         Edit
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => deleteWorkflow(wf.id)}>Delete</Button>
+                      <Button size="sm" variant="ghost" className="hover:text-destructive" onClick={() => deleteWorkflow(wf.id)}>Delete</Button>
                     </div>
                   </td>
                 </tr>
@@ -425,25 +437,39 @@ export default function AgentWorkflowsSection() {
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-          <h2 className="text-[15px] font-semibold tracking-tight">Workflow Runs</h2>
-          <span className="text-xs text-muted-foreground">{workflowRuns.length} total</span>
+        <div className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">playlist_play</span>
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-tight">Workflow Runs</h2>
+              <p className="text-xs text-muted-foreground">Multi-step execution history</p>
+            </div>
+          </div>
+          <Badge variant="default">{workflowRuns.length} total</Badge>
         </div>
-        <div className="overflow-x-auto">
+        <div className="max-h-[min(42vh,460px)] overflow-auto">
           <table className="w-full min-w-[56rem] table-fixed text-sm">
-            <thead className="sticky top-0 z-10 bg-card">
-              <tr className="border-b">
-                <th scope="col" className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
+                <th scope="col" className="w-[7.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
                 <th scope="col" className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Workflow</th>
-                <th scope="col" className="w-[9rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trigger</th>
+                <th scope="col" className="w-[9.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Trigger</th>
                 <th scope="col" className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Steps</th>
                 <th scope="col" className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Duration</th>
-                <th scope="col" className="w-[10rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Created</th>
+                <th scope="col" className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Created</th>
               </tr>
             </thead>
             <tbody>
               {workflowRuns.length === 0 && (
-                <tr><td colSpan={6} className="px-5 py-6 text-center text-muted-foreground">No workflow runs yet.</td></tr>
+                <tr>
+                  <td colSpan={6} className="px-5 py-10 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[26px] text-muted-foreground/50" aria-hidden="true">playlist_play</span>
+                      <p className="text-sm font-medium text-foreground">No workflow runs yet</p>
+                      <p className="text-xs text-muted-foreground">Run a workflow manually or wait for its trigger to fire.</p>
+                    </div>
+                  </td>
+                </tr>
               )}
               {workflowRuns.map((run) => {
                 const totalSteps = (run.stepResults || []).length;
@@ -451,17 +477,27 @@ export default function AgentWorkflowsSection() {
                 return (
                   <tr
                     key={run.id}
-                    className="cursor-pointer border-b last:border-0 hover:bg-muted/50"
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Open ${run.workflowName} workflow run`}
+                    className="cursor-pointer border-b border-border/50 outline-none transition-colors last:border-0 hover:bg-muted/40 focus-visible:bg-muted/50"
                     onClick={() => { setDetailRunId(run.id); setDetailRun(run); }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setDetailRunId(run.id);
+                        setDetailRun(run);
+                      }
+                    }}
                   >
-                    <td className="px-5 py-2.5">
+                    <td className="px-5 py-3">
                       <Badge variant={STATUS_TONE[run.status] || "default"} dot>{run.status}</Badge>
                     </td>
-                    <td className="px-5 py-2.5 font-mono text-xs">{run.workflowName}</td>
-                    <td className="px-5 py-2.5 font-mono text-xs">{run.triggerType}</td>
-                    <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{doneSteps}/{totalSteps}</td>
-                    <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{duration(run)}</td>
-                    <td className="px-5 py-2.5 text-xs whitespace-nowrap text-muted-foreground">{fmtTime(run.createdAt)}</td>
+                    <td className="truncate px-5 py-3 font-mono text-xs text-foreground">{run.workflowName}</td>
+                    <td className="px-5 py-3"><Badge variant="default">{run.triggerType}</Badge></td>
+                    <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{doneSteps}/{totalSteps}</td>
+                    <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{duration(run)}</td>
+                    <td className="px-5 py-3 text-xs whitespace-nowrap tabular-nums text-muted-foreground">{fmtTime(run.createdAt)}</td>
                   </tr>
                 );
               })}

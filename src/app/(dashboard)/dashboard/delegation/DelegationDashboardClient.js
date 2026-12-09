@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { Card, Button, Badge, Input, Toggle, Modal } from "@/shared/components";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 
 const STATUS_TONE = {
   running: "info",
@@ -29,7 +30,7 @@ function duration(run) {
   return `${Math.floor(secs / 60)}m ${secs % 60}s`;
 }
 
-export default function DelegationDashboardClient({ embedded = false, onInspectModelRun } = {}) {
+export default function DelegationDashboardClient({ embedded = false, onInspectModelRun, onOpenCliTab } = {}) {
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -197,105 +198,136 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             </p>
           </div>
         ) : (
-          <div />
+          <div className="flex items-center gap-2.5 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">verified_user</span>
+              Passive guardrails &amp; delegation audit
+            </span>
+            <span className="hidden sm:inline">· Refreshes every 5s</span>
+          </div>
         )}
         <div className="flex flex-wrap items-center gap-2">
-          <Link href="/dashboard/cli-agents">
-            <Button size="sm">Launch Bounded Run</Button>
-          </Link>
+          {onOpenCliTab ? (
+            <Button size="sm" icon="play_arrow" onClick={onOpenCliTab}>Launch Bounded Run</Button>
+          ) : (
+            <Link href="/dashboard/cli-agents">
+              <Button size="sm" icon="play_arrow">Launch Bounded Run</Button>
+            </Link>
+          )}
           <Link href="/dashboard/prompt-instructions">
             <Button size="sm" variant="outline">Presets</Button>
           </Link>
           <Link href="/dashboard/mcp-hub">
             <Button size="sm" variant="outline">MCP Policies</Button>
           </Link>
-          <Button size="sm" variant="ghost" onClick={loadOverview} loading={loading}>Refresh</Button>
+          <Button size="sm" variant="ghost" icon="refresh" onClick={loadOverview} loading={loading}>Refresh</Button>
         </div>
       </div>
 
       {error && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
           {error}
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card padding="md">
-          <p className="text-xs text-muted-foreground">Bounded CLI Runs</p>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums">{runs?.totalRuns ?? 0}</span>
-            {(runs?.activeRuns ?? 0) > 0 && <Badge variant="info">{runs.activeRuns} active</Badge>}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Card padding="sm" className="flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">Bounded CLI Runs</p>
+            <span className="material-symbols-outlined text-[16px] text-muted-foreground/70" aria-hidden="true">terminal</span>
           </div>
-          <p className="mt-2 text-xs tabular-nums text-muted-foreground">
+          <div className="flex items-baseline gap-2">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">{runs?.totalRuns ?? 0}</span>
+            {(runs?.activeRuns ?? 0) > 0 && <Badge variant="info" dot>{runs.activeRuns} active</Badge>}
+          </div>
+          <p className="text-[11px] tabular-nums text-muted-foreground">
             advise {runs?.byLevel?.["advise-only"] ?? 0} · partial {runs?.byLevel?.partial ?? 0} · full {runs?.byLevel?.full ?? 0}
           </p>
         </Card>
 
-        <Card padding="md">
-          <p className="text-xs text-muted-foreground">Workspace Scope & Rollbacks</p>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums">{runs?.scopeTotals?.rolledBack ?? 0}</span>
+        <Card padding="sm" className="flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">Workspace Scope &amp; Rollbacks</p>
+            <span className="material-symbols-outlined text-[16px] text-muted-foreground/70" aria-hidden="true">undo</span>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className={`text-2xl font-semibold tracking-tight tabular-nums ${(runs?.scopeTotals?.rolledBack ?? 0) > 0 ? "text-warning" : "text-foreground"}`}>{runs?.scopeTotals?.rolledBack ?? 0}</span>
             <span className="text-xs text-muted-foreground">rolled back</span>
           </div>
-          <p className="mt-2 text-xs tabular-nums text-muted-foreground">
-            in {runs?.scopeTotals?.inScope ?? 0} · out {runs?.scopeTotals?.outOfScope ?? 0} · forbidden {runs?.scopeTotals?.forbidden ?? 0} · int {runs?.totalInterventions ?? 0}
+          <p className="text-[11px] tabular-nums text-muted-foreground">
+            in {runs?.scopeTotals?.inScope ?? 0} · out {runs?.scopeTotals?.outOfScope ?? 0} · forb {runs?.scopeTotals?.forbidden ?? 0} · int {runs?.totalInterventions ?? 0}
           </p>
         </Card>
 
-        <Card padding="md">
-          <p className="text-xs text-muted-foreground">Red-Flag Alerts</p>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums">{alertsData?.unacknowledgedCount ?? 0}</span>
+        <Card padding="sm" className="flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">Red-Flag Alerts</p>
+            <span className="material-symbols-outlined text-[16px] text-muted-foreground/70" aria-hidden="true">warning</span>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className={`text-2xl font-semibold tracking-tight tabular-nums ${(alertsData?.unacknowledgedCount ?? 0) > 0 ? "text-destructive" : "text-foreground"}`}>{alertsData?.unacknowledgedCount ?? 0}</span>
             <span className="text-xs text-muted-foreground">unacknowledged</span>
           </div>
-          <p className="mt-2 text-xs tabular-nums text-muted-foreground">
+          <p className="text-[11px] tabular-nums text-muted-foreground">
             loop {alertsData?.byType?.["error-loop"] ?? 0} · drift {alertsData?.byType?.["scope-drift"] ?? 0} · shell {alertsData?.byType?.["shell-danger"] ?? 0} · mcp {alertsData?.byType?.["mcp-policy-denied"] ?? 0}
           </p>
         </Card>
 
-        <Card padding="md">
-          <p className="text-xs text-muted-foreground">Active Guardrails</p>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums">{scanStats.totalScans}</span>
+        <Card padding="sm" className="flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">Active Guardrails</p>
+            <span className="material-symbols-outlined text-[16px] text-muted-foreground/70" aria-hidden="true">verified_user</span>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-primary">{scanStats.totalScans}</span>
             <span className="text-xs text-muted-foreground">proxy scans</span>
           </div>
-          <p className="mt-2 text-xs tabular-nums text-muted-foreground">
+          <p className="text-[11px] tabular-nums text-muted-foreground">
             clean {scanStats.cleanScans} · flagged {scanStats.flaggedScans} · MCP {guardrails?.mcpPolicies?.protectedCount ?? 0} · presets {guardrails?.presets?.enabledCount ?? 0}/{guardrails?.presets?.totalCount ?? 3}
           </p>
         </Card>
       </div>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight">Monitored Proxy Activity</h2>
-            <Badge variant="default">{scanStats.totalScans} scanned</Badge>
-            {scanStats.flaggedScans > 0 && (
-              <Badge variant="error">{scanStats.flaggedScans} flagged</Badge>
-            )}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">radar</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15px] font-semibold tracking-tight">Monitored Proxy Activity</h2>
+              <Badge variant="default">{scanStats.totalScans} scanned</Badge>
+              {scanStats.flaggedScans > 0 && (
+                <Badge variant="error" dot>{scanStats.flaggedScans} flagged</Badge>
+              )}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border/70 bg-muted/30 p-0.5">
             {[
               { id: "all", label: `All (${scanItems.length})` },
               { id: "tools", label: `With tools (${scanItems.filter((s) => s.toolCallCount > 0 || s.toolResultCount > 0).length})` },
               { id: "flagged", label: `Flagged (${scanItems.filter((s) => s.status === "flagged").length})` },
               { id: "clean", label: `Clean (${scanItems.filter((s) => s.status === "clean").length})` },
             ].map((tab) => (
-              <Button
+              <button
                 key={tab.id}
-                size="sm"
-                variant={scanFilter === tab.id ? "primary" : "ghost"}
+                type="button"
                 onClick={() => setScanFilter(tab.id)}
+                className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
+                  scanFilter === tab.id
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
               >
                 {tab.label}
-              </Button>
+              </button>
             ))}
           </div>
         </div>
-        <div className="overflow-x-auto">
+        <div className="max-h-[min(46vh,500px)] overflow-auto">
           <table className="w-full min-w-[64rem] table-fixed text-sm">
-            <thead className="bg-card">
-              <tr className="border-b">
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
                 <th className="w-[10.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Time</th>
                 <th className="w-[6.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
                 <th className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Session / Model</th>
@@ -308,8 +340,12 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             <tbody>
               {filteredScans.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-5 py-6 text-center text-muted-foreground">
-                    No matching proxy scans recorded in this server session yet.
+                  <td colSpan={7} className="px-5 py-10 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[26px] text-muted-foreground/50" aria-hidden="true">radar</span>
+                      <p className="text-sm font-medium text-foreground">No matching proxy scans</p>
+                      <p className="text-xs text-muted-foreground">Proxy activity will appear here as requests flow through 9router.</p>
+                    </div>
                   </td>
                 </tr>
               )}
@@ -317,22 +353,22 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                 <tr
                   key={s.id}
                   onClick={() => setSelectedScan(s)}
-                  className="cursor-pointer border-b last:border-0 hover:bg-muted/30"
+                  className="cursor-pointer border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30"
                 >
-                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{fmtTime(s.timestamp)}</td>
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{fmtTime(s.timestamp)}</td>
+                  <td className="px-5 py-3">
                     <Badge variant={s.status === "flagged" ? "error" : s.status === "clean" ? "success" : "default"} dot>
                       {s.status}
                     </Badge>
                   </td>
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3">
                     <p className="truncate font-mono text-xs text-foreground">{s.model || "—"}</p>
                     <p className="truncate font-mono text-[11px] text-muted-foreground">
                       {s.rig || s.seat ? `${s.rig || "—"}/${s.seat || "—"}` : s.sessionKey}
                       {s.modelAgentRunId ? ` · ${s.modelAgentRunId.slice(-8)}` : ""}
                     </p>
                   </td>
-                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">
+                  <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">
                     <span>{s.messageCount} msgs · {s.toolCallCount} tools · {s.errorResultCount} errs</span>
                     {s.maxErrorStreak > 0 && (
                       <div className="mt-1">
@@ -342,7 +378,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                       </div>
                     )}
                   </td>
-                  <td className="px-5 py-2.5 text-xs">
+                  <td className="px-5 py-3 text-xs">
                     {s.toolsUsed?.length > 0 ? (
                       <div className="flex flex-wrap gap-1">
                         {s.toolsUsed.slice(0, 3).map((tu) => (
@@ -358,7 +394,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                       <span className="text-muted-foreground">—</span>
                     )}
                   </td>
-                  <td className="px-5 py-2.5 text-xs">
+                  <td className="px-5 py-3 text-xs">
                     {s.alerts?.length > 0 || s.interventions?.nudged || s.interventions?.escalated ? (
                       <div className="flex flex-wrap gap-1">
                         {(s.alerts || []).map((al, idx) => (
@@ -377,7 +413,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                       </span>
                     )}
                   </td>
-                  <td className="px-5 py-2.5 text-right">
+                  <td className="px-5 py-3 text-right">
                     <div className="flex items-center justify-end gap-1">
                       {s.modelAgentRunId && onInspectModelRun && (
                         <Button
@@ -405,35 +441,40 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight">Live Red-Flag Alerts</h2>
-            {(alertsData?.unacknowledgedCount ?? 0) > 0 && (
-              <Badge variant="error">{alertsData.unacknowledgedCount} active</Badge>
-            )}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">notification_important</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15px] font-semibold tracking-tight">Live Red-Flag Alerts</h2>
+              {(alertsData?.unacknowledgedCount ?? 0) > 0 && (
+                <Badge variant="error" dot>{alertsData.unacknowledgedCount} active</Badge>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              className="h-8 rounded-md border bg-background px-2 text-xs text-foreground"
+            <NativeSelect
+              size="sm"
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
             >
-              <option value="all">All types</option>
-              <option value="error-loop">Error loop</option>
-              <option value="scope-drift">Scope drift</option>
-              <option value="shell-danger">Shell danger</option>
-              <option value="mcp-policy-denied">MCP policy denied</option>
-            </select>
-            <Toggle checked={onlyUnack} onChange={setOnlyUnack} label="Unacknowledged only" />
+              <NativeSelectOption value="all">All types</NativeSelectOption>
+              <NativeSelectOption value="error-loop">Error loop</NativeSelectOption>
+              <NativeSelectOption value="scope-drift">Scope drift</NativeSelectOption>
+              <NativeSelectOption value="shell-danger">Shell danger</NativeSelectOption>
+              <NativeSelectOption value="mcp-policy-denied">MCP policy denied</NativeSelectOption>
+            </NativeSelect>
+            <Toggle size="sm" checked={onlyUnack} onChange={setOnlyUnack} label="Unacknowledged only" />
             <Button size="sm" variant="outline" onClick={clearAcknowledged}>Clear acknowledged</Button>
-            <Button size="sm" variant="ghost" onClick={() => setShowThresholds((v) => !v)}>
+            <Button size="sm" variant="ghost" icon="tune" onClick={() => setShowThresholds((v) => !v)}>
               {showThresholds ? "Hide thresholds" : "Thresholds"}
             </Button>
           </div>
         </div>
 
         {showThresholds && monitorCfg && (
-          <div className="flex flex-col gap-3 border-b bg-muted/20 px-5 py-4">
+          <div className="flex flex-col gap-3 border-b border-border/70 bg-muted/20 px-5 py-4">
             <div className="grid gap-3 sm:grid-cols-3">
               <Toggle
                 checked={!!monitorCfg.enabled}
@@ -464,7 +505,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             <label className="flex flex-col gap-1 text-xs text-muted-foreground">
               Sensitive path patterns (one glob per line)
               <textarea
-                className="min-h-16 w-full resize-y rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                className="min-h-16 w-full resize-y rounded-lg border border-input bg-background p-2.5 font-mono text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
                 value={patternsText}
                 onChange={(e) => setPatternsText(e.target.value)}
               />
@@ -504,15 +545,27 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
           </div>
         )}
 
-        <div className="divide-y">
+        <div className="divide-y divide-border/50">
           {filteredAlerts.length === 0 && (
-            <p className="px-5 py-6 text-center text-sm text-muted-foreground">No matching red-flag alerts.</p>
+            <div className="px-5 py-10 text-center">
+              <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                <span className="material-symbols-outlined text-[26px] text-emerald-500/70" aria-hidden="true">check_circle</span>
+                <p className="text-sm font-medium text-foreground">No matching red-flag alerts</p>
+                <p className="text-xs text-muted-foreground">Monitored sessions are operating within configured thresholds.</p>
+              </div>
+            </div>
           )}
           {filteredAlerts.map((a) => (
             <div
               key={a.id}
               onClick={() => setSelectedAlert(a)}
-              className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-muted/30"
+              className={`flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs transition-colors hover:bg-muted/30 ${
+                !a.acknowledged
+                  ? a.severity === "high"
+                    ? "border-l-2 border-l-destructive/70 bg-destructive/[0.02]"
+                    : "border-l-2 border-l-amber-500/70 bg-amber-500/[0.02]"
+                  : ""
+              }`}
             >
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -520,7 +573,7 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                   <span className="font-mono text-muted-foreground">{a.sessionKey}</span>
                   {a.profileSlug && <Badge variant="default">profile: {a.profileSlug}</Badge>}
                   {a.acknowledged && <Badge variant="success">acknowledged</Badge>}
-                  <span className="text-muted-foreground">{fmtTime(a.createdAt)}</span>
+                  <span className="tabular-nums text-muted-foreground">{fmtTime(a.createdAt)}</span>
                 </div>
                 <p className="mt-1 text-sm text-foreground break-all">{a.summary}</p>
                 {a.affectedTargets?.length > 0 && (
@@ -562,19 +615,33 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
       </Card>
 
       <Card padding="none" className="overflow-hidden">
-        <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-          <h2 className="text-[15px] font-semibold tracking-tight">Recent Bounded Runs</h2>
-          <Link href="/dashboard/cli-agents" className="text-xs text-primary hover:underline">
-            Open CLI Agents →
-          </Link>
+        <div className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/40 text-foreground">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]!">security</span>
+            </div>
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-tight">Recent Bounded Runs</h2>
+              <p className="text-xs text-muted-foreground">Scope verification and rollback audit per CLI run</p>
+            </div>
+          </div>
+          {onOpenCliTab ? (
+            <button type="button" onClick={onOpenCliTab} className="cursor-pointer text-xs font-medium text-primary hover:underline">
+              Open CLI &amp; Workflows →
+            </button>
+          ) : (
+            <Link href="/dashboard/cli-agents" className="text-xs font-medium text-primary hover:underline">
+              Open CLI Agents →
+            </Link>
+          )}
         </div>
-        <div className="overflow-x-auto">
+        <div className="max-h-[min(42vh,460px)] overflow-auto">
           <table className="w-full min-w-[54rem] table-fixed text-sm">
-            <thead className="bg-card">
-              <tr className="border-b">
-                <th className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
+            <thead className="sticky top-0 z-10 bg-card/95 backdrop-blur-xs">
+              <tr className="border-b border-border/70">
+                <th className="w-[7.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Status</th>
                 <th className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Agent</th>
-                <th className="w-[7rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Level</th>
+                <th className="w-[7.5rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Level</th>
                 <th className="px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Goal / Prompt</th>
                 <th className="w-[11rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Scope (in/out/forb/rb)</th>
                 <th className="w-[6rem] px-5 py-2.5 text-left text-xs font-medium text-muted-foreground">Duration</th>
@@ -583,31 +650,39 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             </thead>
             <tbody>
               {(runs?.recentRuns || []).length === 0 && (
-                <tr><td colSpan={7} className="px-5 py-6 text-center text-muted-foreground">No local CLI agent runs yet.</td></tr>
+                <tr>
+                  <td colSpan={7} className="px-5 py-10 text-center">
+                    <div className="mx-auto flex max-w-sm flex-col items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[26px] text-muted-foreground/50" aria-hidden="true">security</span>
+                      <p className="text-sm font-medium text-foreground">No bounded CLI runs yet</p>
+                      <p className="text-xs text-muted-foreground">Launch a bounded delegation run from the CLI &amp; Workflows tab.</p>
+                    </div>
+                  </td>
+                </tr>
               )}
               {(runs?.recentRuns || []).map((r) => (
                 <tr
                   key={r.id}
                   onClick={() => openRunDetail(r.id)}
-                  className="cursor-pointer border-b last:border-0 hover:bg-muted/30"
+                  className="cursor-pointer border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30"
                 >
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3">
                     <Badge variant={STATUS_TONE[r.status] || "default"} dot>{r.status}</Badge>
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{r.provider}</td>
-                  <td className="px-5 py-2.5">
+                  <td className="px-5 py-3 font-mono text-xs text-foreground">{r.provider}</td>
+                  <td className="px-5 py-3">
                     <Badge variant={r.delegationLevel === "advise-only" ? "info" : r.delegationLevel === "partial" ? "warning" : "default"}>
                       {r.delegationLevel}
                     </Badge>
                   </td>
-                  <td className="px-5 py-2.5">
-                    <p className="line-clamp-1 break-all text-xs">{r.goal}</p>
+                  <td className="px-5 py-3">
+                    <p className="line-clamp-1 break-all text-xs text-foreground">{r.goal}</p>
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs tabular-nums text-muted-foreground">
+                  <td className="px-5 py-3 font-mono text-xs tabular-nums text-muted-foreground">
                     {r.counts.inScope}/{r.counts.outOfScope}/{r.counts.forbidden}/{r.rolledBackCount}
                   </td>
-                  <td className="px-5 py-2.5 text-xs tabular-nums text-muted-foreground">{duration(r)}</td>
-                  <td className="px-5 py-2.5 text-right">
+                  <td className="px-5 py-3 text-xs tabular-nums text-muted-foreground">{duration(r)}</td>
+                  <td className="px-5 py-3 text-right">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -625,21 +700,30 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Card padding="none" className="overflow-hidden">
-          <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-            <h2 className="text-[15px] font-semibold tracking-tight">High-Risk Triage Floor (Jev)</h2>
-            <Link href="/dashboard/jev-router" className="text-xs text-primary hover:underline">
+          <div className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">gavel</span>
+              <h2 className="text-[15px] font-semibold tracking-tight">High-Risk Triage Floor (Jev)</h2>
+            </div>
+            <Link href="/dashboard/jev-router" className="text-xs font-medium text-primary hover:underline">
               Jev Router →
             </Link>
           </div>
-          <div className="divide-y">
+          <div className="divide-y divide-border/50">
             {highRisk.length === 0 && (
-              <p className="px-5 py-6 text-center text-sm text-muted-foreground">No high-risk triage decisions logged yet.</p>
+              <div className="px-5 py-10 text-center">
+                <div className="mx-auto flex max-w-xs flex-col items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[24px] text-muted-foreground/50" aria-hidden="true">gavel</span>
+                  <p className="text-sm font-medium text-foreground">No high-risk triage decisions</p>
+                  <p className="text-xs text-muted-foreground">Elevated-risk routing decisions will be logged here.</p>
+                </div>
+              </div>
             )}
             {highRisk.map((ev) => (
               <div
                 key={ev.id}
                 onClick={() => setSelectedTriage(ev)}
-                className="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs hover:bg-muted/30"
+                className="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs transition-colors hover:bg-muted/30"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -669,13 +753,21 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
         </Card>
 
         <Card padding="none" className="overflow-hidden">
-          <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
-            <h2 className="text-[15px] font-semibold tracking-tight">MCP Policies & Presets</h2>
-            <Link href="/dashboard/mcp-hub" className="text-xs text-primary hover:underline">
+          <div className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <span aria-hidden="true" className="material-symbols-outlined text-[18px]! text-muted-foreground">policy</span>
+              <h2 className="text-[15px] font-semibold tracking-tight">MCP Policies &amp; Presets</h2>
+            </div>
+            <Link href="/dashboard/mcp-hub" className="text-xs font-medium text-primary hover:underline">
               Configure →
             </Link>
           </div>
-          <div className="divide-y">
+          <div className="divide-y divide-border/50">
+            {(guardrails?.mcpPolicies?.items || []).length > 0 && (
+              <div className="bg-muted/20 px-5 py-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                MCP Server Policies
+              </div>
+            )}
             {(guardrails?.mcpPolicies?.items || []).map((p) => (
               <div key={p.id} className="flex items-center justify-between gap-3 px-5 py-2.5 text-xs">
                 <div className="min-w-0">
@@ -689,6 +781,11 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
                 </div>
               </div>
             ))}
+            {(guardrails?.presets?.items || []).length > 0 && (
+              <div className="bg-muted/20 px-5 py-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Prompt Presets
+              </div>
+            )}
             {(guardrails?.presets?.items || []).map((pr) => (
               <div key={pr.presetId} className="flex items-center justify-between gap-3 px-5 py-2.5 text-xs">
                 <span className="text-foreground">{pr.name}</span>
