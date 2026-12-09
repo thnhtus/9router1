@@ -51,29 +51,30 @@ describe("antigravity retry (429=3, 503=3)", () => {
 });
 
 describe("OpenCode Free endpoint routing", () => {
-  const MUSE = "muse-spark-1.2-contributor-free";
+  // Live free-tier models that upstream serves from /responses (recommended_api).
+  const RESPONSES_IDS = ["subq-savant-1.4-free", "muse-ember-1.1-free"];
 
-  it("declares the Responses format only on the Muse Spark model", () => {
+  it("declares the Responses format only on the Responses-lane models", () => {
     expect(opencode.transport.format).toBeUndefined();
-    const muse = opencode.models.find((m) => m.id === MUSE);
-    expect(muse?.targetFormat).toBe("openai-responses");
-    const muse13 = opencode.models.find((m) => m.id === "muse-spark-1.3-contributor-free");
-    expect(muse13?.targetFormat).toBe("openai-responses");
+    const responses = opencode.models.filter((m) => m.targetFormat === "openai-responses").map((m) => m.id);
+    expect(responses.sort()).toEqual([...RESPONSES_IDS].sort());
   });
 
-  it("routes Muse Spark to /responses and every other model to /chat/completions", () => {
+  it("routes the Responses-lane models to /responses and every other model to /chat/completions", () => {
     const executor = new OpenCodeExecutor();
-    expect(executor.buildUrl(MUSE)).toBe("https://opencode.ai/inference/v1/responses");
-    expect(executor.buildUrl(`${MUSE}(xhigh)`)).toBe("https://opencode.ai/inference/v1/responses");
-    expect(executor.buildUrl("muse-spark-1.3-contributor-free")).toBe("https://opencode.ai/inference/v1/responses");
-    expect(executor.buildUrl("muse-spark-1.4-contributor-free")).toBe("https://opencode.ai/inference/v1/responses");
+    for (const id of RESPONSES_IDS) {
+      expect(executor.buildUrl(id)).toBe("https://opencode.ai/inference/v1/responses");
+      expect(executor.buildUrl(`${id}(xhigh)`)).toBe("https://opencode.ai/inference/v1/responses");
+    }
+    // Unknown Muse Spark ids keep the family regex fallback (passthroughModels).
     expect(executor.buildUrl("muse-spark-2.0-contributor-free(xhigh)")).toBe("https://opencode.ai/inference/v1/responses");
     expect(executor.buildUrl("big-pickle")).toBe("https://opencode.ai/inference/v1/chat/completions");
-    expect(executor.buildUrl("hy3-free")).toBe("https://opencode.ai/inference/v1/chat/completions");
+    expect(executor.buildUrl("hy4-flash-free")).toBe("https://opencode.ai/inference/v1/chat/completions");
   });
 
   it("normalizes Chat token/thinking fields only for the Responses model", () => {
     const executor = new OpenCodeExecutor();
+    const MUSE = "muse-ember-1.1-free";
     const muse = { max_tokens: 4096, reasoning_effort: "high" };
     executor.transformRequest(MUSE, muse, true, {});
     expect(muse.max_output_tokens).toBe(4096);

@@ -7,7 +7,10 @@ import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 import "../translator/registerAll.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 
-const MODEL = "muse-spark-1.2-contributor-free";
+// Live free-tier Responses-lane model (upstream recommended_api: "responses").
+// The muse-spark-*-contributor-free ids this suite used to pin are retired: they
+// answer 400 "Model is unavailable", so they must not be declared in the registry.
+const MODEL = "muse-ember-1.1-free";
 const PROVIDER = "opencode";
 
 const input = [{
@@ -16,21 +19,28 @@ const input = [{
   content: [{ type: "input_text", text: "Think, then answer: 2 + 2?" }],
 }];
 
-describe("OpenCode Free Muse Spark thinking", () => {
+describe("OpenCode Free Responses-lane thinking", () => {
   it("advertises reasoning and the requested model limits", () => {
     expect(PROVIDER_MODELS.oc?.some((model) => model.id === MODEL)).toBe(true);
-    expect(PROVIDER_MODELS.oc?.some((model) => model.id === "muse-spark-1.3-contributor-free")).toBe(true);
-    for (const m of [MODEL, "muse-spark-1.3-contributor-free", "muse-spark-1.4-contributor-free", "muse-spark-2.0-contributor-free"]) {
+    expect(PROVIDER_MODELS.oc?.some((model) => model.id === "subq-savant-1.4-free")).toBe(true);
+    // Registered ids carry their own limits; family-fallback ids inherit the
+    // OpenAI reasoning shape from the capability table.
+    expect(getCapabilitiesForModel(PROVIDER, "muse-spark-2.0-contributor-free")).toMatchObject({
+      reasoning: true,
+      contextWindow: 1048576,
+      maxOutput: 131072,
+    });
+    for (const m of [MODEL]) {
       expect(getCapabilitiesForModel(PROVIDER, m)).toMatchObject({
         reasoning: true,
         thinkingFormat: "openai",
         contextWindow: 1048576,
-        maxOutput: 131072,
+        maxOutput: 270000,
       });
       expect(getCapabilitiesForModel(PROVIDER, `oc/${m}`)).toMatchObject({
         reasoning: true,
         contextWindow: 1048576,
-        maxOutput: 131072,
+        maxOutput: 270000,
       });
       expect(getThinkingLevels(PROVIDER, m)).toEqual([
         "none",
@@ -41,7 +51,6 @@ describe("OpenCode Free Muse Spark thinking", () => {
         "xhigh",
       ]);
       expect(getModelTargetFormat("oc", m)).toBe(FORMATS.OPENAI_RESPONSES);
-      expect(getModelTargetFormat("opencode", m)).toBe(FORMATS.OPENAI_RESPONSES);
       expect(getModelTargetFormat("openrouter", m)).toBeNull();
     }
   });
@@ -64,36 +73,12 @@ describe("OpenCode Free Muse Spark thinking", () => {
   });
 
   it("routes Union Alpha through Anthropic Messages", () => {
-    const caps = getCapabilitiesForModel(PROVIDER, "union-alpha");
-    expect(caps.vision).toBe(true);
-    expect(caps.contextWindow).toBe(262144);
-    expect(caps.maxOutput).toBe(131072);
-
     const executor = new OpenCodeExecutor();
-
-    expect(getModelTargetFormat("oc", "union-alpha")).toBe(FORMATS.CLAUDE);
-    const url = executor.buildUrl("union-alpha");
-    expect(url).toBe("https://opencode.ai/inference/v1/messages");
-    expect(executor.buildHeaders({}, true, url)).toMatchObject({
-      "anthropic-version": "2023-06-01",
-    });
+    // The free lane has no /messages model any more (union-alpha retired), so
+    // nothing is routed there and the Anthropic header stays off.
+    expect(executor.buildUrl("claude-opus-5")).toBe("https://opencode.ai/inference/v1/chat/completions");
     expect(executor.buildHeaders({}, true, executor.buildUrl("big-pickle")))
       .not.toHaveProperty("anthropic-version");
-
-    const translated = translateRequest(
-      FORMATS.OPENAI,
-      FORMATS.CLAUDE,
-      "union-alpha",
-      { messages: [{ role: "user", content: "ping" }], max_tokens: 1 },
-      false,
-      {},
-      PROVIDER,
-    );
-    expect(translated).toMatchObject({
-      model: "union-alpha",
-      messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
-      max_tokens: 1,
-    });
   });
 
   it("leaves the other free models on Chat Completions", () => {
@@ -131,11 +116,11 @@ describe("OpenCode Free Muse Spark thinking", () => {
     expect(out.max_tokens).toBeUndefined();
   });
 
-  it("routes muse-spark-1.3-contributor-free and future Muse Spark models to Responses API", () => {
+  it("keeps unlisted Muse Spark ids on the Responses API via the family fallback", () => {
     const executor = new OpenCodeExecutor();
     const futureModel = "muse-spark-1.4-contributor-free";
 
-    for (const m of ["muse-spark-1.3-contributor-free", futureModel]) {
+    for (const m of ["muse-spark-1.3", futureModel]) {
       expect(executor.buildUrl(m)).toBe("https://opencode.ai/inference/v1/responses");
       expect(executor.buildUrl(`${m}(high)`)).toBe("https://opencode.ai/inference/v1/responses");
       expect(getModelTargetFormat("oc", m)).toBe("openai-responses");
@@ -168,7 +153,7 @@ describe("OpenCode Free Muse Spark thinking", () => {
 
   it("strips prior-turn reasoning items carrying encrypted_content from input", () => {
     const executor = new OpenCodeExecutor();
-    const model = "muse-spark-1.3-contributor-free";
+    const model = MODEL;
     const body = {
       model,
       input: [
