@@ -90,11 +90,39 @@ export function resolveSafeCwd(cwd) {
   return ok ? real : null;
 }
 
-function buildChildEnv() {
-  const keep = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME"];
+function buildChildEnv(extraEnv = null) {
+  const keep = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", "TERM",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "NINEROUTER_URL", "NINEROUTER_KEY", "PI_CODING_AGENT_DIR", "PI_PROVIDER",
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+  ];
   const env = {};
   for (const k of keep) if (process.env[k]) env[k] = process.env[k];
+  if (extraEnv && typeof extraEnv === "object") {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v != null && v !== "") env[k] = String(v);
+    }
+  }
   return env;
+}
+
+async function resolvePiEnvFallback() {
+  const extra = {};
+  if (!process.env.NINEROUTER_URL) {
+    extra.NINEROUTER_URL = `http://127.0.0.1:${process.env.PORT || process.env.UPDATER_APP_PORT || 20127}/v1`;
+  }
+  if (!process.env.NINEROUTER_KEY) {
+    try {
+      const { getApiKeys } = await import("@/lib/localDb.js");
+      const active = ((await getApiKeys()) || []).filter((k) => k?.isActive !== false);
+      const key = (active.find((k) => !k?.access?.restricted) || active[0])?.key || null;
+      if (key) extra.NINEROUTER_KEY = key;
+    } catch {
+      // ignore if localDb unavailable
+    }
+  }
+  return extra;
 }
 
 /**
@@ -165,7 +193,7 @@ function drainQueue() {
   }
 }
 
-function spawnJob({ runId, provider, prompt, cwd, delegationLevel = "full", workspaceBaseline = null, delegationContract = null }) {
+function spawnJob({ runId, provider, prompt, cwd, delegationLevel = "full", workspaceBaseline = null, delegationContract = null, extraEnv = null }) {
   const config = AGENT_RUNNERS[provider];
   if (!config) {
     releaseWorkspaceLock(runId, cwd);
@@ -209,7 +237,7 @@ function spawnJob({ runId, provider, prompt, cwd, delegationLevel = "full", work
     child = spawn(config.bin, args, {
       shell: false,
       cwd,
-      env: buildChildEnv(),
+      env: buildChildEnv(extraEnv),
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (err) {
@@ -502,6 +530,7 @@ export async function startAgentRun({
     parentRunId: parentRunId || null,
   });
 
+  const extraEnv = provider === "pi" ? await resolvePiEnvFallback() : null;
   const jobPayload = {
     runId,
     provider,
@@ -510,6 +539,7 @@ export async function startAgentRun({
     delegationLevel: level,
     workspaceBaseline,
     delegationContract: validatedContract,
+    extraEnv,
   };
   if (state.running.size < maxConcurrency()) {
     spawnJob(jobPayload);
