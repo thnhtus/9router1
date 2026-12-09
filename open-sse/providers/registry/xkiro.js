@@ -16,7 +16,7 @@ export default {
     baseUrl: "https://api.xkiro.com/v1/chat/completions",
     validateUrl: "https://api.xkiro.com/v1/models",
   },
-  modelsFetcher: { url: "https://api.xkiro.com/v1/models", type: "openai" },
+  modelsFetcher: { url: "https://api.xkiro.com/v1/models", type: "xkiro-free" },
   passthroughModels: true,
   models: [
     { id: "minimax/minimax-m3:free", name: "minimax/minimax-m3:free" },

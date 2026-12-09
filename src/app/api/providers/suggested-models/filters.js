@@ -57,4 +57,30 @@ export const FILTERS = {
       .sort((a, b) => String(a.id).localeCompare(String(b.id))),
 
   "nous-free": normalizeNousFreeModels,
+
+  "openai": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
+      .map((m) => ({
+        id: m.id,
+        name: m.display_name || m.name || m.id,
+        ...(Number(m.context_length) > 0 ? { contextLength: Number(m.context_length) } : {}),
+      })),
+
+  "xkiro-free": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter(
+        (m) =>
+          typeof m?.id === "string" &&
+          (!m.modality || m.modality === "chat") &&
+          (m.access_tier === "free" ||
+            m.id.endsWith(":free") ||
+            (m.pricing?.input === 0 && m.pricing?.output === 0))
+      )
+      .map((m) => ({
+        id: m.id,
+        name: m.display_name || m.name || m.id,
+        ...(Number(m.context_length) > 0 ? { contextLength: Number(m.context_length) } : {}),
+      }))
+      .sort((a, b) => (b.contextLength || 0) - (a.contextLength || 0)),
 };
