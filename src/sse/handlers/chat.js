@@ -20,6 +20,7 @@ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { runWithAgentTag } from "open-sse/services/agentTag.js";
 import { recordAndEmitDelegationRedFlags, recordScanIntervention } from "open-sse/services/delegationDetector.js";
 import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest, getModelAgentTrace, attachRunDelegationMeta } from "@/lib/modelAgent/requestTrace.js";
+import { isWorkflowModel, handleWorkflowChat, triggerChatMessageWorkflows } from "../services/chatWorkflow.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
@@ -202,6 +203,14 @@ async function handleChatInner(request, clientRawRequest = null) {
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) return bypassResponse.response || bypassResponse;
+
+  // Virtual workflow model: `workflow/<nameOrId>` executes the multi-step pipeline directly.
+  if (isWorkflowModel(modelStr)) {
+    return await handleWorkflowChat({ request, body, modelStr, sessionId });
+  }
+
+  // Fire matching `chat-message` workflows asynchronously in the background for real user chats.
+  triggerChatMessageWorkflows({ request, body, modelStr, sessionId, isSkillPickRequest });
 
   // Auto-track real chat requests into the Model agents view (source "chat").
   const chatTrace = await beginChatAutoTrackIfEnabled({ request, body, modelStr, clientRawRequest, settings, isSkillPickRequest });

@@ -21,6 +21,7 @@ export function rowToWorkflow(row) {
     name: row.name,
     description: row.description || "",
     triggerType: row.triggerType || "manual",
+    chatFilter: row.chatFilter || "",
     enabled: !!row.enabled,
     cooldownSeconds: Number(row.cooldownSeconds ?? 60),
     steps: safeParseJson(row.stepsJson, []),
@@ -59,18 +60,27 @@ export async function getWorkflow(id) {
   return rowToWorkflow(db.get(`SELECT * FROM ${WORKFLOWS_TABLE} WHERE id = ?`, [id]));
 }
 
+export async function getWorkflowByNameOrId(nameOrId) {
+  const db = await getAdapter();
+  const key = String(nameOrId || "").trim();
+  if (!key) return null;
+  const row = db.get(`SELECT * FROM ${WORKFLOWS_TABLE} WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1`, [key, key]);
+  return rowToWorkflow(row);
+}
+
 export async function createWorkflow(data) {
   const db = await getAdapter();
   const id = uuidv4();
   const t = now();
   db.run(
-    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, enabled, cooldownSeconds, stepsJson, lastFiredAt, createdAt, updatedAt)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, enabled, cooldownSeconds, stepsJson, lastFiredAt, createdAt, updatedAt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     [
       id,
       data.name,
       data.description || null,
       data.triggerType || "manual",
+      data.chatFilter ? String(data.chatFilter).trim() : null,
       data.enabled !== false ? 1 : 0,
       Number(data.cooldownSeconds ?? 60),
       JSON.stringify(data.steps || []),
@@ -90,16 +100,18 @@ export async function updateWorkflow(id, data) {
     name: data.name ?? existing.name,
     description: data.description !== undefined ? (data.description || null) : existing.description,
     triggerType: data.triggerType ?? existing.triggerType,
+    chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : existing.chatFilter,
     enabled: data.enabled !== undefined ? (data.enabled ? 1 : 0) : existing.enabled,
     cooldownSeconds: data.cooldownSeconds !== undefined ? Number(data.cooldownSeconds) : existing.cooldownSeconds,
     stepsJson: data.steps !== undefined ? JSON.stringify(data.steps) : existing.stepsJson,
   };
   db.run(
-    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, enabled=?, cooldownSeconds=?, stepsJson=?, updatedAt=? WHERE id=?`,
+    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, enabled=?, cooldownSeconds=?, stepsJson=?, updatedAt=? WHERE id=?`,
     [
       merged.name,
       merged.description,
       merged.triggerType,
+      merged.chatFilter,
       merged.enabled,
       merged.cooldownSeconds,
       merged.stepsJson,

@@ -105,7 +105,7 @@ function serializeStepsFromForm(steps = []) {
 export default function AgentWorkflowsSection() {
   const [workflows, setWorkflows] = useState([]);
   const [workflowRuns, setWorkflowRuns] = useState([]);
-  const [triggers, setTriggers] = useState(["manual", "webhook", "combo-fail", "task-done", "delegation-alert"]);
+  const [triggers, setTriggers] = useState(["manual", "webhook", "combo-fail", "task-done", "delegation-alert", "chat-message"]);
   const [cliAgents, setCliAgents] = useState(["claude", "devin", "goose", "pi"]);
   const [models, setModels] = useState([]);
   const [wfModal, setWfModal] = useState(null);
@@ -183,6 +183,7 @@ export default function AgentWorkflowsSection() {
       name: `pipeline-${Date.now().toString().slice(-4)}`,
       description: "",
       triggerType: "manual",
+      chatFilter: "",
       cooldownSeconds: 60,
       enabled: true,
       steps: [
@@ -203,6 +204,7 @@ export default function AgentWorkflowsSection() {
         name: wfModal.name,
         description: wfModal.description,
         triggerType: wfModal.triggerType,
+        chatFilter: wfModal.chatFilter || "",
         cooldownSeconds: Number(wfModal.cooldownSeconds) || 0,
         enabled: Boolean(wfModal.enabled),
         steps: serializeStepsFromForm(wfModal.steps),
@@ -376,8 +378,16 @@ export default function AgentWorkflowsSection() {
                       label={wf.enabled ? "On" : "Off"}
                     />
                   </td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{wf.name}</td>
-                  <td className="px-5 py-2.5 font-mono text-xs">{wf.triggerType}</td>
+                  <td className="px-5 py-2.5">
+                    <div className="font-mono text-xs">{wf.name}</div>
+                    <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">model: workflow/{wf.name}</div>
+                  </td>
+                  <td className="px-5 py-2.5 font-mono text-xs">
+                    <div>{wf.triggerType}</div>
+                    {wf.triggerType === "chat-message" && wf.chatFilter && (
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">filter: {wf.chatFilter}</div>
+                    )}
+                  </td>
                   <td className="px-5 py-2.5">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       {(wf.steps || []).map((s, idx) => (
@@ -502,6 +512,19 @@ export default function AgentWorkflowsSection() {
                 />
               </label>
             </div>
+            {wfModal.triggerType === "chat-message" && (
+              <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                Chat Filter (keyword or /regex/i; empty = trigger on every real user chat)
+                <Input
+                  value={wfModal.chatFilter || ""}
+                  onChange={(e) => setWfModal({ ...wfModal, chatFilter: e.target.value })}
+                  placeholder="@auto or /^fix\\b/i"
+                />
+              </label>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Chat directly with this workflow using model <code className="rounded bg-muted px-1 py-0.5 font-mono">workflow/{wfModal.name || "..."}</code> in Basic Chat, Pi, or any OpenAI client.
+            </p>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <Toggle
                 checked={!!wfModal.enabled}

@@ -433,7 +433,8 @@ export const TABLES = {
       id: "TEXT PRIMARY KEY",
       name: "TEXT NOT NULL",
       description: "TEXT",
-      triggerType: "TEXT NOT NULL DEFAULT 'manual'", // manual | webhook | combo-fail | task-done | delegation-alert
+      triggerType: "TEXT NOT NULL DEFAULT 'manual'", // manual | webhook | combo-fail | task-done | delegation-alert | chat-message
+      chatFilter: "TEXT",
       enabled: "INTEGER NOT NULL DEFAULT 1",
       cooldownSeconds: "INTEGER NOT NULL DEFAULT 60",
       stepsJson: "TEXT NOT NULL",

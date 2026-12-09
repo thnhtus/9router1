@@ -11,7 +11,7 @@ import { startModelAgentRun, getModelAgentRunById, stopModelAgentRun } from "../
 import * as cliRunner from "./runner.js";
 import { computeWorkspaceDiff } from "./workspaceGuard.js";
 
-export const WORKFLOW_TRIGGERS = ["manual", "webhook", "combo-fail", "task-done", "delegation-alert"];
+export const WORKFLOW_TRIGGERS = ["manual", "webhook", "combo-fail", "task-done", "delegation-alert", "chat-message"];
 
 const ACTIVE_MODEL_STATUSES = new Set(["queued", "running"]);
 const ACTIVE_CLI_STATUSES = new Set(["queued", "running", "soft_interrupting"]);

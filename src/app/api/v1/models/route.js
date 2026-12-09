@@ -10,6 +10,7 @@ import {
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { getKeyAccessContext, filterModelsListForKey } from "@/sse/services/keyAccess.js";
+import { listWorkflows } from "@/lib/db/repos/agentWorkflowsRepo.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels, routableQoderModels } from "open-sse/services/qoderModels.js";
@@ -633,6 +634,23 @@ export async function buildModelsList(kindFilter, options = {}) {
           owned_by: outputAlias,
         });
       }
+    }
+  }
+
+  if (allowedKinds.includes(LLM_KIND)) {
+    try {
+      const workflows = await listWorkflows();
+      for (const wf of workflows || []) {
+        if (!wf?.enabled || !wf?.name) continue;
+        models.push({
+          id: `workflow/${wf.name}`,
+          object: "model",
+          kind: LLM_KIND,
+          owned_by: "workflow",
+        });
+      }
+    } catch {
+      // ignore workflow lookup errors in /v1/models
     }
   }
 

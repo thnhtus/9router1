@@ -3,7 +3,24 @@ import { listWorkflows, setWorkflowLastFiredAt } from "../db/repos/agentWorkflow
 import { startAgentRun } from "./runner.js";
 import { startWorkflowRun } from "./workflowRunner.js";
 
-export const AUTOMATION_TRIGGERS = ["webhook", "combo-fail", "task-done", "delegation-alert"];
+export const AUTOMATION_TRIGGERS = ["webhook", "combo-fail", "task-done", "delegation-alert", "chat-message"];
+
+export function matchesChatFilter(filter, text) {
+  const f = String(filter || "").trim();
+  if (!f) return true;
+  const target = String(text || "");
+  if (f.startsWith("/") && f.lastIndexOf("/") > 0) {
+    const lastSlash = f.lastIndexOf("/");
+    const pattern = f.slice(1, lastSlash);
+    const flags = f.slice(lastSlash + 1);
+    try {
+      return new RegExp(pattern, flags).test(target);
+    } catch {
+      // fall back to substring match if regex is invalid
+    }
+  }
+  return target.toLowerCase().includes(f.toLowerCase());
+}
 
 // Fill {key} placeholders from the event payload; unknown keys become empty strings.
 function fillPrompt(prompt, payload) {
@@ -42,6 +59,9 @@ export async function fireAgentAutomation(triggerType, payload = {}) {
   const workflows = await listWorkflows();
   for (const wf of workflows) {
     if (!wf.enabled || wf.triggerType !== triggerType) continue;
+    if (triggerType === "chat-message" && !matchesChatFilter(wf.chatFilter, payload.text ?? payload.input)) {
+      continue;
+    }
     const cooldownMs = wf.cooldownSeconds * 1000;
     if (wf.lastFiredAt && cooldownMs > 0 && Date.now() - Date.parse(wf.lastFiredAt) < cooldownMs) {
       results.push({ id: wf.id, name: wf.name, kind: "workflow", fired: false, reason: "cooldown" });

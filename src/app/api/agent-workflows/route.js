@@ -81,6 +81,7 @@ export async function POST(request) {
       name: String(body.name).trim(),
       description: body.description ? String(body.description).trim() : "",
       triggerType: body.triggerType || "manual",
+      chatFilter: body.chatFilter ? String(body.chatFilter).trim() : "",
       enabled: body.enabled !== false,
       cooldownSeconds: Number(body.cooldownSeconds ?? 60),
       steps: body.steps,
