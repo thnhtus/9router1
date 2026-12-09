@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { FREE_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 
 // Keep providers without serviceKinds (default LLM) or with "llm" in serviceKinds
@@ -23,57 +23,121 @@ const ProviderBarChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage
 const UsageLinesChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/UsageLinesChart"), { ssr: false });
 const TopModelsChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/TopModelsChart"), { ssr: false });
 
-function timeAgo(timestamp) {
-  const diff = Math.floor((Date.now() - new Date(timestamp)) / 1000);
+function timeAgo(timestamp, now = Date.now()) {
+  const diff = Math.max(0, Math.floor((now - new Date(timestamp)) / 1000));
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-// Auto-update time display every second without re-rendering parent
-function TimeAgo({ timestamp }) {
-  const [, setTick] = useState(0);
-  
-  useEffect(() => {
-    const timer = setInterval(() => setTick(t => t + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  
-  return <>{timeAgo(timestamp)}</>;
+function getRequestKey(r) {
+  return `${r.timestamp || ""}|${r.model || ""}|${r.provider || ""}|${r.promptTokens || 0}|${r.completionTokens || 0}|${r.status || "ok"}`;
+}
+
+function buildRowKeys(requests) {
+  const counts = new Map();
+  return requests.map((r) => {
+    const base = getRequestKey(r);
+    const n = (counts.get(base) || 0) + 1;
+    counts.set(base, n);
+    return n === 1 ? base : `${base}#${n}`;
+  });
 }
 
 function RecentRequests({ requests = [] }) {
+  const [now, setNow] = useState(() => Date.now());
+  const prevKeysRef = useRef(null);
+  const timersRef = useRef(new Map());
+  const [freshKeys, setFreshKeys] = useState(() => new Set());
+  const hasRequests = requests.length > 0;
+
+  // Single shared 1s ticker for relative timestamps instead of one interval per row
+  useEffect(() => {
+    if (!hasRequests) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasRequests]);
+
+  const rowKeys = useMemo(() => buildRowKeys(requests), [requests]);
+
+  // Highlight newly arrived rows after initial load without animating the first batch
+  useEffect(() => {
+    if (prevKeysRef.current === null) {
+      if (rowKeys.length > 0) {
+        prevKeysRef.current = new Set(rowKeys);
+      }
+      return;
+    }
+
+    const added = rowKeys.filter((k) => !prevKeysRef.current.has(k));
+    prevKeysRef.current = new Set(rowKeys);
+    if (!added.length) return;
+
+    setFreshKeys((prev) => {
+      const next = new Set(prev);
+      added.forEach((k) => next.add(k));
+      return next;
+    });
+
+    added.forEach((k) => {
+      const existing = timersRef.current.get(k);
+      if (existing) clearTimeout(existing);
+      const t = setTimeout(() => {
+        timersRef.current.delete(k);
+        setFreshKeys((prev) => {
+          if (!prev.has(k)) return prev;
+          const next = new Set(prev);
+          next.delete(k);
+          return next;
+        });
+      }, 1200);
+      timersRef.current.set(k, t);
+    });
+  }, [rowKeys]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
   return (
     <Card title="Recent Requests" className="flex h-[480px] min-w-0 flex-col overflow-hidden lg:h-auto" padding="sm">
-
       {!requests.length ? (
         <div className="flex-1 flex items-center justify-center text-muted-foreground text-sm">No requests yet.</div>
       ) : (
         // Absolute scroller: rows don't grow the grid row, so height follows Provider topology
-        <div className="relative flex-1"><div className="absolute inset-0 overflow-y-auto">
-          <table className="w-full min-w-[300px] border-collapse text-xs">
+        <div className="relative flex-1"><div className="absolute inset-0 overflow-y-auto [scrollbar-gutter:stable]">
+          <table className="w-full min-w-[300px] table-fixed border-collapse text-xs">
             <thead className="sticky top-0 z-10 bg-card">
               <tr className="border-b border-border">
-                <th className="w-3 py-1.5"><span className="sr-only">Status</span></th>
-                <th className="py-1.5 text-left font-medium text-muted-foreground">Model</th>
-                <th className="py-1.5 text-right font-medium text-muted-foreground whitespace-nowrap">In / Out</th>
-                <th className="py-1.5 text-right font-medium text-muted-foreground">When</th>
+                <th className="w-5 py-1.5 pl-1"><span className="sr-only">Status</span></th>
+                <th className="py-1.5 pr-2 text-left font-medium text-muted-foreground">Model</th>
+                <th className="w-[124px] py-1.5 text-right font-medium text-muted-foreground whitespace-nowrap">In / Out</th>
+                <th className="w-[56px] py-1.5 pr-1 text-right font-medium text-muted-foreground whitespace-nowrap">When</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/50">
               {requests.map((r, i) => {
                 const ok = !r.status || r.status === "ok" || r.status === "success";
+                const rowKey = rowKeys[i];
+                const isFresh = freshKeys.has(rowKey);
                 return (
-                  <tr key={i} className="hover:bg-muted/40">
-                    <td className="py-1.5">
-                      <span title={ok ? "OK" : r.status} className={`block size-1.5 rounded-full ${ok ? "bg-success" : "bg-danger"}`} />
+                  <tr
+                    key={rowKey}
+                    className={`align-top transition-colors hover:bg-muted/40 ${isFresh ? "animate-recent-row" : ""}`}
+                  >
+                    <td className="py-2 pl-1">
+                      <span title={ok ? "OK" : r.status} className={`mt-1 block size-1.5 rounded-full ${ok ? "bg-success" : "bg-danger"}`} />
                     </td>
-                    <td className="max-w-[160px] py-1.5" title={r.seat ? `${r.model} · ${r.seat}` : r.model}>
-                      <div className="truncate font-mono">{r.model}</div>
-                      {r.seat && <div className="truncate text-[10px] text-muted-foreground">{r.seat}</div>}
+                    <td className="min-w-0 py-2 pr-2" title={r.seat ? `${r.model} · ${r.seat}` : r.model}>
+                      <div className="truncate font-mono text-foreground">{r.model}</div>
+                      {r.seat && <div className="truncate text-[10px] leading-tight text-muted-foreground">{r.seat}</div>}
                     </td>
-                    <td className="py-1.5 text-right whitespace-nowrap tabular-nums">
+                    <td className="py-2 text-right whitespace-nowrap tabular-nums">
                       <div>
                         <span className="font-semibold text-primary">{fmt(r.promptTokens)}</span>
                         <span className="text-muted-foreground"> / </span>
@@ -81,7 +145,7 @@ function RecentRequests({ requests = [] }) {
                       </div>
                       {(r.cachedTokens > 0 || r.cacheCreationTokens > 0) && (
                         <div
-                          className="text-[10px] text-info tabular-nums"
+                          className="text-[10px] leading-tight text-info tabular-nums"
                           title={`Cache Read: ${fmt(r.cachedTokens)}${r.cacheCreationTokens > 0 ? ` · Cache Write: ${fmt(r.cacheCreationTokens)}` : ""}`}
                         >
                           {r.cachedTokens > 0 && (
@@ -93,7 +157,9 @@ function RecentRequests({ requests = [] }) {
                         </div>
                       )}
                     </td>
-                    <td className="py-1.5 text-right text-muted-foreground whitespace-nowrap"><TimeAgo timestamp={r.timestamp} /></td>
+                    <td className="py-2 pr-1 text-right text-muted-foreground whitespace-nowrap tabular-nums">
+                      {timeAgo(r.timestamp, now)}
+                    </td>
                   </tr>
                 );
               })}

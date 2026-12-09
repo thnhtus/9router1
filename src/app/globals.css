@@ -497,6 +497,15 @@ button:disabled,
 .fade-in { animation: fadeIn 0.2s ease-out forwards; }
 .slide-in-top { animation: slideInFromTop 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
 
+@keyframes recentRowHighlight {
+  0% { background-color: color-mix(in srgb, var(--color-primary) 12%, transparent); }
+  100% { background-color: transparent; }
+}
+.animate-recent-row { animation: recentRowHighlight 1.2s cubic-bezier(0.22, 1, 0.36, 1); }
+@media (prefers-reduced-motion: reduce) {
+  .animate-recent-row { animation: none; }
+}
+
 @keyframes pulseGlow {
   0%, 100% { opacity: 0.4; transform: scale(1); }
   50% { opacity: 0.7; transform: scale(1.05); }
