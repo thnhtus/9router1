@@ -8,10 +8,11 @@
 // counts only; detail objects come from the final leg). 9Router's per-leg logging is separate.
 import { parseSSELine } from "../utils/streamHelpers.js";
 
-const MAX_HOPS = Math.max(0, parseInt(process.env.COMBO_CONTINUE_MAX_HOPS ?? "2", 10) || 0);
+const MAX_HOPS = Math.max(0, parseInt(process.env.COMBO_CONTINUE_MAX_HOPS ?? "4", 10) || 0);
 export const CONTINUE_PROMPT = "Your previous reply was cut off by the output limit. Continue exactly where it stopped. Do not repeat or summarize what was already written.";
 export const CONTINUE_INCOMPLETE_PROMPT = "Your previous reply stopped before completing the request. Continue from where it stopped and finish the task without repeating what was already completed.";
 export const CONTINUE_CORRUPTED_PROMPT = "Your previous reply was corrupted or stopped mid-tool-call before completing the request. Continue and complete the request cleanly from where it stopped.";
+export const CONTINUE_BARE_LIST_PROMPT = "You only listed file paths or line ranges without reading them or completing the request. Actually inspect the files (using your tools if available) and complete the task.";
 const USAGE_KEYS = [
   "prompt_tokens", "completion_tokens", "total_tokens",
   "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
@@ -26,12 +27,47 @@ const LEAKED_TOOL_CALL_RE = /@@[^\n]{0,120}(?:CALL_TOOL|TOOL_CALL)|\b(?:CALL_TOO
 // When the request supplied tools, even a closed <tool_call>...</tool_call> or trailing JSON tool-call object
 // emitted as plain text (with no structured tool_calls) means the model leaked its tool call as text.
 const LEAKED_TOOL_CALL_WITH_TOOLS_RE = /<(?:tool_call|tool_calls|function_calls?|tool_use)\b|<invoke\s+name=|\{\s*"(?:name|tool|function)"\s*:\s*"[a-z0-9_.:-]+"[\s\S]{0,400}"(?:arguments|args|input|parameters)"\s*:/i;
-const UNCLOSED_THINKING_RE = /<(thinking|thought|scratchpad)\b(?![\s\S]*<\/\1>)/i;
+const UNCLOSED_THINKING_RE = /<(thinking|think|thought|scratchpad|reasoning)\b(?![\s\S]*<\/\1>)/i;
+const REPETITION_LOOP_RE = /([^\n]{20,120})\1{4,}$/;
+const INTERLEAVED_VI_RE = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ][a-z]{0,3}[A-ZÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/g;
 const INTENT_TO_ACT_RE = /(?:^|\n|\.\s+)(?:(?:tôi|mình|em)\s+sẽ\s+(?:kiểm\s+tra|chạy|xem|sửa|đọc|tìm|thực\s+hiện|xử\s+lý)|để\s+(?:tôi|mình|em)\s+(?:kiểm\s+tra|chạy|xem|đọc|tìm)|đang\s+(?:kiểm\s+tra|chạy|xử\s+lý)|(?:let\s+me|i\s+will|i['’]ll|next,?\s+i(?:'ll|\s+will))\s+(?:check|run|inspect|read|search|look|verify|fix|audit|test|edit|update))\b/i;
+
+const FILE_PATH_LINE_RE = /^(?:[-*]\s+)?(?:\/|\.{1,2}\/|[a-zA-Z0-9_.-]+\/)[a-zA-Z0-9_./@-]+(?::\d+(?:-\d*)?)?$/;
+const RANGE_WRAP_LINE_RE = /^(?::\d+(?:-\d*)?|-\d+|\d+)$/;
+
+function isBareFileList(leg, requestHasTools) {
+  const lines = leg.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  const isPathOrRange = (l) => FILE_PATH_LINE_RE.test(l) || RANGE_WRAP_LINE_RE.test(l);
+  const tailLines = lines.length >= 3 && !isPathOrRange(lines[0]) && lines[0].length < 100 && !/```/.test(lines[0])
+    ? lines.slice(1)
+    : lines;
+  if (!tailLines.every(isPathOrRange)) return false;
+  const pathCount = tailLines.filter((l) => FILE_PATH_LINE_RE.test(l)).length;
+  if (pathCount === 0) return false;
+  const hasLineRanges = tailLines.some((l) => /:\d+(?:-\d*)?$|^-\d+$/.test(l));
+  return requestHasTools || hasLineRanges;
+}
+
+function isUnclosedJson(text) {
+  const s = text.trimStart();
+  if (s.length < 10 || (s[0] !== "{" && s[0] !== "[")) return false;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (esc) { esc = false; continue; }
+    if (ch === "\\" && inStr) { esc = true; continue; }
+    if (ch === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") depth--;
+  }
+  return inStr || depth > 0;
+}
 
 /**
  * Strip leaked text-based tool-call blocks (e.g. atem:function_calls... or <tool_call>...)
- * when merging a recovered non-stream JSON response.
+ * when merging a recovered non-stream JSON response or building continuation context.
  */
 export function stripLeakedToolCalls(text) {
   if (typeof text !== "string" || !text) return text;
@@ -39,6 +75,7 @@ export function stripLeakedToolCalls(text) {
     .replace(/\b[a-z0-9_-]+:function_calls[\s\S]*?(?:<\/[a-z0-9_-]+:function_calls>|$)/gi, "")
     .replace(/<(tool_call|tool_calls|function_calls?|invoke|tool_use)\b[\s\S]*?(?:<\/\1>|$)/gi, "")
     .replace(/<[|｜][^>\n]{0,40}(?:tool|call|function|invoke)[^>\n]{0,40}>/gi, "")
+    .replace(/@@[^\n]{0,120}(?:CALL_TOOL|TOOL_CALL)[^\n]*/gi, "")
     .trim();
 }
 
@@ -76,17 +113,27 @@ export function detectIncompleteStop(input, opts = {}) {
   const backtickCount = lastLine.match(/`/g)?.length ?? 0;
   if (backtickCount % 2 === 1 && /`[^`\n.!?]+$/.test(lastLine)) return "unclosed_backtick";
 
-  // 5. Abrupt mid-clause / mid-expression / empty-list-item cutoff at the end of this leg
-  if (/[,;(\[{:]$/.test(leg)) return "abrupt_cutoff";
-  if (/(?:^|\n)[ \t]*(?:\d+\.|[-*]|#{1,6})$/.test(leg)) return "abrupt_cutoff";
-
-  // 6. Truncated JSON payload (starts like JSON object/array, >= 20 chars, not closed)
-  const trimmedStart = leg.trimStart();
-  if (trimmedStart.length >= 10 && ((trimmedStart.startsWith("{") && !leg.endsWith("}")) || (trimmedStart.startsWith("[") && !leg.endsWith("]")))) {
-    return "unclosed_json";
+  // 5. Corrupted / interleaved prose tokens (e.g. concurrent stream collision in Vietnamese prose)
+  const prose = legWithoutFences.replace(/`[^`\n]*`/g, "");
+  const interleavedMatches = prose.match(INTERLEAVED_VI_RE)?.length ?? 0;
+  if (interleavedMatches >= 2 || (interleavedMatches === 1 && /[a-zA-ZÀ-ỹ0-9]$/.test(lastLine.trim()))) {
+    return "interleaved_text";
   }
 
-  // 7. Long prose paragraph ending mid-sentence on a plain word with no terminal punctuation
+  // 6. Degenerate repetition loop at the tail
+  if (REPETITION_LOOP_RE.test(leg)) return "repetition_loop";
+
+  // 7. Abrupt mid-clause / mid-expression / empty-list-item / broken-link cutoff at the end of this leg
+  if (/[,;(\[{:]$/.test(leg) || /\]\($/.test(leg)) return "abrupt_cutoff";
+  if (/(?:^|\n)[ \t]*(?:\d+\.|[-*]|#{1,6})$/.test(leg)) return "abrupt_cutoff";
+
+  // 8. Truncated JSON payload (unbalanced braces/brackets or unclosed string)
+  if (isUnclosedJson(leg)) return "unclosed_json";
+
+  // 9. Bare list of file paths / line ranges (model planned reads as text instead of invoking tools)
+  if (isBareFileList(leg, requestHasTools)) return "bare_file_list";
+
+  // 10. Long prose paragraph ending mid-sentence on a plain word with no terminal punctuation
   const trimmedLine = lastLine.trim();
   if (
     trimmedLine.length >= 80 &&
@@ -97,8 +144,8 @@ export function detectIncompleteStop(input, opts = {}) {
     return "mid_sentence_cutoff";
   }
 
-  // 8. In tool-enabled agentic requests, a turn whose tail announces an immediate action
-  //    ("Tôi sẽ kiểm tra...", "Let me check...") without asking a question or emitting tool calls.
+  // 10. In tool-enabled agentic requests, a turn whose tail announces an immediate action
+  //     ("Tôi sẽ kiểm tra...", "Let me check...") without asking a question or emitting tool calls.
   if (requestHasTools && !/\?$/.test(leg)) {
     const tail = leg.slice(-260);
     if (!/```/.test(tail) && INTENT_TO_ACT_RE.test(tail)) return "stalled_intent";
@@ -147,6 +194,7 @@ export function addUsage(a, b) {
 function continuationPromptFor(reason) {
   if (!reason || reason === "length") return CONTINUE_PROMPT;
   if (reason === "leaked_tool_call") return CONTINUE_CORRUPTED_PROMPT;
+  if (reason === "bare_file_list") return CONTINUE_BARE_LIST_PROMPT;
   return CONTINUE_INCOMPLETE_PROMPT;
 }
 
@@ -154,12 +202,14 @@ function buildContBody(body, text, stream, reason = "length") {
   // Cut before any answer text (e.g. a thinking-only runaway): nothing to continue, so the
   // next member retries the original request.
   if (!text) return stream !== undefined ? { ...body, stream } : body;
+  const assistantText = reason === "leaked_tool_call" ? stripLeakedToolCalls(text) : text;
+  if (!assistantText) return stream !== undefined ? { ...body, stream } : body;
   const prompt = continuationPromptFor(reason);
   if (Array.isArray(body.messages)) {
     return {
       ...body,
       ...(stream !== undefined ? { stream } : {}),
-      messages: [...body.messages, { role: "assistant", content: text }, { role: "user", content: prompt }],
+      messages: [...body.messages, { role: "assistant", content: assistantText }, { role: "user", content: prompt }],
     };
   }
   const prev = Array.isArray(body.input)
@@ -170,7 +220,7 @@ function buildContBody(body, text, stream, reason = "length") {
     ...(stream !== undefined ? { stream } : {}),
     input: [
       ...prev,
-      { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: assistantText }] },
       { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
     ],
   };
@@ -187,7 +237,7 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
   let reader = response.body.getReader();
   let dec = new TextDecoder();
-  let buf = "", text = "", legText = "", hasTools = false, cut = false, cutReason = "length", hops = 0, seam = false;
+  let buf = "", text = "", legText = "", prevLegText = "", hasTools = false, cut = false, cutReason = "length", hops = 0, seam = false;
   let legSawFinish = false, legSawReasoning = false, legFmt = null;
   let carried = null, legUsage = null, pendingEvent = null, dropped = false, lastFinish = null;
   let maxIdx = -1, idxOffset = 0, seq = -1, completedItems = [], legItemsStart = 0;
@@ -203,6 +253,7 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
   };
   const stopReasonFor = (isLengthLimit, isNormalStop) => {
     if (hasTools) return null;
+    if (hops > 0 && legText.trim() && legText.trim() === prevLegText) return null;
     if (isLengthLimit) return "length";
     if (isNormalStop) return detectIncompleteStop({ legText, fullText: text, requestHasTools, sawReasoning: legSawReasoning });
     return null;
@@ -431,6 +482,7 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
     reader = res.body.getReader();
     dec = new TextDecoder();
     buf = "";
+    prevLegText = legText.trim();
     legText = "";
     legSawFinish = false;
     legSawReasoning = false;

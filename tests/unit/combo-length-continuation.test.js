@@ -6,6 +6,7 @@ import {
   CONTINUE_PROMPT,
   CONTINUE_CORRUPTED_PROMPT,
   CONTINUE_INCOMPLETE_PROMPT,
+  CONTINUE_BARE_LIST_PROMPT,
 } from "../../open-sse/services/lengthContinuation.js";
 
 const enc = new TextEncoder();
@@ -256,13 +257,72 @@ describe("incomplete / corrupted stop auto-continuation", () => {
     expect(detectIncompleteStop("Tôi sẽ kiểm tra chi tiết từng màn hình.", { requestHasTools: false })).toBeNull();
     expect(detectIncompleteStop("<thinking>Let me analyze the problem")).toBe("unclosed_thinking");
     expect(detectIncompleteStop('{"items": [1, 2, 3', { requestHasTools: false })).toBe("unclosed_json");
+    expect(detectIncompleteStop('{"a": {"b": 1}', { requestHasTools: false })).toBe("unclosed_json");
     expect(detectIncompleteStop("1. First step\n2.")).toBe("abrupt_cutoff");
+    expect(detectIncompleteStop("See [details](")).toBe("abrupt_cutoff");
+    expect(detectIncompleteStop("Tôi đang kiểm tra để đảmKi bảo đa ngôn ngữểm tra lại toàn bộ màn hình")).toBe("interleaved_text");
+    expect(detectIncompleteStop("Checking the same line again. ".repeat(6).trim())).toBe("repetition_loop");
     expect(detectIncompleteStop(
       "This is a long prose explanation that keeps going for more than eighty characters and suddenly cuts off mid sentence"
     )).toBe("mid_sentence_cutoff");
     expect(detectIncompleteStop("", { sawReasoning: true })).toBe("reasoning_only");
+    expect(detectIncompleteStop(
+      " /workspace/openspec/changes/stabilize-overlay-polish-and-doc-gaps/tasks.md:1-\n" +
+      " 120\n" +
+      " /workspace/openspec/changes/stabilize-overlay-polish-and-doc-gaps/proposal.md\n" +
+      " :1-200\n" +
+      " /workspace/openspec/changes/stabilize-overlay-polish-and-doc-gaps/design.md:1\n" +
+      " -200\n" +
+      " /workspace/openspec/config.yaml:1-200"
+    )).toBe("bare_file_list");
+    expect(detectIncompleteStop("src/a.js\nsrc/b.js", { requestHasTools: true })).toBe("bare_file_list");
+    expect(detectIncompleteStop("src/a.js\nsrc/b.js", { requestHasTools: false })).toBeNull();
     expect(detectIncompleteStop("diff --git a/x b/x\n@@ -1,3 +1,4 @@\n+line")).toBeNull();
     expect(detectIncompleteStop("OK")).toBeNull();
+  });
+
+  it("auto-continues bare file/line-range list across multiple hops until request completes", async () => {
+    const bareList =
+      "/workspace/openspec/changes/stabilize-overlay-polish-and-doc-gaps/tasks.md:1-\n120\n" +
+      "/workspace/openspec/config.yaml:1-200";
+    const calls = [];
+    const first = sse([frame({ content: bareList }), frame({}, "stop"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body: { ...body, tools: [{ type: "function", function: { name: "read" } }] },
+      models: ["a", "b"],
+      from: 0,
+      handleSingleModel: async (b) => {
+        calls.push(b);
+        if (calls.length === 1) {
+          return sse([frame({ content: "Tôi sẽ kiểm tra chi tiết từng file." }), frame({}, "stop"), "data: [DONE]\n\n"]);
+        }
+        return sse([
+          frame({ content: "", tool_calls: [{ index: 0, id: "tc_1", type: "function", function: { name: "read", arguments: "{}" } }] }),
+          frame({}, "tool_calls"),
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+    const r = await collect(out);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].messages.at(-1)).toEqual({ role: "user", content: CONTINUE_BARE_LIST_PROMPT });
+    expect(r.finishes).toEqual(["tool_calls"]);
+  });
+
+  it("stops instead of looping when a continuation leg repeats the exact same incomplete text", async () => {
+    let calls = 0;
+    const broken = "1. First step\n2.";
+    const first = sse([frame({ content: broken }), frame({}, "stop"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b", "c"], from: 0, maxHops: 2,
+      handleSingleModel: async () => {
+        calls++;
+        return sse([frame({ content: broken }), frame({}, "stop"), "data: [DONE]\n\n"]);
+      },
+    });
+    const r = await collect(out);
+    expect(calls).toBe(1);
+    expect(r.finishes).toEqual(["stop"]);
   });
 
   it("auto-continues when reasoning_content was emitted with no visible content", async () => {
