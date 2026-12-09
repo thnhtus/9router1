@@ -12,17 +12,29 @@ const STATUS_BADGE = {
   failed: { variant: "error", label: "Failed" },
 };
 
+// A genuine (recurring) free tier, a one-time trial credit and "no free access" are three
+// different things — collapsing them into yes/no hid the distinction the audit cares about.
 const FREE_BADGE = {
-  yes: { variant: "success", label: "Free usable", icon: "check_circle" },
-  no: { variant: "error", label: "Needs billing", icon: "credit_card_off" },
+  free: { variant: "success", label: "Free tier", icon: "check_circle" },
+  trial: { variant: "warning", label: "Trial credit", icon: "hourglass_top" },
+  none: { variant: "error", label: "No free tier", icon: "credit_card_off" },
   unknown: { variant: "default", label: "Not checked", icon: "help_outline" },
 };
+
+function freeKind(fc) {
+  if (!fc) return "unknown";
+  if (fc.freeTier === "trial") return "trial";
+  if (fc.freeTier === "free" || (fc.freeTier === undefined && fc.freeUsable === "yes")) return "free";
+  if (fc.freeUsable === "no") return "none";
+  return "unknown";
+}
 
 const FILTERS = ["all", "candidate", "verified", "registered", "failed", "ignored"];
 const FREE_FILTERS = [
   { id: "any", label: "Any free status" },
-  { id: "yes", label: "Free usable" },
-  { id: "no", label: "Needs billing" },
+  { id: "free", label: "Free tier" },
+  { id: "trial", label: "Trial credit" },
+  { id: "none", label: "No free tier" },
   { id: "unknown", label: "Not checked" },
 ];
 
@@ -180,12 +192,14 @@ export default function ProviderSnifferClient() {
       const fc = providers.find((p) => p.id === pid)?.freeCheck;
       const src = String(fc?.source || "");
       const judged = src.startsWith("jev:") || src.startsWith("judge:");
-      const green = fc?.freeUsable === "yes" && judged && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+      const audited = src === "audit:manual" && fc?.freeTier === "free";
+      const green =
+        audited || (fc?.freeUsable === "yes" && judged && typeof fc.confidence === "number" && fc.confidence >= 0.6);
       const confPct = typeof fc?.confidence === "number" ? `${Math.round(fc.confidence * 100)}%` : "n/a";
       let reason = null;
       if (!green) {
         if (!fc) reason = "provider chưa được chấm lần nào, nên chưa có kết luận free-không-thẻ.";
-        else if (fc.freeUsable === "no") reason = `cần thẻ/billing trước khi dùng (${src}) — không đạt điều kiện free-không-thẻ.`;
+        else if (fc.freeUsable === "no") reason = `cần thẻ/billing trước khi dùng (${src}) — không đạt điều kiện free-không-thẻ.${fc.auditReason ? ` Lý do: ${fc.auditReason}.` : ""}`;
         else if (fc.freeUsable === "unknown") reason = `evidence không đủ để kết luận (${src}).`;
         else if (src.startsWith("heuristic")) reason = `Jev và các judge dự phòng đều không trả lời (hết quota/lỗi) — chỉ còn heuristic từ khoá, không đủ tin cậy để auto-pass.${fc.error ? ` Chi tiết: ${fc.error}` : ""}`;
         else reason = `confidence ${confPct} thấp hơn ngưỡng 60% (${src}).`;
@@ -208,11 +222,8 @@ export default function ProviderSnifferClient() {
   };
 
   const freeCounts = useMemo(() => {
-    const acc = { yes: 0, no: 0, unknown: 0 };
-    for (const p of providers) {
-      const k = p.freeCheck?.freeUsable;
-      acc[k === "yes" || k === "no" ? k : "unknown"] += 1;
-    }
+    const acc = { free: 0, trial: 0, none: 0, unknown: 0 };
+    for (const p of providers) acc[freeKind(p.freeCheck)] += 1;
     return acc;
   }, [providers]);
 
@@ -220,10 +231,7 @@ export default function ProviderSnifferClient() {
     const q = search.trim().toLowerCase();
     const rows = providers.filter((p) => {
       if (filter !== "all" && p.status !== filter) return false;
-      if (freeFilter !== "any") {
-        const k = p.freeCheck?.freeUsable;
-        if ((k === "yes" || k === "no" ? k : "unknown") !== freeFilter) return false;
-      }
+      if (freeFilter !== "any" && freeKind(p.freeCheck) !== freeFilter) return false;
       if (!q) return true;
       return [p.name, p.id, p.baseUrl, p.validateUrl, p.discoveredFrom, p.notice]
         .filter(Boolean)
@@ -353,7 +361,11 @@ export default function ProviderSnifferClient() {
                 }`}
               >
                 {f.label}
-                <span className="ml-1 tabular-nums opacity-60">{f.id === "any" ? freeCounts.yes + freeCounts.no + freeCounts.unknown : freeCounts[f.id]}</span>
+                <span className="ml-1 tabular-nums opacity-60">
+                  {f.id === "any"
+                    ? freeCounts.free + freeCounts.trial + freeCounts.none + freeCounts.unknown
+                    : freeCounts[f.id]}
+                </span>
               </button>
             ))}
           </div>
@@ -439,8 +451,7 @@ export default function ProviderSnifferClient() {
             )}
             {filtered.map((p) => {
               const badge = STATUS_BADGE[p.status] || STATUS_BADGE.candidate;
-              const freeKey = p.freeCheck?.freeUsable === "yes" || p.freeCheck?.freeUsable === "no" ? p.freeCheck.freeUsable : "unknown";
-              const free = FREE_BADGE[freeKey];
+              const free = FREE_BADGE[freeKind(p.freeCheck)];
               const isBusy = busyAction(p);
               return (
                 <tr
@@ -611,8 +622,7 @@ export default function ProviderSnifferClient() {
                 {(STATUS_BADGE[detail.status] || STATUS_BADGE.candidate).label}
               </Badge>
               {(() => {
-                const k = detail.freeCheck?.freeUsable === "yes" || detail.freeCheck?.freeUsable === "no" ? detail.freeCheck.freeUsable : "unknown";
-                const f = FREE_BADGE[k];
+                const f = FREE_BADGE[freeKind(detail.freeCheck)];
                 return (
                   <Badge variant={f.variant} icon={f.icon}>
                     {f.label}
@@ -681,6 +691,9 @@ export default function ProviderSnifferClient() {
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-medium text-foreground">Free check</span>
                   <code className="font-mono text-[11px] text-muted-foreground">{detail.freeCheck.source || "—"}</code>
+                  {detail.freeCheck.auditReason && (
+                    <Badge variant="default">{detail.freeCheck.auditReason}</Badge>
+                  )}
                   {typeof detail.freeCheck.confidence === "number" && (
                     <span className="text-[11px] text-muted-foreground">{Math.round(detail.freeCheck.confidence * 100)}% confidence</span>
                   )}

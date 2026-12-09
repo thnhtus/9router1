@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { getProviderConnections } from "@/lib/localDb";
 import { backfillCodexEmails } from "@/lib/oauth/providers";
-import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { resolveQuotaSource, resolveUnsupportedReason, QUOTA_SOURCE } from "open-sse/services/quotaSources.js";
+import { isUsageEligible, sortConnections, sortProviderOptions } from "./sortHelpers";
 
 const SAFE_FIELDS = [
   "id", "provider", "authType", "name", "email", "displayName",
@@ -47,12 +47,6 @@ function sanitize(c) {
   return safe;
 }
 
-function isUsageEligible(connection) {
-  return USAGE_SUPPORTED_PROVIDERS.includes(connection.provider) && (
-    connection.authType === "oauth" || USAGE_APIKEY_PROVIDERS.includes(connection.provider)
-  );
-}
-
 /**
  * Attach the resolved quota source (and reason when unavailable) so the UI can
  * render a badge without a second request. Unsupported providers are NOT dropped
@@ -73,26 +67,6 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function sortConnections(connections, sort) {
-  const list = [...connections];
-
-  if (sort === "provider") {
-    return list.sort((a, b) => {
-      const orderA = USAGE_SUPPORTED_PROVIDERS.indexOf(a.provider);
-      const orderB = USAGE_SUPPORTED_PROVIDERS.indexOf(b.provider);
-      if (orderA !== orderB) return orderA - orderB;
-      return a.provider.localeCompare(b.provider);
-    });
-  }
-
-  return list.sort((a, b) => {
-    const priorityA = a.priority ?? Number.MAX_SAFE_INTEGER;
-    const priorityB = b.priority ?? Number.MAX_SAFE_INTEGER;
-    if (priorityA !== priorityB) return priorityA - priorityB;
-    return (a.provider || "").localeCompare(b.provider || "");
-  });
-}
-
 export async function GET(request) {
   try {
     await backfillCodexEmails();
@@ -109,7 +83,9 @@ export async function GET(request) {
     // the ones whose provider has no readable quota (FR-009).
     const annotatedConnections = allConnections.map(withUsageSource);
     const eligibleConnections = annotatedConnections.filter(isUsageEligible);
-    const providerOptions = Array.from(new Set(annotatedConnections.map((conn) => conn.provider))).sort();
+    const providerOptions = sortProviderOptions(
+      Array.from(new Set(annotatedConnections.map((conn) => conn.provider))),
+    );
 
     const providerFilteredConnections = annotatedConnections.filter((conn) => (
       provider === "all" || conn.provider === provider

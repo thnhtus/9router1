@@ -38,6 +38,16 @@ const ATTR_RE = new RegExp(
 );
 const T_CALL_RE = /\bt\(\s*(?:"([^"]{2,200})"|'([^']{2,200})')/g;
 
+// JSX expressions in object form: `{ href: "/x", label: "Endpoint & Key" }`.
+// The dashboard builds sidebars, menu items, cards and option lists as arrays of
+// objects, so a large share of UI copy never appears as a JSX text node.
+const UI_PROP_NAMES =
+  "label|title|subtitle|description|desc|text|message|tooltip|heading|hint|ariaLabel|emptyText|placeholder";
+const PROP_STRING_RE = new RegExp(
+  `\\b(?:${UI_PROP_NAMES})\\s*:\\s*(?:"([^"\\\\]{3,200})"|'([^'\\\\]{3,200})')`,
+  "g",
+);
+
 // JSX expression children: `{cond ? "A" : "B"}` and `{ok && "C"}`.
 // These strings are rendered to the DOM just like plain text children, but the
 // text-node regex above cannot see them because they sit inside braces.
@@ -152,6 +162,26 @@ const COMMAND_HEADS = new Set([
   "python3",
   "brew",
   "winget",
+]);
+
+/**
+ * Product / vendor labels that are the same token in every locale: a translated
+ * "Skills Hub" or "Redis" would be unrecognizable, and the same words appear in
+ * docs, URLs and vendor consoles. Kept in sync with FIXED_LABELS in
+ * scripts/i18n/translate.mjs so the audit and the filler agree on what is left
+ * to do.
+ */
+const FIXED_LABELS = new Set([
+  "Skills Hub",
+  "Claude Code",
+  "Cursor / pi",
+  "Hermes",
+  "Playwright MCP",
+  "Exa Web Search",
+  "Redis",
+  "Cache-Control: no-cache",
+  "Vision",
+  "Ultra",
 ]);
 
 /**
@@ -322,6 +352,7 @@ function isIdentifierLike(s) {
   let core = s.replace(/^[\u2192\u2190+>\s]+/, "").replace(/[\u2192\u2190<]+\s*$/, "").replace(/[:：]+$/, "").trim();
   core = core.replace(/^\d+\s*\.\s*/, "");
   if (!core) return true;
+  if (FIXED_LABELS.has(core) || FIXED_LABELS.has(s.trim())) return true;
   if (isExampleValue(core)) return true;
   // Nothing below may accept a sentence: a string with a lowercase verb-ish word
   // is prose and must stay localizable.
@@ -366,6 +397,18 @@ export function isNonLocalizable(raw) {
   const s = String(raw || "").trim();
   if (!s) return true;
   if (!/[A-Za-z]/.test(s)) return true;
+  // Flow-diagram node edges ("openai → target + URL + headers") are
+  // node/edge identifiers, not user copy.
+  if (s.includes("→") || s.includes("←")) return true;
+  // CSS class utilities ("text-red-600 dark:text-amber-400").
+  if (/\bdark:[a-z]/.test(s)) return true;
+  if (
+    /\b(?:text|bg|border|ring|from|to|via|fill|stroke|shadow|outline|divide|placeholder|accent|caret|decoration)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:\d{2,3})\b/.test(
+      s,
+    )
+  ) {
+    return true;
+  }
   // Letters outside ASCII usually mean the source string is already localized
   // copy (vi/th/ja text), not untranslated English. Strip typographic
   // punctuation, arrows and emoji first — those are decoration, not language.
@@ -459,6 +502,13 @@ export function extractStrings({ repoRoot, dirs }) {
       JSX_EXPR_RE.lastIndex = 0;
       while ((m = JSX_EXPR_RE.exec(src)) !== null) {
         for (const value of extractExpressionLiterals(m[1])) found.add(value);
+      }
+
+      // UI copy that lives in object props (nav items, card descriptors, menus).
+      PROP_STRING_RE.lastIndex = 0;
+      while ((m = PROP_STRING_RE.exec(src)) !== null) {
+        const value = (m[1] ?? m[2] ?? "").trim();
+        if (isTranslatableText(value)) found.add(value);
       }
 
       if (found.size === 0) continue;

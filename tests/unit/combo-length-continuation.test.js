@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { continueOnLength, continueJsonOnLength, CONTINUE_PROMPT } from "../../open-sse/services/lengthContinuation.js";
+import {
+  continueOnLength,
+  continueJsonOnLength,
+  detectIncompleteStop,
+  CONTINUE_PROMPT,
+  CONTINUE_CORRUPTED_PROMPT,
+  CONTINUE_INCOMPLETE_PROMPT,
+} from "../../open-sse/services/lengthContinuation.js";
 
 const enc = new TextEncoder();
 const frame = (delta, finish = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -216,5 +223,162 @@ describe("usage + other formats", () => {
     const done = objs.find((o) => o.type === "response.completed");
     expect(done.response.output.map((i) => i.id)).toEqual(["m1", "m2"]);
     expect(done.response.usage).toEqual({ input_tokens: 12, output_tokens: 2 });
+  });
+});
+
+describe("incomplete / corrupted stop auto-continuation", () => {
+  const garbledReply =
+    "Tôi sẽ kiểm tra chi tiết từng màn hình để đảmKi bảo đa ngôn ngữểm tra lại\n" +
+    " toàn đã được bộ màn hình xem implement đầy đủ.\n\n" +
+    " @@ đã hoàn thành việcCALL_TOOL#4 implement đa ngôn ngữ9bde1 chưa\n\n" +
+    " Đã chạy64 name=b audit script `scriptsash";
+
+  it("detects leaked/interleaved CALL_TOOL# markers and unclosed code/backticks/cutoffs", () => {
+    expect(detectIncompleteStop(garbledReply)).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("Checking now @@CALL_TOOL#49bde164 name=bash")).toBe("leaked_tool_call");
+    expect(detectIncompleteStop(
+      "atem:function_calls\n <atem:invoke name=\"bash\">cat open-sse/providers/registry/vertex-ai-express.js</atem:invoke>\n </atem:function_calls>"
+    )).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("<minimax:tool_call><invoke name=\"bash\"></minimax:tool_call>")).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("<|FunctionCallBegin|>bash<|FunctionCallEnd|>")).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("<｜DSML｜function_calls>")).toBe("leaked_tool_call");
+    expect(detectIncompleteStop('{"name": "bash", "arguments": {"cmd": "ls"}}', { requestHasTools: true })).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("Running <tool_call>{\"name\":\"bash\"")).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("<tool_call>{\"name\":\"bash\"}</tool_call>", { requestHasTools: true })).toBe("leaked_tool_call");
+    expect(detectIncompleteStop("Example: <tool_call>{\"name\":\"bash\"}</tool_call>")).toBeNull();
+    expect(detectIncompleteStop("```js\nconst a = 1;")).toBe("unclosed_code_fence");
+    expect(detectIncompleteStop("```js\nconst a = 1;\n```")).toBeNull();
+    expect(detectIncompleteStop("Đã chạy audit script `scriptsash")).toBe("unclosed_backtick");
+    expect(detectIncompleteStop("Đã chạy audit script `scripts/audit.sh`.")).toBeNull();
+    expect(detectIncompleteStop("The files are a.js,")).toBe("abrupt_cutoff");
+    expect(detectIncompleteStop("Tôi sẽ kiểm tra chi tiết từng màn hình:")).toBe("abrupt_cutoff");
+    expect(detectIncompleteStop("Tôi sẽ kiểm tra chi tiết từng màn hình.", { requestHasTools: true })).toBe("stalled_intent");
+    expect(detectIncompleteStop("Tôi sẽ kiểm tra chi tiết từng màn hình.", { requestHasTools: false })).toBeNull();
+    expect(detectIncompleteStop("<thinking>Let me analyze the problem")).toBe("unclosed_thinking");
+    expect(detectIncompleteStop('{"items": [1, 2, 3', { requestHasTools: false })).toBe("unclosed_json");
+    expect(detectIncompleteStop("1. First step\n2.")).toBe("abrupt_cutoff");
+    expect(detectIncompleteStop(
+      "This is a long prose explanation that keeps going for more than eighty characters and suddenly cuts off mid sentence"
+    )).toBe("mid_sentence_cutoff");
+    expect(detectIncompleteStop("", { sawReasoning: true })).toBe("reasoning_only");
+    expect(detectIncompleteStop("diff --git a/x b/x\n@@ -1,3 +1,4 @@\n+line")).toBeNull();
+    expect(detectIncompleteStop("OK")).toBeNull();
+  });
+
+  it("auto-continues when reasoning_content was emitted with no visible content", async () => {
+    const first = sse([frame({ reasoning_content: "Thinking..." }), frame({}, "stop"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b"], from: 0,
+      handleSingleModel: async () => sse([frame({ content: "Final answer." }), frame({}, "stop"), "data: [DONE]\n\n"]),
+    });
+    const r = await collect(out);
+    expect(r.text).toBe("Final answer.");
+    expect(r.finishes).toEqual(["stop"]);
+  });
+
+  it("falls back to the next combo member if the first continuation candidate fails", async () => {
+    const tried = [];
+    const first = sse([frame({ content: "Start " }), frame({}, "length"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b", "c"], from: 0,
+      handleSingleModel: async (_b, m) => {
+        tried.push(m);
+        if (m === "b") return new Response("down", { status: 503 });
+        return sse([frame({ content: "Finish." }), frame({}, "stop"), "data: [DONE]\n\n"]);
+      },
+    });
+    const r = await collect(out);
+    expect(tried).toEqual(["b", "c"]);
+    expect(r.text).toBe("Start Finish.");
+    expect(r.finishes).toEqual(["stop"]);
+  });
+
+  it("auto-continues OpenAI SSE when finish_reason=stop has leaked CALL_TOOL# / garbled text", async () => {
+    const calls = [];
+    const first = sse([frame({ content: garbledReply }), frame({}, "stop"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b"], from: 0,
+      handleSingleModel: async (b, m) => {
+        calls.push({ b, m });
+        return sse([frame({ content: "\nHoàn tất kiểm tra." }), frame({}, "stop"), "data: [DONE]\n\n"]);
+      },
+    });
+    const r = await collect(out);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].b.messages.at(-1)).toEqual({ role: "user", content: CONTINUE_CORRUPTED_PROMPT });
+    expect(r.text).toContain("Hoàn tất kiểm tra.");
+    expect(r.finishes).toEqual(["stop"]);
+    expect(r.raw.match(/\[DONE\]/g)).toHaveLength(1);
+  });
+
+  it("auto-continues OpenAI SSE on unexpected EOF without finish_reason", async () => {
+    const calls = [];
+    const first = sse([frame({ content: "Đang kiểm tra màn hình..." })]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b"], from: 0,
+      handleSingleModel: async (b) => {
+        calls.push(b);
+        return sse([frame({ content: " Xong." }), frame({}, "stop"), "data: [DONE]\n\n"]);
+      },
+    });
+    const r = await collect(out);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].messages.at(-1)).toEqual({ role: "user", content: CONTINUE_INCOMPLETE_PROMPT });
+    expect(r.text).toBe("Đang kiểm tra màn hình... Xong.");
+    expect(r.finishes).toEqual(["stop"]);
+  });
+
+  it("auto-continues Claude SSE when end_turn leaves an unclosed code fence and stops once closed", async () => {
+    let hops = 0;
+    const leg1 = sse([
+      ev("message_start", { type: "message_start", message: { usage: { input_tokens: 10 } } }),
+      ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "```js\nconst x = 1" } }),
+      ev("content_block_stop", { type: "content_block_stop", index: 0 }),
+      ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+      ev("message_stop", { type: "message_stop" }),
+    ]);
+    const leg2 = sse([
+      ev("message_start", { type: "message_start", message: { usage: { input_tokens: 20 } } }),
+      ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "\n```" } }),
+      ev("content_block_stop", { type: "content_block_stop", index: 0 }),
+      ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+      ev("message_stop", { type: "message_stop" }),
+    ]);
+    const raw = await (await continueOnLength(leg1, {
+      body, models: ["a", "b"], from: 0,
+      handleSingleModel: async () => { hops++; return leg2; },
+    })).text();
+    expect(hops).toBe(1);
+    const objs = raw.split("\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6)));
+    expect(objs.filter((o) => o.type === "message_stop")).toHaveLength(1);
+    const text = objs.filter((o) => o.type === "content_block_delta").map((o) => o.delta.text).join("");
+    expect(text).toBe("```js\nconst x = 1\n```");
+  });
+
+  it("auto-continues non-stream OpenAI JSON with garbled tool marker and preserves continuation tool_calls", async () => {
+    const first = json({
+      id: "chat_1", object: "chat.completion",
+      choices: [{ index: 0, message: { role: "assistant", content: garbledReply }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+    });
+    const out = await continueJsonOnLength(first, {
+      body: { ...body, tools: [{ type: "function", function: { name: "bash" } }] },
+      models: ["a", "b"], from: 0,
+      handleSingleModel: async () => json({
+        id: "chat_2", object: "chat.completion",
+        choices: [{
+          index: 0,
+          message: { role: "assistant", content: "", tool_calls: [{ id: "tc_1", type: "function", function: { name: "bash", arguments: "{}" } }] },
+          finish_reason: "tool_calls",
+        }],
+        usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 },
+      }),
+    });
+    const j = await out.json();
+    expect(j.choices[0].finish_reason).toBe("tool_calls");
+    expect(j.choices[0].message.tool_calls).toHaveLength(1);
+    expect(j.usage).toEqual({ prompt_tokens: 40, completion_tokens: 25, total_tokens: 65 });
   });
 });

@@ -3,7 +3,6 @@ import {
   READ_SNIFFER_PROVIDERS,
   WRITE_SNIFFER_PROVIDERS,
   READ_SNIFFER_SETTINGS,
-  WRITE_SNIFFER_SETTINGS,
   seedInitialCandidatesIfEmpty,
   verifyCandidate,
   checkFreeUsable,
@@ -137,6 +136,37 @@ export async function POST(request) {
       }
       await WRITE_SNIFFER_PROVIDERS(providers);
       return NextResponse.json({ ok: true, results });
+    }
+
+    // Manual, evidence-backed free-tier audit. Records who checked, what was
+    // found and (for a clear "no") flips the provider to ignored. `freeTier` is the
+    // finer verdict (free | ignore | unknown); `freeUsable` keeps the judge-shaped
+    // contract. source stays "audit:manual" so a re-run of checkFreeAll never
+    // mistakes an audit note for a judge verdict.
+    if (action === "audit") {
+      const target = providers.find((p) => p.id === id);
+      if (!target) {
+        return NextResponse.json({ error: `Provider ${id} not found` }, { status: 404 });
+      }
+      const freeTier = ["free", "ignore", "unknown"].includes(body.freeTier) ? body.freeTier : "unknown";
+      let freeUsable = "unknown";
+      if (freeTier === "free") freeUsable = "yes";
+      else if (freeTier === "ignore") freeUsable = "no";
+      target.freeCheck = {
+        freeUsable,
+        freeTier,
+        confidence: freeTier === "unknown" ? null : 1,
+        source: "audit:manual",
+        judgeModel: null,
+        evidence: String(body.evidence || "").slice(0, 1500),
+        auditReason: String(body.reason || "").slice(0, 400),
+        attempts: [],
+        checkedAt: new Date().toISOString(),
+      };
+      if (freeTier === "ignore") target.status = "ignored";
+      else if (freeTier === "free" && target.status === "ignored") target.status = "candidate";
+      await WRITE_SNIFFER_PROVIDERS(providers);
+      return NextResponse.json({ ok: true, provider: target });
     }
 
     if (action === "updateStatus") {

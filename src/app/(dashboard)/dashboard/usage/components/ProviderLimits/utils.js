@@ -1,4 +1,5 @@
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
+import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 export const QUOTA_CACHE_KEY = "quotaCacheData";
@@ -36,7 +37,22 @@ export function getConnectionQuotaRemaining(connection, quotaData) {
   return Number.POSITIVE_INFINITY;
 }
 
-// Stable group-by-provider: first-seen provider order, original order within group.
+function getConnectionTrackerRank(connection) {
+  if (!connection?.usageSource) return 0;
+  if (connection.usageSource === "account-quota") {
+    const eligible =
+      USAGE_SUPPORTED_PROVIDERS.includes(connection.provider) &&
+      (!connection.authType ||
+        connection.authType === "oauth" ||
+        USAGE_APIKEY_PROVIDERS.includes(connection.provider));
+    return eligible ? 0 : 2;
+  }
+  if (connection.usageSource === "rate-limit-header") return 1;
+  return 2;
+}
+
+// Stable group-by-provider: real quota-tracker providers first, then first-seen
+// provider order, preserving original order within each group.
 function groupByProviderStable(connections) {
   const seen = new Map();
   for (const conn of connections) {
@@ -44,7 +60,13 @@ function groupByProviderStable(connections) {
     if (!seen.has(key)) seen.set(key, []);
     seen.get(key).push(conn);
   }
-  return Array.from(seen.values()).flat();
+  const groups = Array.from(seen.values());
+  groups.sort((groupA, groupB) => {
+    const rankA = Math.min(...groupA.map(getConnectionTrackerRank));
+    const rankB = Math.min(...groupB.map(getConnectionTrackerRank));
+    return rankA - rankB;
+  });
+  return groups.flat();
 }
 
 export function sortVisibleConnections(
@@ -87,6 +109,8 @@ export function sortVisibleConnections(
   return [...connections].sort((a, b) => {
     const expiryDiff = getEarliestResetTime(a) - getEarliestResetTime(b);
     if (expiryDiff !== 0) return expiryDiff;
+    const rankDiff = getConnectionTrackerRank(a) - getConnectionTrackerRank(b);
+    if (rankDiff !== 0) return rankDiff;
     return (
       (a.provider || "").localeCompare(b.provider || "") ||
       (getConnectionLabel(a) || "").localeCompare(getConnectionLabel(b) || "")

@@ -35,6 +35,8 @@ const CHUNK = Number(process.env.I18N_CHUNK || 40);
 const CONCURRENCY = Math.max(1, Number(process.env.I18N_CONCURRENCY || 3));
 const TIMEOUT_MS = Number(process.env.I18N_TIMEOUT_MS || 180000);
 const MAX_ATTEMPTS = Math.max(1, Number(process.env.I18N_ATTEMPTS || 4));
+// Chunks with at most this many missing entries get a per-key retry pass.
+const SALVAGE_MAX = Number(process.env.I18N_SALVAGE_MAX || 15);
 
 const LOCALE_LANGUAGE = {
   vi: "Vietnamese",
@@ -109,6 +111,7 @@ function writeDict(locale, dict) {
 /** Keys that still need a value: absent, empty, or byte-identical to English. */
 function pendingKeys(dict) {
   return canonical.filter((k) => {
+    if (FIXED_LABELS.has(k)) return false;
     const v = dict[k];
     return typeof v !== "string" || v.trim() === "" || v === k;
   });
@@ -132,23 +135,55 @@ function samePlaceholders(source, translated) {
   return true;
 }
 
-function buildPrompt(language, keys) {
+/**
+ * Prompt for a whole chunk.
+ *
+ * `strict` exists because the cheap models happily echo the English back when a
+ * string "looks like" a product name, which makes the job report `added=N` while
+ * the audit still sees every key as untranslated. In strict mode copying the
+ * source is explicitly an error.
+ */
+function buildPrompt(language, keys, strict = false) {
   const numbered = keys.map((k, i) => `${i + 1}. ${k}`).join("\n");
+  const echoRule = strict
+    ? `- Returning the English text unchanged is a FAILURE. Every entry must be written in ${language} script. Only per-word technical tokens (MCP, API, URL, JSON, OAuth, CLI, SDK, ID, HTTP) and product names (9Router, Jev Router) may stay in Latin script; the surrounding words must still be translated.`
+    : `- Emit one entry for every number listed. Never skip an entry.`;
   return `You are a UI localizer for a developer dashboard (an OpenAI-compatible LLM router: providers, usage stats, combos, MCP hub, skills).
 
 Translate each numbered UI string into ${language}.
 
 Rules:
-- Output ONLY a JSON object mapping the EXACT original English string -> translation. No prose, no markdown fences.
+- Output ONLY a JSON object whose keys are the string NUMBERS and whose values are the translations, e.g. {"1":"...","2":"..."}.
+${echoRule}
 - Keep every {placeholder} token exactly as-is, including {count, plural, ...} blocks.
-- Keep product names, model names, provider names, HTTP terms, file paths, keyboard shortcuts and code identifiers untranslated (e.g. "9Router", "Codex", "MCP", "API Key" -> localize only the word for "key" if natural).
+- Keep product names, model names, provider names, HTTP terms, file paths, keyboard shortcuts and code identifiers untranslated (9Router, Codex, MCP, MCP Hub, Jev Router, API, URL, JSON, OAuth, CLI, SDK, IDE, Tailwind, React, Next.js).
+- "Skills Hub", "Claude Code", "Cursor / pi", "Hermes", "Playwright MCP", "Exa Web Search", "Redis", "Cache-Control: no-cache", "Vision", "Ultra" are fixed product/technical labels: keep them exactly as written.
 - Keep leading/trailing punctuation and capitalization style natural for the target language.
-- Keep it short — these are buttons, labels, table headers, tooltips.
-- If a string is a pure identifier, URL, or symbol with no prose, return it unchanged.
+- Keep it short - these are buttons, labels, table headers, tooltips.
+- No prose, no markdown fences.
 
 Strings:
 ${numbered}`;
 }
+
+/**
+ * Fixed labels that are the same token in every locale. Translating them would
+ * make them unrecognizable (they name a vendor product, an HTTP header or a
+ * mode the user also sees in docs/URLs). Mirrored in extract.mjs so the audit
+ * stops counting them as untranslated work.
+ */
+export const FIXED_LABELS = new Set([
+  "Skills Hub",
+  "Claude Code",
+  "Cursor / pi",
+  "Hermes",
+  "Playwright MCP",
+  "Exa Web Search",
+  "Redis",
+  "Cache-Control: no-cache",
+  "Vision",
+  "Ultra",
+]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -158,7 +193,15 @@ async function callProxy(prompt, model) {
   try {
     const res = await fetch(`${PROXY_URL}/v1/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        // Never let the proxy's semantic response cache answer a translation
+        // request: prompt bodies differ only by the target language, so a
+        // sister-locale entry gets returned (this corrupted whole dictionaries
+        // for ar/ru/etc. — see specs/010-i18n-full-implementation/research.md).
+        "cache-control": "no-cache",
+        "x-9router-cache-bypass": "1",
+      },
       body: JSON.stringify({
         model,
         temperature: 0,
@@ -221,8 +264,18 @@ function parseJsonObject(raw) {
 
 const stats = { added: 0, rejected: 0, failedChunks: 0 };
 
-async function translateChunk(language, keys) {
-  const raw = await callWithRetry(buildPrompt(language, keys));
+/** Keys that still need a value: absent, empty, or byte-identical to English. */
+function needsValue(dict, key) {
+  const v = dict[key];
+  return typeof v !== "string" || v.trim() === "" || v === key;
+}
+
+/**
+ * Translates one chunk, mapping responses back by list index so a model that
+ * reorders, re-words or drops a key can never corrupt another entry.
+ */
+async function translateChunk(language, keys, strict = false) {
+  const raw = await callWithRetry(buildPrompt(language, keys, strict));
   const parsed = parseJsonObject(raw);
   if (!parsed) {
     stats.failedChunks += 1;
@@ -230,20 +283,36 @@ async function translateChunk(language, keys) {
     return {};
   }
   const accepted = {};
-  for (const key of keys) {
-    const value = parsed[key];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const value = parsed[String(i + 1)] ?? parsed[key];
     if (typeof value !== "string" || !value.trim()) {
       stats.rejected += 1;
       continue;
     }
     if (!samePlaceholders(key, value)) {
       stats.rejected += 1;
-      console.warn(`  ! placeholder mismatch, kept English: ${JSON.stringify(key).slice(0, 80)}`);
+      continue;
+    }
+    // Echoing the English back is not a translation; let the salvage pass retry
+    // it with the strict prompt instead of writing a no-op entry.
+    if (value.trim() === key && !FIXED_LABELS.has(key)) {
+      stats.rejected += 1;
       continue;
     }
     accepted[key] = value.trim();
   }
   return accepted;
+}
+
+/** Last resort: one request per key, with the strict prompt. */
+async function translateOne(language, key) {
+  try {
+    const accepted = await translateChunk(language, [key], true);
+    return accepted[key] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function chunk(list, size) {
@@ -278,11 +347,29 @@ async function processLocale(locale) {
       const keys = chunks[myIndex];
       process.stdout.write(`  chunk ${myIndex + 1}/${chunks.length} (${keys.length} keys) ... `);
       try {
-        const accepted = await translateChunk(language, keys);
-        const count = Object.keys(accepted).length;
+        let accepted = await translateChunk(language, keys);
+        let count = Object.keys(accepted).length;
+        let leftover = keys.filter((k) => !(k in accepted));
+        if (leftover.length) {
+          // One strict retry for the whole chunk before falling back to per-key
+          // requests: echoing models usually fix every entry at once.
+          const retry = await translateChunk(language, leftover, true);
+          Object.assign(accepted, retry);
+          count = Object.keys(accepted).length;
+          leftover = keys.filter((k) => !(k in accepted));
+        }
+        if (leftover.length && leftover.length <= SALVAGE_MAX) {
+          const salvaged = await Promise.all(leftover.map((k) => translateOne(language, k)));
+          leftover.forEach((k, i) => {
+            if (salvaged[i]) {
+              accepted[k] = salvaged[i];
+              count += 1;
+            }
+          });
+        }
         for (const [k, v] of Object.entries(accepted)) {
           // Re-check right before writing: another worker may own an overlapping key.
-          if (!(k in dict) || dict[k] === k || !String(dict[k] ?? "").trim()) dict[k] = v;
+          if (needsValue(dict, k)) dict[k] = v;
         }
         stats.added += count;
         writeDict(locale, dict);

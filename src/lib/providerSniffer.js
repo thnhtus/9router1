@@ -406,14 +406,19 @@ export async function checkFreeUsable(candidate, opts = {}) {
 }
 
 /**
- * Install gate: an authoritative judge "yes" with confidence >= 0.6.
- * `jev:` is the primary, `judge:` is a backup judge — both qualify once a judge passes;
- * a plain heuristic "yes" (every judge down) never passes and needs force.
+ * Install gate: an authoritative judge "yes" with confidence >= 0.6, or a manual
+ * evidence-backed audit that found a real recurring free tier.
+ * `jev:` is the primary, `judge:` is a backup judge — both qualify once a judge passes.
+ * `audit:manual` qualifies only with freeTier === "free" (a human/agent quoted the
+ * pricing page), and its evidence is kept on the record for review in the UI.
+ * A plain heuristic "yes" (every judge down) never passes and needs force.
  */
 export const passesFreeGate = (p) => {
   const fc = p?.freeCheck;
   const src = String(fc?.source || "");
-  return fc?.freeUsable === "yes" && (src.startsWith("jev:") || src.startsWith("judge:")) && typeof fc.confidence === "number" && fc.confidence >= 0.6;
+  if (fc?.freeUsable !== "yes") return false;
+  if (src === "audit:manual") return fc.freeTier === "free";
+  return (src.startsWith("jev:") || src.startsWith("judge:")) && typeof fc.confidence === "number" && fc.confidence >= 0.6;
 };
 
 /**
