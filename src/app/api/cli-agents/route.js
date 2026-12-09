@@ -19,6 +19,7 @@ const BUILTIN_AGENTS = [
   { id: "open-interpreter", name: "Open Interpreter", bin: "interpreter", versionArg: ["--version"], protocol: "stdio" },
   { id: "warp", name: "Warp", bin: null, versionArg: [], protocol: "gui" },
   { id: "openclaw", name: "OpenClaw", bin: "openclaw", versionArg: ["--version"], protocol: "stdio" },
+  { id: "pi", name: "Pi Coding Agent", bin: "pi", versionArg: ["--version"], protocol: "stdio" },
 ];
 
 function which(bin) {

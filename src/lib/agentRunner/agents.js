@@ -78,6 +78,23 @@ export const AGENT_RUNNERS = {
     },
     buildArgs: (prompt) => ["run", "-t", String(prompt)],
   },
+  pi: {
+    bin: "pi",
+    mode: "auto",
+    capabilities: {
+      softInterrupt: false,
+      sessionResume: false,
+      postureEnforcement: "native",
+    },
+    buildArgs: (prompt, { level = "full" } = {}) => [
+      "-p",
+      "--mode",
+      "text",
+      ...(level === "advise-only" ? ["--tools", "read"] : []),
+      "--",
+      ...arg(prompt),
+    ],
+  },
 };
 
 export function isSupportedAgent(provider) {

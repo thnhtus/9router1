@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button, Input, Badge, Toggle, Modal } from "@/shared/components";
+import AgentWorkflowsSection from "./AgentWorkflowsSection";
 
 const ACTIVE = new Set(["queued", "running", "soft_interrupting"]);
 
@@ -716,6 +717,8 @@ export default function CLIAgentsClient() {
           </table>
         </div>
       </Card>
+
+      <AgentWorkflowsSection />
 
       <Modal
         isOpen={!!autoModal}

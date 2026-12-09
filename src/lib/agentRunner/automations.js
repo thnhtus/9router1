@@ -1,5 +1,7 @@
 import { listAutomations, setLastFiredAt } from "../db/repos/agentAutomationsRepo.js";
+import { listWorkflows, setWorkflowLastFiredAt } from "../db/repos/agentWorkflowsRepo.js";
 import { startAgentRun } from "./runner.js";
+import { startWorkflowRun } from "./workflowRunner.js";
 
 export const AUTOMATION_TRIGGERS = ["webhook", "combo-fail", "task-done", "delegation-alert"];
 
@@ -36,5 +38,23 @@ export async function fireAgentAutomation(triggerType, payload = {}) {
       results.push({ id: auto.id, name: auto.name, fired: false, reason: err.message });
     }
   }
+
+  const workflows = await listWorkflows();
+  for (const wf of workflows) {
+    if (!wf.enabled || wf.triggerType !== triggerType) continue;
+    const cooldownMs = wf.cooldownSeconds * 1000;
+    if (wf.lastFiredAt && cooldownMs > 0 && Date.now() - Date.parse(wf.lastFiredAt) < cooldownMs) {
+      results.push({ id: wf.id, name: wf.name, kind: "workflow", fired: false, reason: "cooldown" });
+      continue;
+    }
+    try {
+      const wfRun = await startWorkflowRun(wf.id, { input: payload, triggerType });
+      await setWorkflowLastFiredAt(wf.id, new Date().toISOString());
+      results.push({ id: wf.id, name: wf.name, kind: "workflow", fired: true, workflowRunId: wfRun.id });
+    } catch (err) {
+      results.push({ id: wf.id, name: wf.name, kind: "workflow", fired: false, reason: err.message });
+    }
+  }
+
   return results;
 }
