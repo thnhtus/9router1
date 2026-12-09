@@ -27,7 +27,6 @@ export default {
       scope: "all",
     },
     quirks: {
-      forceAutoToolChoiceModels: ["muse-spark-1.3-contributor-free"],
       // The free lane's MiMo route (OpenRouter-backed) streams thinking as
       // `reasoning` + `reasoning_details[]`, not reasoning_content. stream.js lifts
       // the alias into reasoning_content for OpenAI-shaped clients; every other
@@ -35,11 +34,24 @@ export default {
       reasoningAliasFields: true,
     },
   },
+  // Mirrors the free-tier half of https://opencode.ai/zen/v1/models (checked
+  // 2026-12-09): every listed id is served by the no-auth lane, and the ones that
+  // report a non-chat `recommended_api` carry the matching targetFormat. Retired
+  // ids (muse-spark-1.2/1.3-contributor-free, union-alpha) answer 400 "Model is
+  // unavailable" and must not be declared here.
   models: [
     // Endpoint formats differ per model, so declare non-chat models explicitly.
-    { id: "muse-spark-1.2-contributor-free", name: "Muse Spark 1.2 Contributor Free", targetFormat: "openai-responses" },
-    { id: "muse-spark-1.3-contributor-free", name: "Muse Spark 1.3 Contributor Free", targetFormat: "openai-responses" },
-    { id: "union-alpha", name: "Union Alpha Free", targetFormat: "claude" },
+    { id: "big-pickle", name: "Big Pickle" },
+    { id: "mimo-v2.6-flash-free", name: "MiMo V2.6 Flash Free" },
+    { id: "deepseek-v4.1-flash-free", name: "DeepSeek V4.1 Flash Free" },
+    { id: "iceman-free", name: "Iceman Free" },
+    { id: "flint-40b-free", name: "Flint 40B Free" },
+    { id: "nemotron-3.5-super-vl-free", name: "Nemotron 3.5 Super VL Free" },
+    { id: "nemotron-3.5-lightning-free", name: "Nemotron 3.5 Lightning Free" },
+    { id: "hy4-flash-free", name: "Hy4 Flash Free" },
+    { id: "seaglass-alpha-free", name: "Seaglass Alpha Free" },
+    { id: "subq-savant-1.4-free", name: "SubQ Savant 1.4 Free", targetFormat: "openai-responses" },
+    { id: "muse-ember-1.1-free", name: "Muse Ember 1.1 Free", targetFormat: "openai-responses" },
     { id: "jev-1.13-free", name: "Jev 1.13 Free", kind: "systemone" },
   ],
   serviceKinds: ["llm", "systemone"],

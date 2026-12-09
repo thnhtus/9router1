@@ -32,11 +32,13 @@ function hasValidOpencodeVersion(ua) {
   return !!m && parseInt(m[1], 10) >= 2;
 }
 // Models served by /inference/v1/responses; every other model stays on /chat/completions.
+// Mirrors the `targetFormat: "openai-responses"` entries in the registry (checked
+// 2026-12-09 against `recommended_api` in https://opencode.ai/zen/v1/models).
+// isMuseSparkModel() still keeps future/passthrough Muse Spark ids on the same lane.
 const RESPONSES_MODELS = new Set([
-  "muse-spark-1.2-contributor-free",
-  "muse-spark-1.3-contributor-free",
+  "subq-savant-1.4-free",
+  "muse-ember-1.1-free",
 ]);
-const MESSAGES_MODELS = new Set(["union-alpha"]);
 
 let lastTimestamp = 0;
 let counter = 0;
@@ -211,10 +213,6 @@ function baseModelId(model) {
 function isResponsesModel(model) {
   const base = baseModelId(model);
   return RESPONSES_MODELS.has(base) || isMuseSparkModel(base);
-}
-
-function isMessagesModel(model) {
-  return MESSAGES_MODELS.has(baseModelId(model));
 }
 
 function resolveOpencodeSession(body, credentials, providerSessionId, clientTool) {
@@ -397,7 +395,7 @@ export class OpenCodeExecutor extends BaseExecutor {
       applyFingerprintTools(body, true);
     } else if (body && typeof body === "object") {
       dropAdaptiveReasoningEffort(body);
-      applyFingerprintTools(body, false, { claude: isMessagesModel(model || body?.model) });
+      applyFingerprintTools(body, false);
     }
     return injectReasoningContent({ provider: this.provider, model, body });
   }
@@ -421,11 +419,11 @@ export class OpenCodeExecutor extends BaseExecutor {
   }
 
   // Free tier moved from /zen/v1 to /inference/v1 (OpenCode v2); /zen/v1 now
-  // answers every free request with 403 FreeTierError.
+  // answers every free request with 403 FreeTierError. The free lane has no
+  // /messages model since union-alpha was retired, so only two lanes remain.
   buildUrl(model) {
     const base = this.config.baseUrl;
     if (isResponsesModel(model)) return `${base}/inference/v1/responses`;
-    if (isMessagesModel(model)) return `${base}/inference/v1/messages`;
     return `${base}/inference/v1/chat/completions`;
   }
 
