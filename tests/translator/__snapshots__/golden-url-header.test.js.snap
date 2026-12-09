@@ -2315,12 +2315,12 @@ exports[`GOLDEN buildHeaders (default executor providers) > vertex-ai-express �
 {
   "apiKey": {
     "Accept": "text/event-stream",
-    "Authorization": "Bearer <TOK>",
     "Content-Type": "application/json",
+    "x-goog-api-key": "<CRED>",
   },
   "nonStream": {
-    "Authorization": "Bearer <TOK>",
     "Content-Type": "application/json",
+    "x-goog-api-key": "<CRED>",
   },
   "oauth": {
     "Accept": "text/event-stream",
@@ -5678,8 +5678,8 @@ exports[`GOLDEN buildUrl (default executor providers) > vercel-ai-gateway → ur
 
 exports[`GOLDEN buildUrl (default executor providers) > vertex-ai-express → url (stream + non-stream) 1`] = `
 {
-  "nonStream": "https://aiplatform.googleapis.com/v1/publishers/google/models/MODEL_ID:generateContent/chat/completions",
-  "stream": "https://aiplatform.googleapis.com/v1/publishers/google/models/MODEL_ID:generateContent/chat/completions",
+  "nonStream": "https://aiplatform.googleapis.com/v1/publishers/google/models/test-model:generateContent",
+  "stream": "https://aiplatform.googleapis.com/v1/publishers/google/models/test-model:streamGenerateContent?alt=sse",
 }
 `;
 
