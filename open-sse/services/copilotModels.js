@@ -16,6 +16,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { GITHUB_COPILOT } from "../config/appConstants.js";
 import { refreshCopilotToken } from "./tokenRefresh.js";
 import { probeCopilotModels } from "./copilotProbe.js";
+import { registerPromptLimit } from "./contextLimitPrecheck.js";
 
 const MODELS_URL = "https://api.githubcopilot.com/models";
 const FETCH_TIMEOUT_MS = 10_000;
@@ -94,6 +95,10 @@ export function expandCatalog(raw) {
     const id = m.id;
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const maxPromptTokens = m.capabilities?.limits?.max_prompt_tokens;
+    if (Number.isFinite(maxPromptTokens) && maxPromptTokens > 0) {
+      registerPromptLimit("github", id, maxPromptTokens, "catalog");
+    }
     models.push({
       id,
       name: m.name || id,

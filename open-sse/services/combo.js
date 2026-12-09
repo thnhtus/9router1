@@ -8,6 +8,7 @@ import { unavailableResponse } from "../utils/error.js";
 import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
+import { applyContextLimitPrecheck, learnPromptLimitFromError } from "./contextLimitPrecheck.js";
 import { startComboTrace } from "./comboTrace.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
@@ -945,6 +946,21 @@ export async function handleComboChat({
   const extra = health && rawExtra.length > 1 ? benchOrdered(rawExtra, comboName) : rawExtra;
   if (extra.length) rotatedModels = [...rotatedModels, ...extra];
 
+  // Context-limit pre-check: skip models whose prompt limit is clearly exceeded and
+  // demote borderline candidates so small-context models stay in combos for small prompts.
+  const precheck = applyContextLimitPrecheck(rotatedModels, body);
+  if (precheck.skipped.length > 0 || precheck.demoted.length > 0) {
+    const skippedSummary = precheck.skipped.map((s) => `${s.model}(<=${s.limit})`).join(", ");
+    const demotedSummary = precheck.demoted.map((d) => `${d.model}(<=${d.limit})`).join(", ");
+    log.info(
+      "COMBO",
+      `context pre-check (~${precheck.estimatedTokens} tokens):` +
+        (skippedSummary ? ` skipped [${skippedSummary}]` : "") +
+        (demotedSummary ? ` demoted [${demotedSummary}]` : "")
+    );
+    rotatedModels = precheck.orderedModels;
+  }
+
   let lastError = null;
   let refusedProvider = null;
   let earliestRetryAfter = null;
@@ -1156,8 +1172,15 @@ export async function handleComboChat({
       }
 
       // Check if should fallback to next model
-      const { provider } = parseModel(modelStr);
-      const { shouldFallback, cooldownMs, requestScoped, kind, deprecated } = checkFallbackError(upstreamStatus || result.status, errorText, 0, provider);
+      const { provider, model: parsedModelName } = parseModel(modelStr);
+      const effectiveStatus = upstreamStatus || result.status;
+      if (effectiveStatus === 400) {
+        const learnedLimit = learnPromptLimitFromError(provider, parsedModelName, errorText);
+        if (learnedLimit) {
+          log.info("COMBO", `Learned prompt limit ${learnedLimit} for ${provider}/${parsedModelName} from 400 error`);
+        }
+      }
+      const { shouldFallback, cooldownMs, requestScoped, kind, deprecated } = checkFallbackError(effectiveStatus, errorText, 0, provider);
       // Ponytail note: `kind` is intentionally used to avoid dropping members on
       // rotatable failures (auth quench, quota exhaustion, transient network).
       // Only a genuine "model gone" (kind="model") counts as a permanent death,
