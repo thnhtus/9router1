@@ -22,7 +22,7 @@ import { recordAndEmitDelegationRedFlags, recordScanIntervention } from "open-ss
 import { runWithModelAgentTrace, runInChatTrace, beginChatAutoTrack, isModelAgentRunRequest, getModelAgentTrace, attachRunDelegationMeta } from "@/lib/modelAgent/requestTrace.js";
 import { isWorkflowModel, handleWorkflowChat, triggerChatMessageWorkflows } from "../services/chatWorkflow.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
-import { handleComboChat, handleFusionChat, handleOrchestrateChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
+import { handleComboChat, handleFusionChat, handleOrchestrateChat, handlePlanExecuteChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
@@ -338,12 +338,16 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
     const augmentedModels = allModels.filter((m) => !fallbackPool.includes(m));
     const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m) && capModels.includes(m));
 
-    if (comboStrategy === "fusion" || comboStrategy === "orchestrate") {
+    if (comboStrategy === "fusion" || comboStrategy === "orchestrate" || comboStrategy === "plan-execute") {
       log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy})`);
       const orchestrating = comboStrategy === "orchestrate";
       // Ranking-driven assignment is optional: a null bundle keeps today's planner/round-robin path.
       const ranker = orchestrating ? await buildOrchestrateAssigner(comboModels) : null;
-      const multi = comboStrategy === "fusion" ? handleFusionChat : handleOrchestrateChat;
+      const multi = comboStrategy === "fusion"
+        ? handleFusionChat
+        : comboStrategy === "orchestrate"
+          ? handleOrchestrateChat
+          : handlePlanExecuteChat;
       return multi({
         body,
         models: comboModels,
@@ -543,11 +547,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
       const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
       const nestedSessionId = nestedSession?.sessionId || null;
-      if (comboStrategy === "fusion" || comboStrategy === "orchestrate") {
+      if (comboStrategy === "fusion" || comboStrategy === "orchestrate" || comboStrategy === "plan-execute") {
         log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy})`);
         const orchestrating = comboStrategy === "orchestrate";
         const ranker = orchestrating ? await buildOrchestrateAssigner(comboModels) : null;
-        const multi = comboStrategy === "fusion" ? handleFusionChat : handleOrchestrateChat;
+        const multi = comboStrategy === "fusion"
+          ? handleFusionChat
+          : comboStrategy === "orchestrate"
+            ? handleOrchestrateChat
+            : handlePlanExecuteChat;
         return multi({
           body,
           models: comboModels,

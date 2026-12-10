@@ -55,6 +55,7 @@ const STRATEGY_OPTIONS = [
   { value: "smart", label: "Smart Router - System One" },
   { value: "fusion", label: "Fusion - panel + judge" },
   { value: "orchestrate", label: "Orchestrate - planner + workers" },
+  { value: "plan-execute", label: "Plan & Execute - brain plans, worker executes" },
 ];
 
 // Mirrors ORCHESTRATE_DEFAULTS in open-sse/services/combo.js:1501 (placeholders = "server default").
@@ -720,8 +721,10 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
   const dropFails = Number.isInteger(strategy.dropFails) ? strategy.dropFails : 5;
   const judge = strategy.judgeModel || "";
   const routerModel = strategy.routerModel || "";
-  const isFusion = current === "fusion" || current === "orchestrate";
+  const isPlanExecute = current === "plan-execute";
+  const isFusion = current === "fusion" || current === "orchestrate" || isPlanExecute;
   const isOrchestrate = current === "orchestrate";
+  const isPlannerBased = isOrchestrate || isPlanExecute;
   const isSmart = current === "smart";
   const tuning = strategy.orchestrateTuning || {};
   const tuningCount = Object.keys(ORCHESTRATE_DEFAULTS).filter((k) => tuning[k] != null).length;
@@ -821,15 +824,15 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
             {/* Fusion: judge picker (Auto = first model) */}
             {isFusion && (
               <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">{isOrchestrate ? "Planner" : "Judge"}</span>
+                <span className="text-xs font-medium text-muted-foreground">{isPlannerBased ? "Planner" : "Judge"}</span>
                 <button
                   onClick={() => setShowJudgeSelect(true)}
                   className="inline-flex max-w-full items-center gap-1 rounded border border-dashed border-primary/40 px-1.5 py-0.5 text-xs text-primary hover:border-primary hover:bg-primary/5 transition-colors"
-                  title={isOrchestrate ? "Pick the model that plans and synthesizes subtasks" : "Pick the model that fuses panel answers"}
+                  title={isPlanExecute ? "Pick the brain/planner model that thinks and plans before worker executes" : isOrchestrate ? "Pick the model that plans and synthesizes subtasks" : "Pick the model that fuses panel answers"}
                 >
                   <span className="material-symbols-outlined text-[14px]">gavel</span>
                   <span className="truncate">
-                    {judge || `Auto — ${isOrchestrate ? (autoPlanner || "first model") : (combo.models[0] || "first model")}`}
+                    {judge || `Auto — ${isPlanExecute ? (combo.models.includes("brain") ? "brain" : combo.models[0] || "first model") : isOrchestrate ? (autoPlanner || "first model") : (combo.models[0] || "first model")}`}
                   </span>
                 </button>
                 {isOrchestrate && !judge && (
@@ -846,7 +849,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
                   <button
                     onClick={() => onSetStrategy({ judgeModel: "" })}
                     className="p-0.5 rounded text-muted-foreground hover:text-red-500 hover:bg-red-500/10 transition-colors"
-                    title={isOrchestrate ? "Reset planner to Auto" : "Reset judge to Auto"}
+                    title={isPlannerBased ? "Reset planner to Auto" : "Reset judge to Auto"}
                   >
                     <span className="material-symbols-outlined text-[13px]">close</span>
                   </button>

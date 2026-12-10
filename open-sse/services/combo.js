@@ -1926,6 +1926,144 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   return handleSingleModel(appendUserTurn(body, buildSynthesisPrompt(results)), planner);
 }
 
+function buildBrainPlanPrompt() {
+  return [
+    "You are the BRAIN (architect & planner). Think carefully about the user's latest request and produce a clear, concise, actionable execution plan for a worker model to carry out.",
+    "Include:",
+    "1. Goal, key constraints, and edge cases to watch out for",
+    "2. Concrete step-by-step execution plan",
+    "3. Verification / acceptance criteria",
+    "Do NOT execute tools or write the final user-facing answer. Output ONLY the plan.",
+  ].join("\n");
+}
+
+function buildWorkerExecutionPrompt(planText) {
+  return [
+    "[EXECUTION PLAN FROM BRAIN]",
+    "Follow this plan carefully to fulfill the user's request. Do not mention this internal plan or \"brain\" to the user unless helpful.",
+    "",
+    planText,
+  ].join("\n");
+}
+
+/**
+ * Handle a plan-execute combo: a brain/planner model thinks and produces an execution
+ * plan first, then a worker model executes the request with that plan in context.
+ *
+ * Planning runs non-streaming and tool-free on fresh user turns only; tool-result
+ * continuation turns go straight to the worker so agent loops are not re-planned
+ * on every step. The worker call preserves the client's original stream flag + tools.
+ * If planning fails or returns empty, execution falls back to the worker directly.
+ *
+ * @param {Object} options
+ * @param {Object} options.body - Request body (client format)
+ * @param {string[]} options.models - Combo member models (e.g. ["worker", "council", "brain"])
+ * @param {Function} options.handleSingleModel - (body, modelStr, isPanel) => Promise<Response>
+ * @param {Object} options.log - Logger
+ * @param {string} [options.comboName] - Combo name (logging/health)
+ * @param {string} [options.plannerModel] - Explicit planner model; defaults to "brain" if present, else models[0]
+ * @param {Object} [options.tuning] - Optional { plannerTimeoutMs }
+ * @returns {Promise<Response>}
+ */
+export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS }) {
+  const members = Array.isArray(models) ? models.filter(Boolean) : [];
+  const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
+  const planner = explicitPlanner || (members.includes("brain") ? "brain" : members[0]);
+  if (!planner) {
+    return new Response(
+      JSON.stringify({ error: { message: "Plan & Execute combo has no models" } }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  const nonPlanner = members.filter((m) => m !== planner);
+  const workers = nonPlanner.length > 0 ? nonPlanner : [planner];
+  // Prefer the "worker" member first when present so combos like ["worker", "council", "brain"] route to worker.
+  const workerOrder = workers.includes("worker")
+    ? ["worker", ...workers.filter((w) => w !== "worker")]
+    : workers;
+
+  const callWorkers = async (workerBody, trace = null, traceIdx = 1) => {
+    let lastRes = null;
+    for (const w of workerOrder) {
+      if (trace) trace.trying(traceIdx, w);
+      const res = trace
+        ? await trace.run(traceIdx, () => handleSingleModel(workerBody, w, false))
+        : await handleSingleModel(workerBody, w, false);
+      if (res?.ok) {
+        markPanel(comboName, w, true, 200, dropFails);
+        if (trace) trace.answered(traceIdx, true);
+        return res;
+      }
+      const code = res?.status ?? 500;
+      const { text, upstreamStatus } = res ? await errInfo(res) : { text: "", upstreamStatus: null };
+      markPanel(comboName, w, false, code, dropFails, text, upstreamStatus);
+      if (trace) trace.failed(traceIdx, code, text || undefined);
+      log?.warn?.("PLAN-EXECUTE", `Worker ${w} failed (${code}), trying next`, { comboName });
+      lastRes = res;
+    }
+    return lastRes || new Response(
+      JSON.stringify({ error: { message: "All workers failed" } }),
+      { status: 502, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  // Continuation / tool-result turns of an agent loop go straight to the worker.
+  if (!isFreshUserTurn(body)) {
+    log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" | continuation turn → worker=${workerOrder[0]}`);
+    return callWorkers(body);
+  }
+
+  const plannerTimeoutMs = Number(tuning?.plannerTimeoutMs) > 0
+    ? Number(tuning.plannerTimeoutMs)
+    : ORCHESTRATE_DEFAULTS.plannerTimeoutMs;
+
+  const { tools, tool_choice, stream_options, ...rest } = body;
+  const base = { ...rest, stream: false };
+  if (Array.isArray(base.messages)) base.messages = flattenToolHistory(base.messages);
+  else if (Array.isArray(base.input)) base.input = flattenToolHistory(base.input);
+
+  const trace = startComboTrace(comboName, "plan-execute", [planner, workerOrder[0]]);
+  trace.trying(0, planner);
+
+  let planText = "";
+  const planRes = await withTimeout(
+    trace.run(0, () => handleSingleModel(appendUserTurn(base, buildBrainPlanPrompt()), planner, true)),
+    plannerTimeoutMs
+  );
+
+  if (planRes?.ok) {
+    markPanel(comboName, planner, true, 200, dropFails);
+    const json = await planRes.clone().json().catch(() => null);
+    planText = (extractPanelText(json) || "").trim();
+    if (planText) {
+      trace.answered(0, true);
+    } else {
+      trace.failed(0, 200, "empty plan");
+    }
+  } else {
+    const code = planRes?.__timeout ? 504 : planRes?.status ?? 500;
+    const { text, upstreamStatus } = planRes?.__timeout || planRes?.__error
+      ? { text: "", upstreamStatus: null }
+      : await errInfo(planRes);
+    markPanel(comboName, planner, false, code, dropFails, text, upstreamStatus);
+    trace.failed(0, code, planRes?.__timeout ? "timeout" : (planRes?.__error?.message || text || undefined));
+    log?.warn?.("PLAN-EXECUTE", `Combo "${comboName}" | brain=${planner} failed (${code}), falling back to worker=${workerOrder[0]}`);
+  }
+
+  const workerBody = planText
+    ? appendUserTurn(body, buildWorkerExecutionPrompt(planText))
+    : body;
+
+  if (planText) {
+    log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" | brain=${planner} planned (${planText.length} chars) → worker=${workerOrder[0]}`);
+  }
+
+  const finalRes = await callWorkers(workerBody, trace, 1);
+  trace.end(finalRes?.ok ? "answered" : "failed");
+  return finalRes;
+}
+
 export {
   getStickyComboModel,
   setStickyComboModel,

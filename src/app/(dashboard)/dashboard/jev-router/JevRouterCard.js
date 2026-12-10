@@ -58,8 +58,8 @@ export default function JevRouterCard() {
 
   const isJev = (name) => state?.strategies[name]?.fallbackStrategy === "smart";
 
-  // fusion/orchestrate combos run several models on purpose; Jev must not flatten them to one pick.
-  const isMulti = (name) => ["fusion", "orchestrate"].includes(state?.strategies[name]?.fallbackStrategy);
+  // fusion/orchestrate/plan-execute combos run several models on purpose; Jev must not flatten them to one pick.
+  const isMulti = (name) => ["fusion", "orchestrate", "plan-execute"].includes(state?.strategies[name]?.fallbackStrategy);
 
   const toggle = (name, on) => {
     if (isMulti(name)) return;
