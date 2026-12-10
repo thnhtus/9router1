@@ -8,6 +8,7 @@ import {
   getServerLogs,
   getServerRuntime,
 } from "@/lib/mcp/hubManager.js";
+import { probeServerConnection } from "@/lib/mcp/serverProbe.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +40,17 @@ export async function POST(request, { params }) {
     }
     if (action === "logs") {
       return NextResponse.json({ ok: true, logs: getServerLogs(id), runtime: getServerRuntime(id) });
+    }
+    if (action === "test") {
+      // Connection test: real handshake + tool listing. Never throws for an
+      // unreachable server — the probe result is the payload the UI renders.
+      const probe = await probeServerConnection(id);
+      return NextResponse.json({
+        ...probe,
+        serverId: id,
+        testedAt: new Date().toISOString(),
+        runtime: getServerRuntime(id),
+      });
     }
 
     return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
