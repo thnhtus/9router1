@@ -13,6 +13,7 @@ import { startComboTrace } from "./comboTrace.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
 import { continueOnLength, continueJsonOnLength } from "./lengthContinuation.js";
+import { SKIP_RESPONSE_CACHE } from "./responseCache.js";
 import {
   getStickyComboModel,
   setStickyComboModel,
@@ -1302,12 +1303,23 @@ function extractPanelText(json) {
     const msg = choice.message ?? choice.delta ?? {};
     const t = extractTextContent(msg.content);
     if (t.trim()) return sanitizePanelText(t);
+    const reasoning = typeof msg.reasoning_content === "string"
+      ? msg.reasoning_content
+      : (typeof msg.reasoning === "string" ? msg.reasoning : "");
+    if (reasoning.trim()) return sanitizePanelText(reasoning);
     if (typeof choice.text === "string" && choice.text.trim()) return sanitizePanelText(choice.text);
   }
 
   // Claude messages (text blocks share OpenAI's {type:"text"} shape)
   const claudeText = extractTextContent(json.content);
   if (claudeText.trim()) return sanitizePanelText(claudeText);
+  if (Array.isArray(json.content)) {
+    const thinkingText = json.content
+      .filter((b) => b && (b.type === "thinking" || b.type === "redacted_thinking") && typeof b.thinking === "string")
+      .map((b) => b.thinking)
+      .join("\n");
+    if (thinkingText.trim()) return sanitizePanelText(thinkingText);
+  }
 
   // Gemini (parts carry .text without a type discriminator)
   const parts = json.candidates?.[0]?.content?.parts;
@@ -2027,8 +2039,9 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   trace.trying(0, planner);
 
   let planText = "";
+  const planBody = { ...appendUserTurn(base, buildBrainPlanPrompt()), [SKIP_RESPONSE_CACHE]: true };
   const planRes = await withTimeout(
-    trace.run(0, () => handleSingleModel(appendUserTurn(base, buildBrainPlanPrompt()), planner, true)),
+    trace.run(0, () => handleSingleModel(planBody, planner, true)),
     plannerTimeoutMs
   );
 
@@ -2052,7 +2065,7 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   }
 
   const workerBody = planText
-    ? appendUserTurn(body, buildWorkerExecutionPrompt(planText))
+    ? { ...appendUserTurn(body, buildWorkerExecutionPrompt(planText)), [SKIP_RESPONSE_CACHE]: true }
     : body;
 
   if (planText) {

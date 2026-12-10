@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { handlePlanExecuteChat } from "../../open-sse/services/combo.js";
+import { SKIP_RESPONSE_CACHE, shouldBypassResponseCache } from "../../open-sse/services/responseCache.js";
 
 const log = { info: () => {}, warn: () => {}, debug: () => {} };
 
@@ -144,5 +145,35 @@ describe("plan-execute combo", () => {
     });
 
     expect(calls).toEqual(["p/custom-brain", "p/w1"]);
+  });
+
+  it("extracts reasoning_content when brain returns empty content and marks bodies to bypass response cache", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push({ body, model });
+      if (model === "brain") {
+        const json = { choices: [{ message: { role: "assistant", content: "", reasoning_content: "Step 1: check config\nStep 2: patch" } }] };
+        const make = () => ({ ok: true, status: 200, clone: make, json: async () => json });
+        return make();
+      }
+      return okResponse("done");
+    });
+
+    const res = await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Fix config" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls[0].body[SKIP_RESPONSE_CACHE]).toBe(true);
+    expect(calls[1].body[SKIP_RESPONSE_CACHE]).toBe(true);
+    expect(calls[1].body.messages.at(-1).content).toContain("Step 1: check config");
+    expect(shouldBypassResponseCache({ clientRequestedStreaming: false, body: calls[1].body, skipCache: true })).toEqual({
+      bypass: true,
+      reason: "internal_bypass",
+    });
   });
 });

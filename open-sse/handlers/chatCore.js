@@ -43,6 +43,7 @@ import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translato
 import { resolveSessionId } from "../utils/sessionManager.js";
 import {
   buildResponseCacheKey,
+  SKIP_RESPONSE_CACHE,
   shouldBypassResponseCache,
   noteCacheBypass,
   getCachedResponseAsync,
@@ -522,6 +523,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     provider,
     model,
     endpoint: cacheEndpoint,
+    skipCache: Boolean(body?.[SKIP_RESPONSE_CACHE]),
   });
   if (cacheBypass.bypass) {
     noteCacheBypass(cacheBypass.reason);

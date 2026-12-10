@@ -416,8 +416,11 @@ export function responseHasToolCalls(bodyObj) {
   return false;
 }
 
-export function shouldBypassResponseCache({ clientRequestedStreaming, body, headers, provider = "", model = "", endpoint = "" }) {
+export const SKIP_RESPONSE_CACHE = Symbol.for("9router.skipResponseCache");
+
+export function shouldBypassResponseCache({ clientRequestedStreaming, body, headers, provider = "", model = "", endpoint = "", skipCache = false }) {
   try {
+    if (skipCache || body?.[SKIP_RESPONSE_CACHE]) return { bypass: true, reason: "internal_bypass" };
     const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
     if (policy.routeBypassed) return { bypass: true, reason: "route_rule" };
     if (!policy.enabled) return { bypass: true, reason: "disabled" };
