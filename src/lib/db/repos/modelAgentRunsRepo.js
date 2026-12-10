@@ -262,17 +262,48 @@ export async function summarizeModelAgentRuns(cutoffIso = null) {
   return queryRunSummary(db, TABLE, { cutoffIso, tokenCol: "tokensTotal" });
 }
 
+const CHAT_ACTIVE_MAX_AGE_MS = 15 * 60 * 1000;
+
 export async function listActiveModelAgentRuns() {
+  const chatCutoffIso = new Date(Date.now() - CHAT_ACTIVE_MAX_AGE_MS).toISOString();
   if (isPostgresEnabled()) {
     try {
       const res = await pgQuery(
-        `SELECT id, model, status, "startedAt", "createdAt" FROM "${TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY "createdAt" DESC`,
+        `SELECT id, model, source, status, "startedAt", "createdAt"
+           FROM "${TABLE}"
+          WHERE status IN (${ACTIVE_RUN_STATUS_SQL})
+            AND (COALESCE(source, 'agent') != 'chat' OR "createdAt" >= $1)
+          ORDER BY "createdAt" DESC`,
+        [chatCutoffIso],
       );
       if (res?.rows) return res.rows;
     } catch { /* fall through */ }
   }
   const db = await getAdapter();
   return db.all(
-    `SELECT id, model, status, startedAt, createdAt FROM ${TABLE} WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY createdAt DESC`,
+    `SELECT id, model, source, status, startedAt, createdAt
+       FROM ${TABLE}
+      WHERE status IN (${ACTIVE_RUN_STATUS_SQL})
+        AND (COALESCE(source, 'agent') != 'chat' OR createdAt >= ?)
+      ORDER BY createdAt DESC`,
+    [chatCutoffIso],
   ) || [];
+}
+
+export async function sweepStaleChatModelAgentRuns(beforeIso) {
+  const t = now();
+  if (isPostgresEnabled()) {
+    try {
+      await pgQuery(
+        `UPDATE "${TABLE}" SET status = 'interrupted', "endedAt" = $1, "updatedAt" = $2 WHERE source = 'chat' AND status IN (${ACTIVE_RUN_STATUS_SQL}) AND "createdAt" < $3`,
+        [t, t, beforeIso],
+      );
+      return;
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
+  db.run(
+    `UPDATE ${TABLE} SET status = 'interrupted', endedAt = ?, updatedAt = ? WHERE source = 'chat' AND status IN (${ACTIVE_RUN_STATUS_SQL}) AND createdAt < ?`,
+    [t, t, beforeIso],
+  );
 }

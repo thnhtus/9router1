@@ -162,7 +162,9 @@ async function handleChatInner(request, clientRawRequest = null) {
   const authHeader = request.headers.get("Authorization");
   const apiKey = extractApiKey(request);
   // Skill-picker self-call: never inject memory/skills into the picker's own request.
-  const isSkillPickRequest = request.headers.get("x-9r-skill-pick") === "1";
+  const isSkillPickRequest =
+    request.headers.get("x-9r-skill-pick") === "1" ||
+    request.headers.get("x-9r-workflow-select") === "1";
   if (authHeader && apiKey) {
     const masked = log.maskKey(apiKey);
     log.debug("AUTH", `API Key: ${masked}`);

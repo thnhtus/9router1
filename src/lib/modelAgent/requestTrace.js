@@ -3,7 +3,8 @@
 // deeper in the pipeline (chatCore, usage stats) record without threading ids around.
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  appendModelAgentRequest, createChatModelAgentRun, incrementModelAgentTokens, updateModelAgentRun,
+  appendModelAgentRequest, createChatModelAgentRun, incrementModelAgentTokens,
+  sweepStaleChatModelAgentRuns, updateModelAgentRun,
 } from "../db/repos/modelAgentRunsRepo.js";
 import { redactDelegationText, redactStringArray } from "../agentRunner/redact.js";
 
@@ -28,7 +29,41 @@ export function isModelAgentRunRequest(headers) {
  * record (source "chat"), so the same begin/finish hooks fill in per-attempt detail.
  */
 export function runInChatTrace(trace, fn) {
-  return als.run({ runId: trace.runId, startedAt: Date.now(), requestId: null, seq: 0, autoTrack: true }, fn);
+  const store = {
+    runId: trace.runId,
+    startedAt: Date.now(),
+    requestId: null,
+    seq: 0,
+    autoTrack: true,
+    settled: false,
+    clearIdleTimer: trace.clearIdleTimer || null,
+  };
+  return als.run(store, async () => {
+    try {
+      const result = await fn();
+      // Settle early-exit responses (e.g. invalid model, all accounts rate-limited)
+      // that never reached chatCore's finishModelAgentRequest hook.
+      if (!store.settled && result && typeof result.status === "number" && result.status >= 400) {
+        finalizeChatRunFromAttempt(store.runId, {
+          status: "failed",
+          tokens: 0,
+          error: `HTTP ${result.status}`,
+        }, store);
+      } else if (!store.settled && !store.requestId && (!result || typeof result.body?.getReader !== "function")) {
+        finalizeChatRunFromAttempt(store.runId, { status: "succeeded", tokens: 0, error: "" }, store);
+      }
+      return result;
+    } catch (err) {
+      if (!store.settled) {
+        finalizeChatRunFromAttempt(store.runId, {
+          status: "failed",
+          tokens: 0,
+          error: err?.message || String(err),
+        }, store);
+      }
+      throw err;
+    }
+  });
 }
 
 /** Opens a fresh request record for the current run and returns its id. */
@@ -80,12 +115,17 @@ export function finishModelAgentRequest(patch = {}) {
   trace.requestStartedAt = null;
   // Auto-tracked chat runs have no runner loop: settle the run from its last attempt,
   // accumulating tokens so a combo's members add up to the request total.
-  if (trace.autoTrack) finalizeChatRunFromAttempt(trace.runId, { status, tokens: patch.tokens || 0, error: patch.error || "" });
+  if (trace.autoTrack) {
+    trace.settled = true;
+    finalizeChatRunFromAttempt(trace.runId, { status, tokens: patch.tokens || 0, error: patch.error || "" }, trace);
+  }
   return settled;
 }
 
-function finalizeChatRunFromAttempt(runId, { status, tokens, error }) {
+function finalizeChatRunFromAttempt(runId, { status, tokens, error }, traceStore) {
   const failed = status === "failed" || status === "interrupted";
+  if (traceStore) traceStore.settled = true;
+  if (!failed) traceStore?.clearIdleTimer?.();
   incrementModelAgentTokens(runId, tokens).catch(() => {});
   updateModelAgentRun(runId, {
     status: failed ? "failed" : "succeeded",
@@ -159,12 +199,18 @@ export function attachRunRiskMeta(riskMeta) {
 }
 
 const CHAT_RUN_IDLE_MS = 15 * 60 * 1000;
+const PROCESS_BOOT_ISO = new Date().toISOString();
+let chatBootSweepDone = false;
 
 /**
  * Creates the run row for an auto-tracked chat request. Resolves to null when the row
  * could not be created so callers always fall back to an untracked request.
  */
 export async function beginChatAutoTrack({ model, prompt, endpoint = "", routeModel = "" }) {
+  if (!chatBootSweepDone) {
+    chatBootSweepDone = true;
+    await sweepStaleChatModelAgentRuns(PROCESS_BOOT_ISO).catch(() => {});
+  }
   const runId = `mrun-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     await createChatModelAgentRun({ id: runId, model, prompt, endpoint, routeModel });
@@ -177,5 +223,5 @@ export async function beginChatAutoTrack({ model, prompt, endpoint = "", routeMo
     updateModelAgentRun(runId, { status: "interrupted", endedAt: new Date().toISOString() }).catch(() => {});
   }, CHAT_RUN_IDLE_MS);
   timer.unref?.();
-  return { runId };
+  return { runId, clearIdleTimer: () => clearTimeout(timer) };
 }

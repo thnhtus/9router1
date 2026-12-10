@@ -822,7 +822,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         }),
       };
     }
-    if (sf.result?.outcome) return sf.result.outcome;
+    if (sf.result?.outcome) {
+      if (sf.shared) {
+        trackPendingRequest(model, provider, connectionId, false, !sf.result.outcome.success);
+        finishAgentRequest({
+          status: sf.result.outcome.success ? "completed" : "failed",
+          error: sf.result.outcome.error || "",
+        });
+      }
+      return sf.result.outcome;
+    }
   }
 
   if (clientRequestedStreaming && cacheKey && cachePolicy.singleflightEnabled && cachePolicy.streamEnabled) {
@@ -833,7 +842,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       finishAgentRequest({ status: "completed" });
       return sfStream.outcome;
     }
-    if (sfStream.outcome) return sfStream.outcome;
+    if (sfStream.outcome) {
+      if (sfStream.shared) {
+        trackPendingRequest(model, provider, connectionId, false, !sfStream.outcome.success);
+        finishAgentRequest({
+          status: sfStream.outcome.success ? "completed" : "failed",
+          error: sfStream.outcome.error || "",
+        });
+      }
+      return sfStream.outcome;
+    }
   }
 
   return runUpstream();

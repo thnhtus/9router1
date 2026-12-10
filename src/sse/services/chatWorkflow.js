@@ -146,7 +146,12 @@ export async function handleWorkflowChat({ request, body, modelStr, sessionId },
  * Fire enabled `chat-message` workflows in the background for normal user chat requests.
  */
 export function triggerChatMessageWorkflows({ request, body, modelStr, sessionId, isSkillPickRequest }, customFire = null) {
-  if (isSkillPickRequest || isModelAgentRunRequest(request?.headers) || isWorkflowModel(modelStr)) {
+  if (
+    isSkillPickRequest ||
+    request?.headers?.get?.("x-9r-workflow-select") === "1" ||
+    isModelAgentRunRequest(request?.headers) ||
+    isWorkflowModel(modelStr)
+  ) {
     return null;
   }
   const text = extractLastUserText(body);
