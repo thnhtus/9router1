@@ -185,6 +185,8 @@ import p188 from "./token-harbor.js";
 import p189 from "./aethercomputee.js";
 import p190 from "./nvidia-nim.js";
 import p191 from "./zro.js";
+import p192 from "./axforge.js";
+import p193 from "./opentyphoon.js";
 export default [
   p0,
   p1,
@@ -370,4 +372,6 @@ export default [
   p189,
   p190,
   p191,
+  p192,
+  p193,
 ];
