@@ -9,6 +9,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DATA_DIR } from "@/lib/dataDir.js";
 
+let _dbOverride = null;
+let _dbOverrideFetchedAt = 0;
+const DB_OVERRIDE_TTL_MS = 60_000;
+
 export const CATALOG_FILE = path.join(DATA_DIR, "model-catalog.json");
 // Trimmed upstream catalog, read by the add-models skill (not by the router).
 export const CATALOG_RAW_FILE = path.join(DATA_DIR, "model-catalog-raw.json");
@@ -34,6 +38,8 @@ function load() {
   try {
     mtime = fs.statSync(CATALOG_FILE).mtimeMs;
   } catch {
+    // File missing: use DB-cached override if available (sync fallback for RAM), else empty.
+    if (_dbOverride) return _dbOverride;
     cache = EMPTY;
     cachedMtime = -1;
     return cache;
@@ -45,9 +51,30 @@ function load() {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
     cache = { models: parsed?.models || {}, providers: parsed?.providers || {} };
   } catch {
-    cache = EMPTY;
+    cache = _dbOverride || EMPTY;
   }
   return cache;
+}
+
+// Async hydration: pull override from DB kv and keep in RAM (for hot-path sync reads).
+export async function hydrateCatalogOverrideFromDb() {
+  const now = Date.now();
+  if (_dbOverride && now - _dbOverrideFetchedAt < DB_OVERRIDE_TTL_MS) return _dbOverride;
+  try {
+    const { makeKv } = await import("../../src/lib/db/helpers/kvStore.js");
+    const kv = makeKv("modelCatalog");
+    const row = await kv.get("override", null);
+    if (row?.models) {
+      _dbOverride = { models: row.models || {}, providers: row.providers || {} };
+      _dbOverrideFetchedAt = now;
+      // also refresh file cache if file missing
+      try { fs.statSync(CATALOG_FILE); } catch { cache = _dbOverride; }
+      return _dbOverride;
+    }
+  } catch {
+    // fail-open
+  }
+  return _dbOverride;
 }
 
 // Modalities are recorded per gateway upstream, and gateways disagree about the
@@ -79,4 +106,6 @@ export function invalidateCatalog() {
 export async function installCatalogSource() {
   const { setCatalogSource } = await import("./capabilities.js");
   setCatalogSource({ getModalities: getCatalogModalities, getLimits: getCatalogLimits });
+  // Best-effort async hydration for DB-backed override.
+  hydrateCatalogOverrideFromDb().catch(() => {});
 }

@@ -10,6 +10,7 @@ const STORAGE_KEYS = {
   activeSessionId: "basic-chat.activeSessionId",
   activeProviderId: "basic-chat.activeProviderId",
   draft: "basic-chat.draft",
+  migrated: "basic-chat.migratedToDb.v1",
 };
 
 function createId() {
@@ -23,6 +24,37 @@ function safeParse(value, fallback) {
   } catch {
     return fallback;
   }
+}
+
+async function dbFetchSessions() {
+  const res = await fetch("/api/basic-chat/sessions", { cache: "no-store" });
+  if (!res.ok) throw new Error(`sessions fetch failed: ${res.status}`);
+  return res.json();
+}
+
+async function dbImportSessions(sessions) {
+  const res = await fetch("/api/basic-chat/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessions }),
+  });
+  if (!res.ok) throw new Error(`sessions import failed: ${res.status}`);
+  return res.json();
+}
+
+async function dbUpsertSession(session, activeSessionId) {
+  const res = await fetch("/api/basic-chat/sessions", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session, activeSessionId }),
+  });
+  if (!res.ok) throw new Error(`session save failed: ${res.status}`);
+  return res.json();
+}
+
+async function dbDeleteSession(id) {
+  const res = await fetch(`/api/basic-chat/sessions?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) throw new Error(`session delete failed: ${res.status}`);
 }
 
 function textValue(value) {
@@ -197,7 +229,7 @@ export default function BasicChatPageClient() {
   const [isSending, setIsSending] = useState(false);
   const [streamingMessageId, setStreamingMessageId] = useState("");
   const [streamingText, setStreamingText] = useState("");
-  const [isHydrated, setIsHydrated] = useState(false);
+  const [isHydrated] = useState(() => typeof window !== "undefined");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const fileInputRef = useRef(null);
@@ -205,10 +237,6 @@ export default function BasicChatPageClient() {
   const initializedRef = useRef(false);
   const modelMenuRef = useRef(null);
   const historyMenuRef = useRef(null);
-
-  useEffect(() => {
-    setIsHydrated(true);
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -375,6 +403,62 @@ export default function BasicChatPageClient() {
     }
   }, [isHydrated, sessions, activeSessionId, activeProviderId, draft]);
 
+  // One-time migration + hydration from DB
+  useEffect(() => {
+    if (!isHydrated) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const migrated = globalThis.localStorage.getItem(STORAGE_KEYS.migrated) === "1";
+        const localRaw = globalThis.localStorage.getItem(STORAGE_KEYS.sessions);
+        const localSessions = localRaw ? safeParse(localRaw, []) : [];
+        const { sessions: dbSessions, activeSessionId: dbActive } = await dbFetchSessions();
+        if (cancelled) return;
+        if (Array.isArray(dbSessions) && dbSessions.length > 0) {
+          setSessions(dbSessions);
+          if (dbActive) setActiveSessionId(dbActive);
+        } else if (!migrated && Array.isArray(localSessions) && localSessions.length > 0) {
+          await dbImportSessions(localSessions);
+          const again = await dbFetchSessions();
+          if (cancelled) return;
+          if (Array.isArray(again.sessions) && again.sessions.length > 0) {
+            setSessions(again.sessions);
+            if (again.activeSessionId) setActiveSessionId(again.activeSessionId);
+          }
+          globalThis.localStorage.setItem(STORAGE_KEYS.migrated, "1");
+        }
+      } catch {
+        // Fail open — keep localStorage state.
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [isHydrated]);
+
+  // Debounced DB sync of sessions (fail-open)
+  useEffect(() => {
+    if (!isHydrated) return;
+    const t = setTimeout(() => {
+      (async () => {
+        try {
+          for (const s of sessions) {
+            await dbUpsertSession({ ...s, isActive: s.id === activeSessionId }, undefined);
+          }
+          const activeSession = sessions.find((s) => s.id === activeSessionId);
+          if (activeSession) {
+            await fetch("/api/basic-chat/sessions", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ session: { ...activeSession, isActive: true }, activeSessionId }),
+            }).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      })();
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [isHydrated, sessions, activeSessionId]);
+
   useEffect(() => {
     if (!isHydrated || loadingData || initializedRef.current) return;
     if (providerGroups.length === 0) return;
@@ -459,6 +543,7 @@ export default function BasicChatPageClient() {
 
   const handleDeleteCurrentChat = () => {
     if (!activeSessionId) return;
+    dbDeleteSession(activeSessionId).catch(() => {});
     const nextSessions = sessions.filter((session) => session.id !== activeSessionId);
     const fallback = nextSessions[0] || null;
     setSessions(nextSessions);

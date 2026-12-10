@@ -2,6 +2,7 @@
 
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
+import { pgMirrorInsert, isPostgresEnabled, pgQuery } from "../postgres.js";
 
 const TABLE = "codeModeRuns";
 const now = () => new Date().toISOString();
@@ -28,26 +29,28 @@ export async function recordCodeModeRun({
 }) {
   try {
     const db = await getAdapter();
+    const row = {
+      id: uuidv4(),
+      profileSlug: String(profileSlug || "default"),
+      clientName: clientName ? clip(clientName, 120) : null,
+      codeHash: codeHash ? clip(codeHash, 64) : null,
+      codePreview: clip(code),
+      codeFull: storeFullCode ? String(code) : null,
+      calls: Number(calls) || 0,
+      durationMs: Math.max(0, Number(durationMs) || 0),
+      status: String(status),
+      errorCode: errorCode ? clip(errorCode, 64) : null,
+      error: error ? clip(error, 2000) : null,
+      outputChars: Math.max(0, Number(outputChars) || 0),
+      truncated: truncated ? 1 : 0,
+      createdAt: now(),
+    };
+    const cols = Object.keys(row);
     db.run(
-      `INSERT INTO ${TABLE}(id, profileSlug, clientName, codeHash, codePreview, codeFull, calls, durationMs, status, errorCode, error, outputChars, truncated, createdAt)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        uuidv4(),
-        String(profileSlug || "default"),
-        clientName ? clip(clientName, 120) : null,
-        codeHash ? clip(codeHash, 64) : null,
-        clip(code),
-        storeFullCode ? String(code) : null,
-        Number(calls) || 0,
-        Math.max(0, Number(durationMs) || 0),
-        String(status),
-        errorCode ? clip(errorCode, 64) : null,
-        error ? clip(error, 2000) : null,
-        Math.max(0, Number(outputChars) || 0),
-        truncated ? 1 : 0,
-        now(),
-      ]
+      `INSERT INTO ${TABLE}(${cols.join(", ")}) VALUES(${cols.map(() => "?").join(", ")})`,
+      cols.map((c) => row[c])
     );
+    void pgMirrorInsert(TABLE, row);
   } catch {
     // Observability only: never propagate.
   }
@@ -74,9 +77,17 @@ function rowToRun(row) {
 }
 
 export async function listCodeModeRuns({ profileSlug = null, limit = 50, offset = 0 } = {}) {
-  const db = await getAdapter();
   const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const off = Math.max(Number(offset) || 0, 0);
+  if (isPostgresEnabled()) {
+    try {
+      const res = profileSlug
+        ? await pgQuery(`SELECT * FROM "${TABLE}" WHERE "profileSlug" = $1 ORDER BY "createdAt" DESC LIMIT $2 OFFSET $3`, [profileSlug, lim, off])
+        : await pgQuery(`SELECT * FROM "${TABLE}" ORDER BY "createdAt" DESC LIMIT $1 OFFSET $2`, [lim, off]);
+      if (res?.rows) return res.rows.map(rowToRun);
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
   const rows = profileSlug
     ? db.all(`SELECT * FROM ${TABLE} WHERE profileSlug = ? ORDER BY createdAt DESC LIMIT ? OFFSET ?`, [profileSlug, lim, off])
     : db.all(`SELECT * FROM ${TABLE} ORDER BY createdAt DESC LIMIT ? OFFSET ?`, [lim, off]);
@@ -84,13 +95,27 @@ export async function listCodeModeRuns({ profileSlug = null, limit = 50, offset 
 }
 
 export async function getCodeModeRun(id) {
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(`SELECT * FROM "${TABLE}" WHERE id = $1`, [id]);
+      if (res?.rows) return rowToRun(res.rows[0] || null);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   return rowToRun(db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]));
 }
 
 export async function countCodeModeRuns({ sinceHours = 24, profileSlug = null } = {}) {
-  const db = await getAdapter();
   const since = new Date(Date.now() - Math.max(1, Number(sinceHours) || 24) * 3600_000).toISOString();
+  if (isPostgresEnabled()) {
+    try {
+      const res = profileSlug
+        ? await pgQuery(`SELECT COUNT(*) AS n FROM "${TABLE}" WHERE "createdAt" >= $1 AND "profileSlug" = $2`, [since, profileSlug])
+        : await pgQuery(`SELECT COUNT(*) AS n FROM "${TABLE}" WHERE "createdAt" >= $1`, [since]);
+      if (res?.rows) return Number(res.rows[0]?.n || 0);
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
   const row = profileSlug
     ? db.get(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE createdAt >= ? AND profileSlug = ?`, [since, profileSlug])
     : db.get(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE createdAt >= ?`, [since]);
@@ -98,8 +123,18 @@ export async function countCodeModeRuns({ sinceHours = 24, profileSlug = null } 
 }
 
 export async function codeModeStatusCounts({ sinceHours = 24 } = {}) {
-  const db = await getAdapter();
   const since = new Date(Date.now() - Math.max(1, Number(sinceHours) || 24) * 3600_000).toISOString();
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(`SELECT status, COUNT(*) AS n FROM "${TABLE}" WHERE "createdAt" >= $1 GROUP BY status`, [since]);
+      if (res?.rows) {
+        const out = {};
+        for (const r of res.rows) out[r.status] = Number(r.n) || 0;
+        return out;
+      }
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
   const rows = db.all(`SELECT status, COUNT(*) AS n FROM ${TABLE} WHERE createdAt >= ? GROUP BY status`, [since]);
   const out = {};
   for (const r of rows) out[r.status] = Number(r.n) || 0;

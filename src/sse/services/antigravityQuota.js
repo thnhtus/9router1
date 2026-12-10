@@ -7,6 +7,9 @@
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getAntigravityUsage } from "open-sse/services/usage/google.js";
 import * as log from "../utils/logger.js";
+import { makeKv } from "@/lib/db/helpers/kvStore.js";
+const strikeKv = makeKv("antigravityStrikeBlocks");
+const STRIKE_BLOCKS_KEY = "blocks";
 
 // In-memory cache: connectionId → { [modelId]: { remainingPercentage, resetAt } }
 const quotaCache = new Map();
@@ -28,6 +31,32 @@ const STRIKE_BLOCK_MS = 15 * 60_000;
 const strikeCounts = new Map(); // "connectionId|model" → { count, windowStart (anchored at first strike) }
 const strikeBlocks = new Map(); // "connectionId|model" → blockedUntil ms
 
+// Hydrate non-expired strike blocks from DB (fail-open).
+(async () => {
+  try {
+    const stored = await strikeKv.get(STRIKE_BLOCKS_KEY, {});
+    const now = Date.now();
+    for (const [k, until] of Object.entries(stored || {})) {
+      if (Number(until) > now) strikeBlocks.set(k, Number(until));
+    }
+  } catch {
+    // ignore
+  }
+})();
+
+function persistStrikeBlocks() {
+  try {
+    const now = Date.now();
+    const obj = {};
+    for (const [k, until] of strikeBlocks) {
+      if (until > now) obj[k] = until;
+    }
+    strikeKv.set(STRIKE_BLOCKS_KEY, obj).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Re-apply active strike blocks onto a fresh quotas snapshot so the auth
  * pre-filter (which reads this cache) keeps skipping the blocked pair across
@@ -39,6 +68,7 @@ function applyActiveStrikeBlocks(connectionId, quotas) {
     if (!key.startsWith(`${connectionId}|`)) continue;
     if (until <= now) {
       strikeBlocks.delete(key);
+      persistStrikeBlocks();
       continue;
     }
     quotas[key.slice(connectionId.length + 1)] = {
@@ -160,6 +190,7 @@ export function clearAntigravityStrikes(connectionId, model) {
   const until = strikeBlocks.get(key);
   if (until === undefined) return;
   strikeBlocks.delete(key);
+  persistStrikeBlocks();
   const cached = quotaCache.get(connectionId);
   const iso = new Date(until).toISOString();
   if (cached?.[model]?.resetAt === iso) {
@@ -278,6 +309,7 @@ export async function handleAntigravityQuotaError(connectionId, status, model, a
       cached[model] = { remainingPercentage: 0, resetAt: new Date(blockedUntil).toISOString() };
       quotaCache.set(connectionId, cached);
       strikeBlocks.set(key, blockedUntil);
+      persistStrikeBlocks();
       return blockedUntil;
     }
     return null;

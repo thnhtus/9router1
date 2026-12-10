@@ -4,6 +4,7 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
 import { recordComboCost, getCurrentCombo } from "open-sse/services/comboTrace.js";
 import { getAgentTag } from "open-sse/services/agentTag.js";
+import { isPostgresEnabled, pgQuery } from "../postgres.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -261,6 +262,59 @@ export async function getActiveRequests() {
   return { activeRequests, recentRequests, errorProvider };
 }
 
+async function saveRequestUsagePg(entry, promptTokens, completionTokens, tokens) {
+  const existing = await pgQuery(
+    `SELECT id, endpoint FROM "usageHistory"
+      WHERE timestamp = $1::timestamptz
+        AND COALESCE(provider, '') = COALESCE($2, '')
+        AND COALESCE(model, '') = COALESCE($3, '')
+        AND COALESCE("connectionId", '') = COALESCE($4, '')
+        AND COALESCE("apiKey", '') = COALESCE($5, '')
+        AND "promptTokens" = $6 AND "completionTokens" = $7
+      ORDER BY id DESC LIMIT 1`,
+    [entry.timestamp, entry.provider || null, entry.model || null, entry.connectionId || null, entry.apiKey || null, promptTokens, completionTokens]
+  );
+  if (!existing) return null;
+  if (existing.rows?.[0]) {
+    if (!existing.rows[0].endpoint && entry.endpoint) {
+      await pgQuery(`UPDATE "usageHistory" SET endpoint = $1 WHERE id = $2`, [entry.endpoint, existing.rows[0].id]);
+    }
+    return true;
+  }
+
+  const ins = await pgQuery(
+    `INSERT INTO "usageHistory"(timestamp, provider, model, combo, "connectionId", "apiKey", endpoint, "promptTokens", "completionTokens", cost, status, tokens, meta)
+     VALUES($1::timestamptz,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb)`,
+    [
+      entry.timestamp, entry.provider || null, entry.model || null,
+      getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
+      promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
+      stringifyJson(tokens), stringifyJson(entry.agent ? { agent: entry.agent } : {}),
+    ]
+  );
+  if (!ins) return null;
+
+  const dateKey = getLocalDateKey(entry.timestamp);
+  const dayRow = await pgQuery(`SELECT data FROM "usageDaily" WHERE "dateKey" = $1`, [dateKey]);
+  const day = dayRow?.rows?.[0]?.data || {
+    requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
+    byProvider: {}, byModel: {}, byCombo: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
+  };
+  aggregateEntryToDay(day, entry);
+  await pgQuery(
+    `INSERT INTO "usageDaily"("dateKey", data) VALUES($1, $2::jsonb) ON CONFLICT("dateKey") DO UPDATE SET data = EXCLUDED.data`,
+    [dateKey, stringifyJson(day)]
+  );
+
+  const cur = await pgQuery(`SELECT value FROM "appMeta" WHERE key = 'totalRequestsLifetime'`);
+  const next = (cur?.rows?.[0] ? parseInt(cur.rows[0].value, 10) : 0) + 1;
+  await pgQuery(
+    `INSERT INTO "appMeta"(key, value) VALUES('totalRequestsLifetime', $1) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value`,
+    [String(next)]
+  );
+  return true;
+}
+
 export async function saveRequestUsage(entry) {
   try {
     const db = await getAdapter();
@@ -276,6 +330,16 @@ export async function saveRequestUsage(entry) {
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
 
     let inserted = false;
+
+    if (isPostgresEnabled()) {
+      const pgOk = await saveRequestUsagePg(entry, promptTokens, completionTokens, tokens);
+      if (pgOk) {
+        pushToRing(entry);
+        scheduleStatsEvent("update", 250);
+        return;
+      }
+      // fall through to SQLite on PG failure
+    }
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
@@ -349,6 +413,26 @@ export async function saveRequestUsage(entry) {
  */
 export async function readConnectionUsage(connectionId, since) {
   if (!connectionId) return { tokens: 0, cost: 0, requests: 0 };
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(
+        `SELECT COUNT(*)::int AS requests,
+                COALESCE(SUM("promptTokens"), 0) + COALESCE(SUM("completionTokens"), 0) AS tokens,
+                COALESCE(SUM(cost), 0) AS cost
+           FROM "usageHistory" WHERE "connectionId" = $1 AND timestamp >= $2::timestamptz`,
+        [connectionId, since]
+      );
+      if (res?.rows?.[0]) {
+        return {
+          requests: Number(res.rows[0].requests || 0),
+          tokens: Number(res.rows[0].tokens || 0),
+          cost: Number(res.rows[0].cost || 0),
+        };
+      }
+    } catch {
+      // fall through to SQLite
+    }
+  }
   const db = await getAdapter();
   const row = db.get(
     `SELECT COUNT(*) AS requests,
@@ -371,6 +455,19 @@ export async function readConnectionUsage(connectionId, since) {
  */
 export async function getConnectionLastSuccessAt(connectionId) {
   if (!connectionId) return null;
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(
+        `SELECT MAX(timestamp) AS ts FROM "usageHistory"
+          WHERE "connectionId" = $1
+            AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%'))`,
+        [connectionId]
+      );
+      if (res?.rows?.[0]) return res.rows[0].ts || null;
+    } catch {
+      // fall through
+    }
+  }
   const db = await getAdapter();
   const row = db.get(
     `SELECT MAX(timestamp) AS ts FROM usageHistory

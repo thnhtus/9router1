@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
-import { readPresets, upsertPreset, deletePreset, subscribePresets, stripSlash } from "./cliEndpointPresets";
+import { readPresets, hydratePresets, upsertPreset, deletePreset, subscribePresets, stripSlash } from "./cliEndpointPresets";
 
 const CUSTOM_VALUE = "__custom__";
 const SAVE_VALUE = "__save__";
@@ -77,6 +77,7 @@ export default function BaseUrlSelect({
       });
     };
     sync();
+    hydratePresets().then(sync).catch(() => {});
     setPresetsLoaded(true);
     return subscribePresets(sync);
   }, []);

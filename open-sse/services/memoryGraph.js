@@ -2,14 +2,28 @@ import { StateGraph, Annotation, END } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import path from "node:path";
 import { DATA_DIR } from "../../src/lib/dataDir.js";
+import { isPostgresEnabled } from "../../src/lib/db/postgres.js";
 import { retrieveMemories, createMemory, updateMemory, touchMemory } from "../../src/lib/db/repos/agentMemoriesRepo.js";
 import { embedText } from "../../src/lib/memory/embed.js";
 
 const MEMORY_DB = path.join(DATA_DIR, "db", "memory.sqlite");
 
 let _saver = null;
-function getSaver() {
-  if (!_saver) _saver = SqliteSaver.fromConnString(MEMORY_DB);
+async function getSaver() {
+  if (_saver) return _saver;
+  if (isPostgresEnabled()) {
+    try {
+      const mod = await import("@langchain/langgraph-checkpoint-postgres");
+      const PostgresSaver = mod.PostgresSaver || mod.default?.PostgresSaver;
+      if (PostgresSaver && process.env.DATABASE_URL) {
+        _saver = await PostgresSaver.fromConnString(process.env.DATABASE_URL);
+        return _saver;
+      }
+    } catch {
+      // fall through to SQLite
+    }
+  }
+  _saver = SqliteSaver.fromConnString(MEMORY_DB);
   return _saver;
 }
 
@@ -86,7 +100,7 @@ async function consolidateNode(state) {
   return { status: "consolidated", consolidated };
 }
 
-export function buildMemoryGraph() {
+export async function buildMemoryGraph() {
   const graph = new StateGraph(MemoryState)
     .addNode("retrieve", retrieveNode)
     .addNode("extract", extractNode)
@@ -95,11 +109,11 @@ export function buildMemoryGraph() {
     .addEdge("retrieve", "extract")
     .addEdge("extract", "consolidate")
     .addEdge("consolidate", END);
-  return graph.compile({ checkpointer: getSaver() });
+  return graph.compile({ checkpointer: await getSaver() });
 }
 
 export async function runMemoryLifecycle(input, threadId = "default") {
-  const app = buildMemoryGraph();
+  const app = await buildMemoryGraph();
   const result = await app.invoke(input, { configurable: { thread_id: threadId } });
   // ponytail: keep last 20 checkpoints/thread to avoid unbounded memory.sqlite growth; upgrade = configurable retention or time-based prune.
   try {

@@ -1,4 +1,5 @@
 import { getAdapter } from "@/lib/db/driver.js";
+import { isPostgresEnabled, pgQuery } from "@/lib/db/postgres.js";
 import { getSkillCatalog } from "@/lib/piSkills.js";
 
 const hourOf = (ms = Date.now()) => new Date(Math.floor(ms / 3600000) * 3600000).toISOString();
@@ -6,10 +7,25 @@ const hourOf = (ms = Date.now()) => new Date(Math.floor(ms / 3600000) * 3600000)
 /** Record one pick attempt. skills = names actually injected (possibly empty). */
 export async function recordSkillPick({ source, skills = [] }) {
   try {
-    const a = await getAdapter();
     const hour = hourOf();
     const withSkill = skills.length ? 1 : 0;
     const names = [...new Set(skills.filter(Boolean))];
+    if (isPostgresEnabled()) {
+      await pgQuery(
+        `INSERT INTO "skillPickHourly"(hour, source, skill, picks, requests, "withSkill") VALUES($1,$2,$3,$4,$5,$6)
+         ON CONFLICT(hour, source, skill) DO UPDATE SET requests = "skillPickHourly".requests + EXCLUDED.requests, "withSkill" = "skillPickHourly"."withSkill" + EXCLUDED."withSkill"`,
+        [hour, source || "unknown", "", 0, 1, withSkill]
+      );
+      for (const name of names) {
+        await pgQuery(
+          `INSERT INTO "skillPickHourly"(hour, source, skill, picks, requests, "withSkill") VALUES($1,$2,$3,$4,$5,$6)
+           ON CONFLICT(hour, source, skill) DO UPDATE SET picks = "skillPickHourly".picks + EXCLUDED.picks`,
+          [hour, source || "unknown", name, 1, 0, 0]
+        );
+      }
+      return;
+    }
+    const a = await getAdapter();
     a.transaction(() => {
       a.run(
         `INSERT INTO skillPickHourly(hour, source, skill, picks, requests, withSkill) VALUES(?,?,?,?,?,?)
@@ -31,14 +47,29 @@ export async function recordSkillPick({ source, skills = [] }) {
 
 /** Aggregates for the last `hours` whole-hour buckets (current included). */
 export async function skillPickStats(hours = 24) {
-  const a = await getAdapter();
   const h = Math.min(Math.max(Number(hours) || 24, 1), 24 * 90);
   const since = hourOf(Date.now() - (h - 1) * 3600000);
-  const rows = a.all(
+  let rows = null;
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(
+        `SELECT source, skill, SUM(picks) AS picks, SUM(requests) AS requests, SUM("withSkill") AS "withSkill"
+         FROM "skillPickHourly" WHERE hour >= $1 GROUP BY source, skill`,
+        [since]
+      );
+      if (res?.rows) rows = res.rows;
+    } catch {
+      rows = null;
+    }
+  }
+  if (!rows) {
+    const a = await getAdapter();
+    rows = a.all(
     `SELECT source, skill, SUM(picks) AS picks, SUM(requests) AS requests, SUM(withSkill) AS withSkill
      FROM skillPickHourly WHERE hour >= ? GROUP BY source, skill`,
-    [since],
-  );
+      [since],
+    );
+  }
   const bySource = [];
   const bySourceMap = new Map();
   const skillMap = new Map();

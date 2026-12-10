@@ -4,6 +4,44 @@ const isNode = typeof process !== "undefined" && process.versions?.node && typeo
 // Check if logging is enabled via environment variable (default: false)
 const LOGGING_ENABLED = typeof process !== "undefined" && process.env?.ENABLE_REQUEST_LOGS === 'true';
 
+// Optional DB sink (fail-open). Capped to avoid bloat.
+const DB_SINK_ENABLED = LOGGING_ENABLED;
+const DB_SINK_MAX = 200;
+let _kv = null;
+let _kvInit = null;
+async function getLogKv() {
+  if (!DB_SINK_ENABLED) return null;
+  if (_kv) return _kv;
+  if (_kvInit) return _kvInit;
+  _kvInit = (async () => {
+    try {
+      const mod = await import("../../src/lib/db/helpers/kvStore.js");
+      _kv = mod.makeKv("requestLogs");
+      return _kv;
+    } catch {
+      return null;
+    }
+  })();
+  return _kvInit;
+}
+async function dbWriteLog(sessionId, stage, data) {
+  try {
+    const kv = await getLogKv();
+    if (!kv) return;
+    const key = `${sessionId}:${stage}`;
+    await kv.set(key, { stage, sessionId, data, ts: Date.now() });
+    // retention: prune oldest when over cap (best-effort)
+    const all = await kv.getAll();
+    const keys = Object.keys(all || {}).sort();
+    if (keys.length > DB_SINK_MAX) {
+      const toDrop = keys.slice(0, keys.length - DB_SINK_MAX);
+      for (const k of toDrop) await kv.remove(k);
+    }
+  } catch {
+    // fail-open
+  }
+}
+
 let fs = null;
 let path = null;
 let LOGS_DIR = null;
@@ -60,12 +98,18 @@ async function createLogSession(sourceFormat, targetFormat, model) {
 // Write JSON file
 function writeJsonFile(sessionPath, filename, data) {
   if (!fs || !sessionPath) return;
-  
+
   try {
     const filePath = path.join(sessionPath, filename);
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
   } catch (err) {
     console.log(`[LOG] Failed to write ${filename}:`, err.message);
+  }
+
+  // Optional DB sink (fail-open, capped).
+  if (DB_SINK_ENABLED) {
+    const sessionId = path ? path.basename(sessionPath) : sessionPath;
+    dbWriteLog(sessionId, filename, data).catch(() => {});
   }
 }
 

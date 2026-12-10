@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -599,8 +599,34 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_sp_default ON skillProfiles(isDefault)",
     ],
   },
+  chatSessions: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      title: "TEXT NOT NULL DEFAULT 'New Chat'",
+      providerId: "TEXT",
+      modelId: "TEXT",
+      messages: "TEXT NOT NULL DEFAULT '[]'",
+      draft: "TEXT DEFAULT ''",
+      isActive: "INTEGER NOT NULL DEFAULT 0",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_cs_updated ON chatSessions(updatedAt DESC)"],
+  },
+  comboTraces: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      combo: "TEXT NOT NULL",
+      strategy: "TEXT NOT NULL",
+      status: "TEXT NOT NULL",
+      cost: "REAL DEFAULT 0",
+      attempts: "TEXT NOT NULL DEFAULT '[]'",
+      startedAt: "INTEGER NOT NULL",
+      endedAt: "INTEGER",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_ct_started ON comboTraces(startedAt DESC)"],
+  },
 };
-
 export function buildCreateTableSql(name, def) {
   const cols = Object.entries(def.columns).map(([k, v]) => `${k} ${v}`);
   if (def.primaryKey) cols.push(def.primaryKey);

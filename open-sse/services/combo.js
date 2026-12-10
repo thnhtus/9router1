@@ -1560,16 +1560,33 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // 2. Collect successful answers.
   const answers = [];
+  let panelRequestScopedResult = null;
+  let panelEarliestRetryAfter = null;
+  let panelLastError = "All fusion panel models failed";
+  let panelLastStatus = 503;
   for (let i = 0; i < settled.length; i++) {
     const res = settled[i];
     const model = runPanel[i];
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
-    if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); markPanel(comboName, model, false, 504, dropFails); continue; }
-    if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); markPanel(comboName, model, false, 500, dropFails); continue; }
+    if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); markPanel(comboName, model, false, 504, dropFails); panelLastStatus = 504; panelLastError = "Panel timed out"; continue; }
+    if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); markPanel(comboName, model, false, 500, dropFails); panelLastStatus = 500; panelLastError = res.__error?.message || String(res.__error); continue; }
     if (!res.ok) {
       log.warn("FUSION", `Panel ${model} failed`, { status: res.status });
       const { text, upstreamStatus } = await errInfo(res);
       const classified = markPanel(comboName, model, false, res.status, dropFails, text, upstreamStatus);
+      const effectiveStatus = upstreamStatus || res.status;
+      if (classified?.requestScoped && !panelRequestScopedResult) {
+        panelRequestScopedResult = res;
+        panelLastStatus = effectiveStatus;
+        panelLastError = text || panelLastError;
+      } else {
+        panelLastStatus = effectiveStatus || panelLastStatus;
+        panelLastError = text || panelLastError;
+        const retryAfter = (await res.clone().json().catch(() => null))?.error?.retryAfter || (await res.clone().json().catch(() => null))?.retryAfter || null;
+        if (retryAfter && (!panelEarliestRetryAfter || new Date(retryAfter) < new Date(panelEarliestRetryAfter))) {
+          panelEarliestRetryAfter = retryAfter;
+        }
+      }
       if (res.status === 429 || res.status === 503 || classified?.kind === ERROR_KIND.MODEL) markPanelCooldown(model);
       continue;
     }
@@ -1591,9 +1608,13 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   // 3. Degrade gracefully when the panel is too thin to fuse.
   if (answers.length === 0) {
     log.warn("FUSION", "All panel models failed");
+    if (panelRequestScopedResult) return panelRequestScopedResult;
+    if (panelEarliestRetryAfter) {
+      return unavailableResponse(panelLastStatus || 503, panelLastError, panelEarliestRetryAfter, formatRetryAfter(panelEarliestRetryAfter));
+    }
     return new Response(
-      JSON.stringify({ error: { message: "All fusion panel models failed" } }),
-      { status: 503, headers: { "Content-Type": "application/json" } }
+      JSON.stringify({ error: { message: panelLastError || "All fusion panel models failed" } }),
+      { status: panelLastStatus || 503, headers: { "Content-Type": "application/json" } }
     );
   }
   if (answers.length === 1) {
@@ -1602,9 +1623,40 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
-  const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
-  log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  return handleSingleModel(judgeBody, judge);
+  const judgeCandidates = [...new Set([judge, ...runPanel.filter((m) => m !== judge), ...panel.filter((m) => m !== judge)])];
+  log.info("FUSION", `Judging ${answers.length} answers with ${judgeCandidates[0]} (candidates=${judgeCandidates.length})`);
+
+  const runJudge = async (answerSet) => {
+    const judgeBody = appendUserTurn(body, buildJudgePrompt(answerSet));
+    return handleComboChat({
+      body: judgeBody,
+      models: judgeCandidates,
+      handleSingleModel,
+      log,
+      comboName: comboName ? `${comboName}::judge` : undefined,
+      comboStrategy: "fallback",
+      autoSwitch: false,
+      sessionSticky: false,
+      dropFails,
+    });
+  };
+
+  let judgeRes = await runJudge(answers);
+  // Context overflow fallback: trim panel answers progressively.
+  if (!judgeRes?.ok && answers.length > 2) {
+    try {
+      const j = await judgeRes.clone().json();
+      const msg = (j?.error?.message || j?.message || "").toString();
+      if (/context|too long|token|length|maximum/i.test(msg)) {
+        const trimmed = answers
+          .map((a) => ({ ...a, text: a.text.length > 2000 ? a.text.slice(0, 2000) + "\n...[truncated]" : a.text }))
+          .slice(0, Math.max(2, Math.ceil(answers.length / 2)));
+        log.warn("FUSION", `Judge context overflow, retrying with trimmed answers (${trimmed.length})`);
+        judgeRes = await runJudge(trimmed);
+      }
+    } catch {}
+  }
+  return judgeRes;
 }
 
 // Orchestrate tuning. Overridable per-combo via settings.comboStrategies[name].orchestrateTuning.
@@ -1787,6 +1839,25 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   const cfg = { ...ORCHESTRATE_DEFAULTS, ...(tuning || {}) };
   cfg.maxSubtasks = level <= 2 ? 1 : level >= 4 ? cfg.maxSubtasks * 2 : cfg.maxSubtasks;
   
+  const comboFallbackModels = [...new Set([planner, ...workers.filter((m) => m !== planner)])];
+  const fallbackDirect = async (excludeFailedPlanner = false) => {
+    const chosen = excludeFailedPlanner
+      ? [...workers.filter((m) => m !== planner), planner]
+      : comboFallbackModels;
+    log.info("ORCHESTRATE", `Fallback via combo: [${chosen.join(", ")}]`);
+    return handleComboChat({
+      body,
+      models: chosen,
+      handleSingleModel,
+      log,
+      comboName: comboName ? `${comboName}::orchestrate-fallback` : undefined,
+      comboStrategy: "fallback",
+      autoSwitch: false,
+      sessionSticky: false,
+      dropFails,
+    });
+  };
+
   if (!isFreshUserTurn(body) || workers.length === 0) {
     // B-safe: summarize oversized tool results before the planner reads them,
     // keeping verbatim anchors so critical details are not lost.
@@ -1850,7 +1921,7 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
     subtasks = subtasks.filter((s) => (used += estTokens(s.instruction)) <= budget);
   }
   log.info("ORCHESTRATE", `Combo "${comboName}" | planner=${planner}${autoPlanner ? " (auto)" : ""} | subtasks=${subtasks.length}`);
-  if (subtasks.length < 2) return handleSingleModel(body, planner);
+  if (subtasks.length < 2) return fallbackDirect(true);
 
   // 1b. Ranking-driven assignment (optional injection). A null record means "no opinion",
   // so the planner's pick stands and behaviour is unchanged; `assign` never throws.
@@ -1913,7 +1984,7 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   const done = await Promise.all(subtasks.map((s, i) => runWorker(i, s).then((r) => r && { ...r, i })));
   let results = done.filter(Boolean);
   log.info("ORCHESTRATE", `${results.length}/${subtasks.length} subtasks done in ${Date.now() - t0}ms`);
-  if (results.length === 0) { trace.end("failed"); return handleSingleModel(body, planner); }
+  if (results.length === 0) { trace.end("failed"); return fallbackDirect(false); }
 
   // 3. Review: rejected results go back with feedback, to the same worker first, then to another
   // worker on the second rejection. A failed retry keeps the old result.
@@ -1934,8 +2005,18 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   }
   trace.end("answered");
 
-  // 4. Synthesize (streams to client if requested).
-  return handleSingleModel(appendUserTurn(body, buildSynthesisPrompt(results)), planner);
+  // 4. Synthesize (streams to client if requested) with combo failover.
+  return handleComboChat({
+    body: appendUserTurn(body, buildSynthesisPrompt(results)),
+    models: comboFallbackModels,
+    handleSingleModel,
+    log,
+    comboName: comboName ? `${comboName}::orchestrate-synth` : undefined,
+    comboStrategy: "fallback",
+    autoSwitch: false,
+    sessionSticky: false,
+    dropFails,
+  });
 }
 
 function buildBrainPlanPrompt() {

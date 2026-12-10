@@ -1,4 +1,5 @@
 import { getAdapter } from "@/lib/db/driver.js";
+import { isPostgresEnabled, pgQuery } from "@/lib/db/postgres.js";
 
 // Same order of magnitude the old 2×5MB rotated JSONL held.
 const MAX_ROWS = 50000;
@@ -9,6 +10,16 @@ let inserts = 0;
 // Fire-and-forget: stats must never break the request path.
 export function appendPxpipeEvent(event) {
   const ts = Date.now();
+  if (isPostgresEnabled()) {
+    pgQuery(`INSERT INTO "pxpipeEvents"(ts, data) VALUES($1, $2::jsonb)`, [ts, JSON.stringify({ ts, ...event })])
+      .then(() => {
+        if (++inserts % PRUNE_EVERY === 0) {
+          return pgQuery(`DELETE FROM "pxpipeEvents" WHERE id <= (SELECT MAX(id) FROM "pxpipeEvents") - $1`, [MAX_ROWS]);
+        }
+      })
+      .catch(() => { /* ignore */ });
+    return;
+  }
   getAdapter().then((a) => {
     a.run(`INSERT INTO pxpipeEvents(ts, data) VALUES(?, ?)`, [ts, JSON.stringify({ ts, ...event })]);
     if (++inserts % PRUNE_EVERY === 0) a.run(`DELETE FROM pxpipeEvents WHERE id <= (SELECT MAX(id) FROM pxpipeEvents) - ?`, [MAX_ROWS]);
@@ -16,6 +27,23 @@ export function appendPxpipeEvent(event) {
 }
 
 export async function readPxpipeEvents({ sinceMs = null, limit = null } = {}) {
+  if (isPostgresEnabled()) {
+    try {
+      const res = limit
+        ? await pgQuery(`SELECT data FROM "pxpipeEvents" WHERE ts >= $1 ORDER BY ts DESC, id DESC LIMIT $2`, [sinceMs || 0, limit])
+        : await pgQuery(`SELECT data FROM "pxpipeEvents" WHERE ts >= $1 ORDER BY ts, id`, [sinceMs || 0]);
+      if (res?.rows) {
+        const rows = limit ? [...res.rows].reverse() : res.rows;
+        const events = [];
+        for (const r of rows) {
+          try { events.push(typeof r.data === "string" ? JSON.parse(r.data) : r.data); } catch { /* skip corrupt row */ }
+        }
+        return events;
+      }
+    } catch {
+      // fall through
+    }
+  }
   const a = await getAdapter();
   const rows = limit
     ? a.all(`SELECT data FROM pxpipeEvents WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT ?`, [sinceMs || 0, limit]).reverse()

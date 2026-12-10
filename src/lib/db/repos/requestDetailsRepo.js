@@ -1,5 +1,6 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { isPostgresEnabled, pgQuery } from "../postgres.js";
 
 const DEFAULT_MAX_RECORDS = 200;
 const DEFAULT_BATCH_SIZE = 20;
@@ -101,6 +102,26 @@ function buildRecord(item, config) {
   };
 }
 
+async function writeBatchPg(items, config) {
+  for (const item of items) {
+    const record = buildRecord(item, config);
+    await pgQuery(
+      `INSERT INTO "requestDetails"(id, timestamp, provider, model, "connectionId", status, data)
+       VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7::jsonb)
+       ON CONFLICT(id) DO UPDATE SET timestamp=EXCLUDED.timestamp, provider=EXCLUDED.provider, model=EXCLUDED.model, "connectionId"=EXCLUDED."connectionId", status=EXCLUDED.status, data=EXCLUDED.data`,
+      [record.id, record.timestamp, record.provider, record.model, record.connectionId, record.status, stringifyJson(record)]
+    );
+  }
+  const cnt = await pgQuery(`SELECT COUNT(*)::int as c FROM "requestDetails"`);
+  const c = cnt?.rows?.[0]?.c || 0;
+  if (c > config.maxRecords) {
+    await pgQuery(
+      `DELETE FROM "requestDetails" WHERE id IN (SELECT id FROM "requestDetails" ORDER BY timestamp ASC LIMIT $1)`,
+      [c - config.maxRecords]
+    );
+  }
+}
+
 function writeBatch(db, items, config) {
   db.transaction(() => {
     for (const item of items) {
@@ -125,8 +146,17 @@ async function flushToDatabase() {
     // Drain entire buffer (loop in case more pushed during await)
     while (writeBuffer.length > 0) {
       const items = writeBuffer.splice(0, writeBuffer.length);
+      const config = await getObservabilityConfig();
+      if (isPostgresEnabled()) {
+        try {
+          await writeBatchPg(items, config);
+          continue;
+        } catch (e) {
+          console.error("[requestDetailsRepo] PG batch write failed, fallback sqlite:", e?.message || e);
+        }
+      }
       const db = await getAdapter();
-      writeBatch(db, items, await getObservabilityConfig());
+      writeBatch(db, items, config);
     }
   } catch (e) {
     console.error("[requestDetailsRepo] Batch write failed:", e);

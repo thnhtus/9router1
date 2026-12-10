@@ -1,12 +1,17 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { isPostgresEnabled, pgQuery } from "../postgres.js";
 
 const SUPABASE_URL = process.env.JEV_SUPABASE_URL || process.env.MEMORY_SUPABASE_URL || "";
 const SUPABASE_KEY = process.env.JEV_SUPABASE_SECRET_KEY || process.env.MEMORY_SUPABASE_SECRET_KEY || "";
 
 function supabaseEnabled() {
   return Boolean(SUPABASE_URL && SUPABASE_KEY);
+}
+
+function postgresEnabled() {
+  return isPostgresEnabled();
 }
 
 function baseUrl() {
@@ -102,6 +107,18 @@ function filterByStatus(items, status) {
 }
 
 export async function listMemories({ ownerType, ownerId, type, limit = 100, status } = {}) {
+  if (postgresEnabled()) {
+    const where = [];
+    const params = [];
+    if (ownerType) { params.push(ownerType); where.push(`owner_type = $${params.length}`); }
+    if (ownerId) { params.push(ownerId); where.push(`owner_id = $${params.length}`); }
+    if (type) { params.push(type); where.push(`type = $${params.length}`); }
+    params.push(limit);
+    const sql = `SELECT * FROM "agentMemories" ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT $${params.length}`;
+    const res = await pgQuery(sql, params);
+    if (res?.rows) return filterByStatus(res.rows.map(fromRow), status);
+    // fall through to SQLite on pg failure
+  }
   if (supabaseEnabled()) {
     const qs = new URLSearchParams();
     qs.set("select", "*");
@@ -127,6 +144,11 @@ export async function listMemories({ ownerType, ownerId, type, limit = 100, stat
 }
 
 export async function getMemoryById(id) {
+  if (postgresEnabled()) {
+    const res = await pgQuery(`SELECT * FROM "agentMemories" WHERE id = $1`, [id]);
+    if (res?.rows?.[0]) return fromRow(res.rows[0]);
+    if (res) return null;
+  }
   if (supabaseEnabled()) {
     const res = await fetch(`${baseUrl()}/rest/v1/agent_memories?id=eq.${encodeURIComponent(id)}&select=*`, { headers: headers() });
     if (!res.ok) throw new Error(`Supabase get failed: ${res.status} ${await res.text()}`);
@@ -138,6 +160,33 @@ export async function getMemoryById(id) {
 }
 
 export async function createMemory(data) {
+  if (postgresEnabled()) {
+    const now = new Date().toISOString();
+    const mem = {
+      id: data.id || uuidv4(),
+      ownerType: data.ownerType,
+      ownerId: data.ownerId,
+      type: data.type,
+      content: data.content,
+      metadata: { status: "approved", ...data.metadata },
+      embedding: data.embedding || null,
+      confidence: data.confidence ?? 1.0,
+      importance: data.importance ?? 0.5,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessedAt: now,
+      expiresAt: data.expiresAt || null,
+    };
+    const res = await pgQuery(
+      `INSERT INTO "agentMemories"(id,owner_type,owner_id,type,content,metadata,embedding,confidence,importance,version,created_at,updated_at,last_accessed_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+      [mem.id, mem.ownerType, mem.ownerId, mem.type, mem.content, stringifyJson(mem.metadata), mem.embedding ? JSON.stringify(mem.embedding) : null, mem.confidence, mem.importance, mem.version, mem.createdAt, mem.updatedAt, mem.lastAccessedAt, mem.expiresAt]
+    );
+    if (res?.rows?.[0]) return fromRow(res.rows[0]);
+    if (res) return mem;
+    // fall through to SQLite
+  }
   if (supabaseEnabled()) {
     const now = new Date().toISOString();
     const mem = {

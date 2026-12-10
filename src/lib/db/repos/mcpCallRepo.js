@@ -3,6 +3,7 @@
 // the response path.
 
 import { getAdapter } from "../driver.js";
+import { isPostgresEnabled, pgQuery } from "../postgres.js";
 
 const hourOf = (ms = Date.now()) => new Date(Math.floor(ms / 3600000) * 3600000).toISOString();
 
@@ -17,6 +18,18 @@ export function bumpMcpCalls(calls) {
     const [server, tool = ""] = k.split("\n");
     return [hour, server, tool, n];
   });
+  if (isPostgresEnabled()) {
+    (async () => {
+      for (const [h, server, tool, n] of rows) {
+        await pgQuery(
+          `INSERT INTO "mcpCallHourly"(hour, server, tool, calls) VALUES($1,$2,$3,$4)
+           ON CONFLICT(hour, server, tool) DO UPDATE SET calls = "mcpCallHourly".calls + EXCLUDED.calls`,
+          [h, server, tool, n],
+        );
+      }
+    })().catch(() => { /* stats must not break requests */ });
+    return;
+  }
   getAdapter().then((a) => {
     a.transaction(() => {
       for (const [h, server, tool, n] of rows) {
@@ -32,9 +45,20 @@ export function bumpMcpCalls(calls) {
 
 /** Total calls per server over the last `hours` whole-hour buckets (current included). */
 export async function mcpCallsByServer(hours = 24) {
-  const a = await getAdapter();
   const h = Math.min(Math.max(Number(hours) || 24, 1), 24 * 90);
   const since = hourOf(Date.now() - (h - 1) * 3600000);
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(
+        `SELECT server, SUM(calls) AS calls FROM "mcpCallHourly" WHERE hour >= $1 GROUP BY server`,
+        [since]
+      );
+      if (res?.rows) return Object.fromEntries(res.rows.map((r) => [r.server, Number(r.calls) || 0]));
+    } catch {
+      // fall through
+    }
+  }
+  const a = await getAdapter();
   const rows = a.all(
     `SELECT server, SUM(calls) AS calls FROM mcpCallHourly WHERE hour >= ? GROUP BY server`,
     [since],

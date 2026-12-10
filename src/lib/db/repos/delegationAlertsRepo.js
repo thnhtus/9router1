@@ -1,5 +1,6 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { pgMirrorInsert, pgMirrorUpdate, isPostgresEnabled, pgQuery } from "../postgres.js";
 import { redactDelegationText, redactStringArray } from "../../agentRunner/redact.js";
 
 const TABLE = "delegationAlerts";
@@ -48,49 +49,69 @@ export async function createDelegationAlert({
   const safeSummary = redactDelegationText(String(summary || ""));
   const safeSig = redactDelegationText(String(signature || alertType || "alert")).slice(0, 256);
 
+  const row = {
+    id,
+    sessionKey: String(sessionKey || "default").slice(0, 200),
+    rig: rig ? String(rig).slice(0, 120) : null,
+    seat: seat ? String(seat).slice(0, 120) : null,
+    alertType: String(alertType),
+    severity: severity === "high" ? "high" : "warning",
+    signature: safeSig,
+    consecutiveCount: Math.max(1, Number(consecutiveCount) || 1),
+    affectedTargets: stringifyJson(safeTargets),
+    profileSlug: profileSlug ? String(profileSlug).slice(0, 120) : null,
+    toolName: toolName ? String(toolName).slice(0, 160) : null,
+    summary: safeSummary,
+    acknowledged: 0,
+    modelAgentRunId: modelAgentRunId ? String(modelAgentRunId).slice(0, 120) : null,
+    createdAt: ts,
+  };
+  const cols = Object.keys(row);
   db.run(
-    `INSERT INTO ${TABLE}(
-      id, sessionKey, rig, seat, alertType, severity, signature,
-      consecutiveCount, affectedTargets, profileSlug, toolName, summary, acknowledged, modelAgentRunId, createdAt
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`,
-    [
-      id,
-      String(sessionKey || "default").slice(0, 200),
-      rig ? String(rig).slice(0, 120) : null,
-      seat ? String(seat).slice(0, 120) : null,
-      String(alertType),
-      severity === "high" ? "high" : "warning",
-      safeSig,
-      Math.max(1, Number(consecutiveCount) || 1),
-      stringifyJson(safeTargets),
-      profileSlug ? String(profileSlug).slice(0, 120) : null,
-      toolName ? String(toolName).slice(0, 160) : null,
-      safeSummary,
-      modelAgentRunId ? String(modelAgentRunId).slice(0, 120) : null,
-      ts,
-    ],
+    `INSERT INTO ${TABLE}(${cols.join(", ")}) VALUES(${cols.map(() => "?").join(", ")})`,
+    cols.map((c) => row[c]),
   );
+  void pgMirrorInsert(TABLE, row);
   return rowToAlert(db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]));
 }
 
 export async function listDelegationAlerts({ acknowledged, alertType, modelAgentRunId, limit = 50 } = {}) {
-  const db = await getAdapter();
   const clauses = [];
   const params = [];
+  const pgParams = [];
+  let pgIdx = 1;
+  const addFilter = (col, value) => {
+    clauses.push(`${col} = ?`);
+    params.push(Number(value));
+    pgParams.push(value);
+    return `"${col}" = $${pgIdx++}`;
+  };
+  const pgClauses = [];
   if (acknowledged === 0 || acknowledged === 1 || acknowledged === "0" || acknowledged === "1") {
-    clauses.push("acknowledged = ?");
-    params.push(Number(acknowledged));
+    pgClauses.push(addFilter("acknowledged", Number(acknowledged)));
   }
   if (alertType && typeof alertType === "string") {
     clauses.push("alertType = ?");
     params.push(alertType);
+    pgParams.push(alertType);
+    pgClauses.push(`"alertType" = $${pgIdx++}`);
   }
   if (modelAgentRunId && typeof modelAgentRunId === "string") {
     clauses.push("modelAgentRunId = ?");
     params.push(modelAgentRunId);
+    pgParams.push(modelAgentRunId);
+    pgClauses.push(`"modelAgentRunId" = $${pgIdx++}`);
   }
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const capped = Math.min(Math.max(Number(limit) || 50, 1), 200);
+  if (isPostgresEnabled()) {
+    try {
+      const sql = `SELECT * FROM "${TABLE}" ${pgClauses.length ? "WHERE " + pgClauses.join(" AND ") : ""} ORDER BY "createdAt" DESC LIMIT $${pgIdx}`;
+      const res = await pgQuery(sql, [...pgParams, capped]);
+      if (res?.rows) return res.rows.map(rowToAlert);
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
   const rows = db.all(
     `SELECT * FROM ${TABLE} ${where} ORDER BY createdAt DESC LIMIT ?`,
     [...params, capped],
@@ -99,6 +120,12 @@ export async function listDelegationAlerts({ acknowledged, alertType, modelAgent
 }
 
 export async function countUnacknowledgedAlerts() {
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(`SELECT COUNT(*) AS cnt FROM "${TABLE}" WHERE acknowledged = 0`);
+      if (res?.rows) return Number(res.rows[0]?.cnt || 0);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const row = db.get(`SELECT COUNT(*) AS cnt FROM ${TABLE} WHERE acknowledged = 0`);
   return Number(row?.cnt || 0);
@@ -109,6 +136,7 @@ export async function acknowledgeDelegationAlert(id, acknowledged = true) {
   const existing = db.get(`SELECT id FROM ${TABLE} WHERE id = ?`, [id]);
   if (!existing) return null;
   db.run(`UPDATE ${TABLE} SET acknowledged = ? WHERE id = ?`, [acknowledged ? 1 : 0, id]);
+  void pgMirrorUpdate(TABLE, id, { acknowledged: acknowledged ? 1 : 0 });
   return rowToAlert(db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]));
 }
 
@@ -124,6 +152,7 @@ export async function deleteDelegationAlerts({ acknowledgedOnly = true, olderTha
     return res?.changes ?? 0;
   }
   const res = db.run(`DELETE FROM ${TABLE}`);
+  if (isPostgresEnabled()) void pgQuery(`DELETE FROM "${TABLE}"`).catch(() => {});
   return res?.changes ?? 0;
 }
 

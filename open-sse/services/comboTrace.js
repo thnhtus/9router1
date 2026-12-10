@@ -1,13 +1,55 @@
 // In-memory ring of recent combo runs for the dashboard's Fallback Chain monitor.
-// ponytail: process-local, last MAX runs, lost on restart; persist to SQLite if history is needed.
+// Backed by SQLite (comboTraces) so the last MAX runs survive restarts.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { appendComboTrace, listRecentComboTraces } from "../../src/lib/db/repos/comboTracesRepo.js";
 
-const MAX = 50;
+const MAX = 100;
 // Carries the attempt being tried so saveRequestUsage can attach its cost.
 const als = (globalThis.__comboTraceAls ??= new AsyncLocalStorage());
-const store = (globalThis.__comboTraces ??= { seq: 0, runs: [] });
+const store = (globalThis.__comboTraces ??= { seq: 0, runs: [], hydrated: false, hydrating: null });
+
+function persistTrace(run) {
+  // Fail-open: never block or throw on the hot path.
+  try {
+    appendComboTrace({
+      combo: run.combo,
+      strategy: run.strategy,
+      status: run.status,
+      cost: run.cost || 0,
+      attempts: run.attempts,
+      startedAt: run.startedAt,
+      endedAt: run.endedAt,
+    }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+async function hydrate() {
+  if (store.hydrated) return;
+  if (store.hydrating) return store.hydrating;
+  store.hydrating = (async () => {
+    try {
+      const rows = await listRecentComboTraces(MAX);
+      for (const row of rows.reverse()) {
+        if (store.runs.some((r) => r.id === row.id && r._persisted)) continue;
+        store.runs.push({ ...row, _persisted: true });
+        store.seq = Math.max(store.seq, Number(row.id) || 0);
+      }
+      store.runs.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+      if (store.runs.length > MAX) store.runs.length = MAX;
+    } catch {
+      // fail-open
+    } finally {
+      store.hydrated = true;
+      store.hydrating = null;
+    }
+  })();
+  return store.hydrating;
+}
 
 export function startComboTrace(combo, strategy, models) {
+  hydrate().catch(() => {});
   const run = {
     id: ++store.seq,
     combo,
@@ -23,9 +65,11 @@ export function startComboTrace(combo, strategy, models) {
 
   let t0 = 0;
   const end = (status) => {
+    if (run.endedAt) return;
     run.status = status;
     run.endedAt = Date.now();
     for (const a of run.attempts) if (a.status === "waiting") a.status = "skipped";
+    persistTrace(run);
   };
   return {
     // Run fn with attempt i as the usage target (cost lands even after the stream ends).
@@ -56,5 +100,8 @@ export function recordComboCost(cost, tokens) {
   ctx.run.cost = (ctx.run.cost || 0) + cost;
 }
 
-export const listComboTraces = () => store.runs;
+export const listComboTraces = () => {
+  hydrate().catch(() => {});
+  return store.runs;
+};
 export function getCurrentCombo() { const ctx = als.getStore(); return ctx?.run?.combo || null; }

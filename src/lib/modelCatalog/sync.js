@@ -7,6 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { CATALOG_FILE, CATALOG_RAW_FILE, CATALOG_VERSION, invalidateCatalog, installCatalogSource } from "open-sse/providers/catalogOverride.js";
+import { makeKv } from "@/lib/db/helpers/kvStore.js";
+const catalogKv = makeKv("modelCatalog");
+const CATALOG_OVERRIDE_KEY = "override";
 
 const CATALOG_URL = "https://models.dev/api.json";
 const FETCH_TIMEOUT_MS = 60000;
@@ -217,6 +220,20 @@ export async function syncModelCatalog() {
       writeAtomic(CATALOG_FILE, serialized);
       writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
 
+      // Persist override to DB (fail-open).
+      try {
+        const parsed = JSON.parse(serialized);
+        await catalogKv.set(CATALOG_OVERRIDE_KEY, {
+          version: CATALOG_VERSION,
+          models: parsed.models,
+          providers: parsed.providers,
+          etag,
+          updatedAt: Date.now(),
+        });
+      } catch {
+        // ignore
+      }
+
       state.etag = etag;
       state.fileVersion = CATALOG_VERSION;
       invalidateCatalog();
@@ -247,23 +264,38 @@ export async function syncModelCatalog() {
 
 // The etag lives in the file we wrote, so a restart can resume from it instead
 // of re-downloading 4.3MB to be told nothing changed.
-function restoreEtag() {
+async function restoreEtag() {
   try {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
     state.etag = parsed.etag || null;
     state.fileVersion = parsed.v || 1;
     state.lastSync = fs.statSync(CATALOG_FILE).mtimeMs;
   } catch {
-    state.etag = null;
-    state.fileVersion = null;
+    // Fallback to DB override (best-effort).
+    try {
+      const override = await catalogKv.get(CATALOG_OVERRIDE_KEY, null);
+      if (override?.models) {
+        writeAtomic(CATALOG_FILE, JSON.stringify({ v: CATALOG_VERSION, etag: override.etag || null, syncedAt: override.updatedAt || Date.now(), models: override.models, providers: override.providers || {} }));
+        state.etag = override.etag || null;
+        state.fileVersion = CATALOG_VERSION;
+        state.lastSync = override.updatedAt || null;
+        invalidateCatalog();
+      } else {
+        state.etag = null;
+        state.fileVersion = null;
+      }
+    } catch {
+      state.etag = null;
+      state.fileVersion = null;
+    }
   }
 }
 
 // Schedule the recurring sync. Disable entirely with MODEL_CATALOG_SYNC=off.
-export function startModelCatalogSync() {
+export async function startModelCatalogSync() {
   if (timer) return;
   if (String(process.env.MODEL_CATALOG_SYNC || "").toLowerCase() === "off") return;
-  restoreEtag();
+  await restoreEtag();
 
   const schedule = (delay) => {
     timer = setTimeout(async () => {

@@ -1,5 +1,32 @@
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 
+const PRESETS_API = "/api/cli-tools/presets";
+const MIGRATED_KEY = "9router.cliToolEndpointPresets.migratedToDb.v1";
+
+async function syncPresetsToDb(items) {
+  try {
+    await fetch(PRESETS_API, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ presets: items }),
+    });
+  } catch {
+    // fail-open
+  }
+}
+
+async function hydratePresetsFromDb() {
+  if (typeof window === "undefined") return null;
+  try {
+    const res = await fetch(PRESETS_API, { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data.presets) ? data.presets : null;
+  } catch {
+    return null;
+  }
+}
+
 // Browser-local preset stores (endpoints, API keys) shared by every CLI tool card
 function createStore({ storageKey, changeEvent, itemField, normalize = (v) => v, defaultName = (v) => v }) {
   const read = () => {
@@ -13,14 +40,37 @@ function createStore({ storageKey, changeEvent, itemField, normalize = (v) => v,
     }
   };
 
-  const write = (items) => {
+  const write = (items, { skipSync = false } = {}) => {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(storageKey, JSON.stringify(items));
     window.dispatchEvent(new CustomEvent(changeEvent));
+    if (!skipSync) syncPresetsToDb(items).catch(() => {});
+  };
+
+  // One-time hydrate/migrate (idempotent).
+  const hydrate = async () => {
+    if (typeof window === "undefined") return;
+    try {
+      const dbPresets = await hydratePresetsFromDb();
+      const local = read();
+      const migrated = window.localStorage.getItem(MIGRATED_KEY) === "1";
+      if (Array.isArray(dbPresets) && dbPresets.length > 0) {
+        write(dbPresets.filter((p) => p?.name && p?.[itemField]), { skipSync: true });
+      } else if (!migrated && local.length > 0) {
+        await syncPresetsToDb(local);
+        window.localStorage.setItem(MIGRATED_KEY, "1");
+      } else if (Array.isArray(dbPresets)) {
+        // DB empty, local empty: just mark migrated
+        if (!migrated) window.localStorage.setItem(MIGRATED_KEY, "1");
+      }
+    } catch {
+      // fail-open
+    }
   };
 
   return {
     read,
+    hydrate,
     subscribe: (handler) => {
       if (typeof window === "undefined") return () => {};
       window.addEventListener(changeEvent, handler);
@@ -66,6 +116,7 @@ const apiKeys = createStore({
 });
 
 export const readPresets = endpoints.read;
+export const hydratePresets = endpoints.hydrate;
 export const subscribePresets = endpoints.subscribe;
 export const upsertPreset = endpoints.upsert;
 export const deletePreset = endpoints.remove;
