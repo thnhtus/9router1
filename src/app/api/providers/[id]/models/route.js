@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getProviderConnectionById } from "@/models";
+import { getProviderConnectionById, addCustomModel } from "@/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { GEMINI_CONFIG, ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
 import { refreshGoogleToken, refreshCodexToken, updateProviderCredentials } from "@/sse/services/tokenRefresh";
@@ -571,6 +571,127 @@ const PROVIDER_MODELS_CONFIG = {
 };
 
 /**
+ * Resolve the live model list for a connection.
+ * Returns { models, warning?, policy?, unavailable?, selectedModels? } on success,
+ * or { error, status? } when the provider cannot be queried / is unsupported.
+ */
+async function resolveConnectionModels(connection) {
+  if (isOpenAICompatibleProvider(connection.provider)) {
+    const baseUrl = connection.providerSpecificData?.baseUrl;
+    if (!baseUrl) {
+      return { error: "No base URL configured for OpenAI compatible provider", status: 400 };
+    }
+    const url = `${baseUrl.replace(/\/$/, "")}/models`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${connection.apiKey}`,
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.log(`Error fetching models from ${connection.provider}:`, errorText);
+      return { error: `Failed to fetch models: ${response.status}`, status: response.status };
+    }
+
+    const data = await response.json();
+    return { models: data.data || data.models || [] };
+  }
+
+  if (isAnthropicCompatibleProvider(connection.provider)) {
+    let baseUrl = connection.providerSpecificData?.baseUrl;
+    if (!baseUrl) {
+      return { error: "No base URL configured for Anthropic compatible provider", status: 400 };
+    }
+
+    baseUrl = baseUrl.replace(/\/$/, "");
+    if (baseUrl.endsWith("/messages")) {
+      baseUrl = baseUrl.slice(0, -9);
+    }
+
+    const url = `${baseUrl}/models`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": connection.apiKey,
+        "anthropic-version": "2023-06-01",
+        "Authorization": `Bearer ${connection.apiKey}`
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.log(`Error fetching models from ${connection.provider}:`, errorText);
+      return { error: `Failed to fetch models: ${response.status}`, status: response.status };
+    }
+
+    const data = await response.json();
+    return { models: data.data || data.models || [] };
+  }
+
+  const config = PROVIDER_MODELS_CONFIG[connection.provider];
+  if (!config) {
+    return { error: `Provider ${connection.provider} does not support models listing`, status: 400 };
+  }
+
+  // Config-driven custom resolver path (OAuth refresh, non-OpenAI shape, etc.)
+  if (typeof config.customResolver === "function") {
+    const result = await config.customResolver(connection);
+    if (result.error) return { error: result.error, status: result.status || 500 };
+    return result;
+  }
+
+  // Get auth token
+  const token = connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey;
+  if (!token) {
+    return { error: "No valid token found", status: 401 };
+  }
+
+  // Build request URL
+  let url = config.url;
+  if (config.authQuery) {
+    url += `?${config.authQuery}=${token}`;
+  }
+
+  // Build headers
+  const headers = { ...config.headers };
+  if (config.authHeader && !config.authQuery) {
+    headers[config.authHeader] = (config.authPrefix || "") + token;
+  }
+
+  const fetchOptions = { method: config.method, headers };
+  if (config.body && config.method === "POST") {
+    fetchOptions.body = JSON.stringify(config.body);
+  }
+
+  const response = await fetch(url, fetchOptions);
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.log(`Error fetching models from ${connection.provider}:`, errorText);
+    return { error: `Failed to fetch models: ${response.status}`, status: response.status };
+  }
+
+  const data = await response.json();
+  return { models: config.parseResponse(data) };
+}
+
+function jsonFromResult(connection, result) {
+  return NextResponse.json({
+    provider: connection.provider,
+    connectionId: connection.id,
+    models: result.models,
+    ...(result.policy ? { policy: result.policy } : {}),
+    ...(result.unavailable ? { unavailable: result.unavailable } : {}),
+    ...(result.selectedModels ? { selectedModels: result.selectedModels } : {}),
+    ...(result.warning ? { warning: result.warning } : {}),
+  });
+}
+
+/**
  * GET /api/providers/[id]/models - Get models list from provider
  */
 export async function GET(_request, { params }) {
@@ -582,154 +703,132 @@ export async function GET(_request, { params }) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
 
-    if (isOpenAICompatibleProvider(connection.provider)) {
-      const baseUrl = connection.providerSpecificData?.baseUrl;
-      if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for OpenAI compatible provider" }, { status: 400 });
-      }
-      const url = `${baseUrl.replace(/\/$/, "")}/models`;
-      const response = await fetch(url, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${connection.apiKey}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status}` },
-          { status: response.status }
-        );
-      }
-
-      const data = await response.json();
-      const models = data.data || data.models || [];
-
-      return NextResponse.json({
-        provider: connection.provider,
-        connectionId: connection.id,
-        models
-      });
+    const result = await resolveConnectionModels(connection);
+    if (result.error) {
+      return NextResponse.json({ error: result.error }, { status: result.status || 500 });
     }
-
-    if (isAnthropicCompatibleProvider(connection.provider)) {
-      let baseUrl = connection.providerSpecificData?.baseUrl;
-      if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for Anthropic compatible provider" }, { status: 400 });
-      }
-
-      baseUrl = baseUrl.replace(/\/$/, "");
-      if (baseUrl.endsWith("/messages")) {
-        baseUrl = baseUrl.slice(0, -9);
-      }
-
-      const url = `${baseUrl}/models`;
-      const response = await fetch(url, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": connection.apiKey,
-          "anthropic-version": "2023-06-01",
-          "Authorization": `Bearer ${connection.apiKey}`
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status}` },
-          { status: response.status }
-        );
-      }
-
-      const data = await response.json();
-      const models = data.data || data.models || [];
-
-      return NextResponse.json({
-        provider: connection.provider,
-        connectionId: connection.id,
-        models
-      });
-    }
-
-    const config = PROVIDER_MODELS_CONFIG[connection.provider];
-    if (!config) {
-      return NextResponse.json(
-        { error: `Provider ${connection.provider} does not support models listing` },
-        { status: 400 }
-      );
-    }
-
-    // Config-driven custom resolver path (OAuth refresh, non-OpenAI shape, etc.)
-    if (typeof config.customResolver === "function") {
-      const result = await config.customResolver(connection);
-      if (result.error) {
-        return NextResponse.json({ error: result.error }, { status: result.status || 500 });
-      }
-      return NextResponse.json({
-        provider: connection.provider,
-        connectionId: connection.id,
-        models: result.models,
-        ...(result.policy ? { policy: result.policy } : {}),
-        ...(result.unavailable ? { unavailable: result.unavailable } : {}),
-        ...(result.selectedModels ? { selectedModels: result.selectedModels } : {}),
-        ...(result.warning ? { warning: result.warning } : {})
-      });
-    }
-
-    // Get auth token
-    const token = connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey;
-    if (!token) {
-      return NextResponse.json({ error: "No valid token found" }, { status: 401 });
-    }
-
-    // Build request URL
-    let url = config.url;
-    if (config.authQuery) {
-      url += `?${config.authQuery}=${token}`;
-    }
-
-    // Build headers
-    const headers = { ...config.headers };
-    if (config.authHeader && !config.authQuery) {
-      headers[config.authHeader] = (config.authPrefix || "") + token;
-    }
-
-    // Make request
-    const fetchOptions = {
-      method: config.method,
-      headers
-    };
-
-    if (config.body && config.method === "POST") {
-      fetchOptions.body = JSON.stringify(config.body);
-    }
-
-    const response = await fetch(url, fetchOptions);
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.log(`Error fetching models from ${connection.provider}:`, errorText);
-      return NextResponse.json(
-        { error: `Failed to fetch models: ${response.status}` },
-        { status: response.status }
-      );
-    }
-
-    const data = await response.json();
-    const models = config.parseResponse(data);
-
-    return NextResponse.json({
-      provider: connection.provider,
-      connectionId: connection.id,
-      models
-    });
+    return jsonFromResult(connection, result);
   } catch (error) {
     console.log("Error fetching provider models:", error);
     return NextResponse.json({ error: "Failed to fetch models" }, { status: 500 });
+  }
+}
+
+// One in-flight sync per connection: a double click must not race two upserts.
+const SYNC_IN_FLIGHT = new Set();
+
+// Live catalogs sometimes carry the owning provider in the id
+// ("nous/stepfun/...", "qoder/auto") while the custom-model store already
+// namespaces by providerAlias. Strip one leading provider prefix.
+function normalizeSyncedModelId(rawId, providerId) {
+  let modelId = String(rawId || "").trim();
+  const prefix = `${providerId}/`;
+  if (modelId.startsWith(prefix) && modelId.length > prefix.length) {
+    modelId = modelId.slice(prefix.length);
+  }
+  return modelId;
+}
+
+// Only chat models belong in the LLM model list: embeddings, transcription and
+// media endpoints are discovered by their own surfaces.
+function isChatModelId(modelId) {
+  const lower = modelId.toLowerCase();
+  return !lower.includes("embed") && !lower.includes("whisper") && !lower.includes("tts") && !lower.includes("dall-e");
+}
+
+/**
+ * POST /api/providers/[id]/models - Sync the provider's model list into the
+ * local custom-model store. Never deletes: user aliases, disabled models, and
+ * existing custom rows are left untouched, and an empty/failed upstream answer
+ * leaves the current list as-is.
+ */
+export async function POST(_request, { params }) {
+  const { id } = await params;
+
+  if (SYNC_IN_FLIGHT.has(id)) {
+    return NextResponse.json(
+      { error: "A model sync is already running for this connection", inProgress: true },
+      { status: 409 }
+    );
+  }
+
+  SYNC_IN_FLIGHT.add(id);
+  try {
+    const connection = await getProviderConnectionById(id);
+    if (!connection) {
+      return NextResponse.json({ error: "Connection not found" }, { status: 404 });
+    }
+
+    const result = await resolveConnectionModels(connection);
+    if (result.error) {
+      return NextResponse.json({ error: result.error }, { status: result.status || 500 });
+    }
+
+    const providerAlias = connection.provider;
+    const liveModels = Array.isArray(result.models) ? result.models : [];
+
+    if (liveModels.length === 0) {
+      return NextResponse.json({
+        success: true,
+        provider: providerAlias,
+        connectionId: connection.id,
+        added: 0,
+        updated: 0,
+        skipped: 0,
+        total: 0,
+        unchanged: true,
+        warning: result.warning || "The provider returned no models; the current list was kept.",
+      });
+    }
+
+    const staticIds = new Set(getStaticProviderModels(providerAlias).map((model) => model.id));
+
+    // Providers that cannot be queried remotely (no API of their own) still get
+    // a working button: the resolver already returns the static catalog for
+    // them, and nothing new is added.
+
+    const seen = new Set();
+    let added = 0;
+    let updated = 0;
+    let skipped = 0;
+
+    for (const model of liveModels) {
+      const modelId = normalizeSyncedModelId(model?.id ?? model?.name, providerAlias);
+      if (!modelId || seen.has(modelId)) { skipped += 1; continue; }
+      seen.add(modelId);
+
+      // Already part of the static catalog or not a chat model: nothing to store.
+      if (staticIds.has(modelId) || !isChatModelId(modelId)) { skipped += 1; continue; }
+
+      try {
+        const created = await addCustomModel({
+          providerAlias,
+          id: modelId,
+          type: "llm",
+          name: model?.name || modelId,
+        });
+        if (created) added += 1;
+        else updated += 1;
+      } catch (error) {
+        console.log(`Failed to persist synced model ${providerAlias}/${modelId}:`, error);
+        skipped += 1;
+      }
+    }
+
+    return NextResponse.json({
+      success: true,
+      provider: providerAlias,
+      connectionId: connection.id,
+      added,
+      updated,
+      skipped,
+      total: seen.size,
+      ...(result.warning ? { warning: result.warning } : {}),
+    });
+  } catch (error) {
+    console.log("Error syncing provider models:", error);
+    return NextResponse.json({ error: "Failed to sync models" }, { status: 500 });
+  } finally {
+    SYNC_IN_FLIGHT.delete(id);
   }
 }

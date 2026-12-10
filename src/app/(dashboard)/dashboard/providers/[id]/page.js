@@ -100,6 +100,7 @@ export default function ProviderDetailPage() {
   const stopOneByOneRef = useRef(false);
   const [importingQoderModels, setImportingQoderModels] = useState(false);
   const [importingClineModels, setImportingClineModels] = useState(false);
+  const [syncingModels, setSyncingModels] = useState(false);
   const { copied, copy } = useCopyToClipboard();
 
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
@@ -737,6 +738,59 @@ export default function ProviderDetailPage() {
       alert(translate("Error fetching models") + ": " + error.message);
     } finally {
       setImportingClineModels(false);
+    }
+  };
+
+  // Sync models: server fetches the provider catalog, upserts new models, and
+  // leaves aliases / disabled / custom rows untouched.
+  const handleSyncModels = async () => {
+    if (syncingModels) return;
+    const targets = connections.length > 0
+      ? connections.filter((c) => c.isActive !== false)
+      : [];
+    if (targets.length === 0) {
+      alert(translate("No active connections to sync models from"));
+      return;
+    }
+
+    setSyncingModels(true);
+    let added = 0;
+    let updated = 0;
+    let warnings = 0;
+    let failed = 0;
+    let firstError = "";
+    try {
+      for (const connection of targets) {
+        const res = await fetch(`/api/providers/${connection.id}/models`, { method: "POST" });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          failed += 1;
+          if (!firstError) firstError = data?.error || `HTTP ${res.status}`;
+          console.log(`Error syncing models from connection ${connection.id}:`, data?.error);
+          continue;
+        }
+        added += data?.added || 0;
+        updated += data?.updated || 0;
+        if (data?.warning || data?.unchanged) warnings += 1;
+      }
+
+      if (added || updated) {
+        await fetchCustomModels();
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
+      }
+
+      let msg = "";
+      if (added) msg += translate("Added") + ` ${added} ` + translate("models");
+      if (updated) msg += (msg ? ", " : "") + translate("updated") + ` ${updated}`;
+      if (!msg) msg = translate("All models already exist, no new models added");
+      if (failed) msg += `. ${failed} ` + translate("connection(s) failed") + (firstError ? ` (${firstError})` : "");
+      if (warnings) msg += `. ` + translate("Some providers returned no models; their lists were kept");
+      alert(msg);
+    } catch (error) {
+      console.log("Error syncing models:", error);
+      alert(translate("Error fetching models") + ": " + error.message);
+    } finally {
+      setSyncingModels(false);
     }
   };
 
@@ -1886,6 +1940,18 @@ export default function ProviderDetailPage() {
                   {!isCompatible && !testingAllModels && failedIds.length > 0 && (
                     <Button size="sm" variant="secondary" icon="error" onClick={() => handleDisableAll(failedIds, "Disable Failed Models")}>
                       {`Disable Failed (${failedIds.length})`}
+                    </Button>
+                  )}
+                  {connections.some((connection) => connection.isActive !== false) && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={syncingModels ? "progress_activity" : "sync"}
+                      onClick={handleSyncModels}
+                      disabled={syncingModels}
+                      title="Fetch the latest model list from this provider"
+                    >
+                      {syncingModels ? "Syncing..." : "Sync models"}
                     </Button>
                   )}
                   {!isCompatible && (connections.length > 0 || isFreeNoAuth) && testIds.length > 0 && (

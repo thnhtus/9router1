@@ -10,74 +10,97 @@
 
 ## User Scenarios & Testing *(mandatory)*
 
-<!--
-  IMPORTANT: User stories should be PRIORITIZED as user journeys ordered by importance.
-  Each user story/journey must be INDEPENDENTLY TESTABLE - meaning if you implement just ONE of them,
-  you should still have a viable MVP (Minimum Viable Product) that delivers value.
+### User Story 1 - One-Click Model List Refresh (Priority: P1)
 
-  Assign priorities (P1, P2, P3, etc.) to each story, where P1 is the most critical.
-  Think of each story as a standalone slice of functionality that can be:
-  - Developed independently
-  - Tested independently
-  - Deployed independently
-  - Demonstrated to users independently
--->
+Trên trang chi tiết của từng provider, người dùng thấy nút **"Sync models"** cạnh danh sách model. Bấm nút này sẽ tự động lấy danh sách model mới nhất từ nguồn của provider và cập nhật lại danh sách đang hiển thị, để người dùng không phải tự thêm từng model khi provider ra mắt hoặc gỡ bỏ model.
 
-### User Story 1 - Sync Provider Models (Priority: P1)
+**Why this priority**: Danh sách model hiện tại là dữ liệu tĩnh/cũ, nên khi provider thay đổi model người dùng phải thêm tay hoặc chờ chu kỳ đồng bộ nền. Một nút sync chủ động giải quyết trực tiếp pain point này và là giá trị cốt lõi của feature.
 
-[Description] A user can trigger an automatic sync of the model list for a specific provider to refresh the displayed models from the upstream source, ensuring the UI shows the latest available models while preserving customizations like aliases, disabled models, and pricing overrides.
-
-**Why this priority**: This feature enables users to maintain accurate model information without manual intervention, which is critical for providers who rely on up-to-date model availability for their services. It addresses a common pain point where model lists become stale due to provider updates.
-
-**Independent Test**: The user can click the "Sync models" button on a provider's model list page, observe a loading indicator, and verify that the model list updates to reflect the latest available models from the provider's API while preserving any custom models or aliases the user has created.
+**Independent Test**: Mở trang chi tiết một provider đã có kết nối, bấm "Sync models", quan sát trạng thái đang tải, rồi xác nhận danh sách model được cập nhật theo dữ liệu mới nhất từ provider mà không mất các model/alias người dùng đã tuỳ chỉnh.
 
 **Acceptance Scenarios**:
 
-1. **Given** a provider with a models list displayed, **When** the user clicks the "Sync models" button, **Then** a loading indicator appears, the system fetches the latest models from the provider's API, and the model list updates to reflect the new data.
+1. **Given** một provider có kết nối hợp lệ và danh sách model đang hiển thị, **When** người dùng bấm "Sync models", **Then** nút chuyển sang trạng thái đang đồng bộ, danh sách model được làm mới từ nguồn của provider, và thông báo thành công xuất hiện khi hoàn tất.
+2. **Given** người dùng đã thêm custom model / alias / tắt bớt model trước đó, **When** sync hoàn tất, **Then** toàn bộ tuỳ chỉnh của người dùng vẫn được giữ nguyên và chỉ phần model đến từ provider được cập nhật.
+3. **Given** sync thất bại (provider không phản hồi, lỗi xác thực, hoặc trả dữ liệu không hợp lệ), **When** lỗi xảy ra, **Then** hệ thống hiển thị thông báo lỗi rõ ràng, danh sách model hiện tại không bị xoá hay hỏng, và người dùng có thể thử lại.
 
-2. **Given** the user has customized the model list (added aliases, disabled models, or created custom models), **When** the sync completes, **Then** all user customizations are preserved and the model list reflects the latest provider data.
+---
 
-3. **Given** the sync operation fails due to network or API errors, **Then** the system shows an appropriate error message and allows the user to retry.
+### User Story 2 - Safe Sync Without Data Loss (Priority: P1)
 
-4. **Given** the sync operation is in progress, **When** the user clicks "Sync models" again, **Then** the system prevents concurrent syncs and shows a message indicating that a sync is already in progress.
+Khi đồng bộ, hệ thống chỉ cập nhật phần model lấy từ provider và tuyệt đối không làm mất dữ liệu người dùng đã tạo: custom model, alias, model bị tắt, và các override (giá, giới hạn, metadata). Nếu nguồn provider trả về danh sách rỗng hoặc lỗi một phần, danh sách cũ được giữ nguyên thay vì bị xoá trắng.
 
-5. **Given** the provider API returns an invalid response, **Then** the system handles the error gracefully without breaking the UI and shows a meaningful error message.
+**Why this priority**: Mất dữ liệu tuỳ chỉnh khi sync là rủi ro nghiêm trọng nhất của feature; nếu không đảm bảo an toàn thì người dùng sẽ không dám dùng nút sync.
+
+**Independent Test**: Tạo sẵn custom model, alias, model bị tắt cho một provider, chạy sync với dữ liệu nguồn thay đổi (thêm model mới, bớt model cũ, trả rỗng), rồi kiểm tra lại toàn bộ tuỳ chỉnh và hành vi giữ nguyên danh sách khi nguồn rỗng/lỗi.
+
+**Acceptance Scenarios**:
+
+1. **Given** provider trả về danh sách model rỗng hoặc không đọc được, **When** sync chạy, **Then** hệ thống báo không có thay đổi và giữ nguyên danh sách hiện tại, không xoá model nào.
+2. **Given** provider trả về một số model lỗi định dạng trong khi các model khác hợp lệ, **When** sync chạy, **Then** chỉ các model hợp lệ được thêm/cập nhật và model lỗi bị bỏ qua kèm ghi nhận, không làm hỏng toàn bộ lần sync.
+3. **Given** một model từng có trong danh sách nhưng không còn xuất hiện ở nguồn provider, **When** sync chạy, **Then** model đó không bị xoá khỏi cấu hình người dùng mà chỉ được đánh dấu/ẩn theo lựa chọn của người dùng.
+
+---
+
+### User Story 3 - Concurrent & Unsupported Provider Handling (Priority: P2)
+
+Người dùng không thể kích hoạt nhiều lần sync đồng thời cho cùng một provider; nếu bấm lần nữa khi đang chạy, hệ thống thông báo đang đồng bộ. Với provider không hỗ trợ liệt kê model, nút sync không xuất hiện hoặc bị vô hiệu kèm giải thích.
+
+**Why this priority**: Tránh request trùng lặp/race condition làm hỏng dữ liệu, đồng thời giữ trải nghiệm rõ ràng với provider không hỗ trợ.
+
+**Independent Test**: Bấm sync liên tiếp nhiều lần và xác nhận chỉ một lần chạy; mở một provider không hỗ trợ liệt kê model và xác nhận nút sync bị ẩn/vô hiệu kèm lý do.
+
+**Acceptance Scenarios**:
+
+1. **Given** một sync đang chạy cho provider X, **When** người dùng bấm "Sync models" lần nữa, **Then** hệ thống không khởi tạo sync thứ hai và hiển thị trạng thái đang đồng bộ.
+2. **Given** provider không hỗ trợ lấy danh sách model từ nguồn, **When** người dùng mở trang provider đó, **Then** nút "Sync models" bị ẩn hoặc vô hiệu kèm thông báo lý do.
+3. **Given** provider cần xác thực nhưng kết nối đã hết hạn, **When** người dùng bấm "Sync models", **Then** hệ thống báo lỗi xác thực và hướng dẫn kết nối lại thay vì thất bại im lặng.
+
+---
 
 ### Edge Cases
 
-- What happens when the provider API is temporarily unavailable?
-- How does the system handle rate limiting from the provider's API?
-- Should the sync button be disabled during concurrent sync operations?
+- Provider tạm thời không khả dụng hoặc phản hồi quá chậm (timeout).
+- Provider áp giới hạn tần suất (rate limit) khi sync.
+- Nguồn trả về danh sách rỗng, trùng lặp, hoặc model có ID không hợp lệ.
+- Người dùng rời trang hoặc đóng tab khi sync đang chạy.
+- Provider trả về model mới nhưng thiếu thông tin hiển thị (tên, mô tả, khả năng).
+- Hai tab cùng mở một provider và cùng bấm sync.
 
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
 
-- **FR-001**: System MUST provide a "Sync models" button on provider detail pages where models are displayed.
-- **FR-002**: System MUST initiate a sync operation that fetches the latest models from the provider's API endpoint.
-- **FR-003**: System MUST preserve user customizations (aliases, disabled models, pricing overrides) during sync.
-- **FR-003**: System MUST show a loading state during sync operations.
-- **FR-004**: System MUST show success/failure feedback after sync completes.
-- **FR-005**: System MUST prevent concurrent sync operations for the same provider.
+- **FR-001**: Hệ thống MUST hiển thị nút "Sync models" trên trang chi tiết của mỗi provider có hỗ trợ lấy danh sách model.
+- **FR-002**: Khi người dùng bấm nút, hệ thống MUST tự động lấy danh sách model mới nhất từ nguồn của provider và cập nhật danh sách đang hiển thị.
+- **FR-003**: Hệ thống MUST hiển thị trạng thái đang đồng bộ trên nút và vô hiệu hoá nút trong suốt quá trình sync.
+- **FR-004**: Hệ thống MUST hiển thị kết quả sau khi sync xong: thành công (kèm số model thêm/cập nhật) hoặc lỗi (kèm lý do và gợi ý khắc phục).
+- **FR-005**: Hệ thống MUST giữ nguyên toàn bộ tuỳ chỉnh của người dùng (custom model, alias, model bị tắt, override) trong mọi lần sync.
+- **FR-006**: Hệ thống MUST không xoá danh sách model hiện tại khi nguồn trả về rỗng, lỗi, hoặc dữ liệu không hợp lệ.
+- **FR-007**: Hệ thống MUST ngăn nhiều sync đồng thời cho cùng một provider và thông báo khi người dùng cố kích hoạt lần nữa.
+- **FR-008**: Hệ thống MUST ẩn hoặc vô hiệu hoá nút sync cho provider không hỗ trợ liệt kê model, kèm giải thích cho người dùng.
+- **FR-009**: Hệ thống MUST xử lý lỗi xác thực/kết nối hết hạn với thông báo rõ ràng và hướng dẫn kết nối lại.
 
 ### Key Entities *(include if feature involves data)*
 
-- **Provider**: The service provider (e.g., OpenAI, Anthropic, Claude) that hosts the models.
-- **Model**: A specific model instance offered by the provider (e.g., "gpt-4o", "claude-3-sonnet").
-- **Catalog**: The system's internal representation of available models, including user customizations.
+- **Provider**: Dịch vụ cung cấp model (ví dụ: OpenAI, Anthropic, Gemini), có kết nối và nguồn danh sách model riêng.
+- **Model**: Một model cụ thể do provider cung cấp, gồm ID, tên hiển thị và các thuộc tính (khả năng, giới hạn, giá).
+- **Model List**: Danh sách model hiện hành của provider trong hệ thống, bao gồm model lấy từ nguồn và model người dùng tự thêm.
+- **User Customization**: Các thay đổi do người dùng tạo trên danh sách model (alias, tắt/bật, override, custom model) phải được bảo toàn qua sync.
 
 ## Success Criteria *(mandatory)*
 
 ### Measurable Outcomes
 
-- **SC-001**: Users can trigger a sync and observe a loading indicator within 1 second.
-- **SC-002**: Sync operation completes successfully for 95% of provider connections.
-- **SC-003**: User customizations are preserved in 100% of sync operations.
-- **SC-004**: Error handling is successful in 99% of failure cases (no UI breakage).
+- **SC-001**: Người dùng thấy phản hồi khi bấm "Sync models" trong vòng dưới 1 giây (trạng thái đang đồng bộ).
+- **SC-002**: 95% lần sync với provider còn hoạt động hoàn tất thành công và danh sách model được cập nhật.
+- **SC-003**: 100% lần sync giữ nguyên tuỳ chỉnh của người dùng (custom model, alias, model bị tắt, override).
+- **SC-004**: 100% trường hợp lỗi (nguồn rỗng, lỗi mạng, lỗi xác thực) không làm mất hay hỏng danh sách model hiện có.
+- **SC-005**: Người dùng hoàn thành việc làm mới danh sách model trong dưới 10 giây với provider phản hồi bình thường.
 
 ## Assumptions
 
-- Providers expose a reliable API endpoint for fetching the latest model catalog.
-- User customizations (aliases, disabled models, etc.) are stored in the system's database and can be preserved during sync.
-- The system has appropriate permissions to access provider APIs for the authenticated user.
-- The provider's model catalog structure is compatible with the system's catalog format.
+- Mỗi provider có một nguồn danh sách model truy vấn được khi kết nối còn hợp lệ; provider không có nguồn này sẽ không hiển thị nút sync.
+- Tuỳ chỉnh của người dùng được lưu tách biệt với dữ liệu model lấy từ provider, nên có thể bảo toàn khi cập nhật.
+- Hệ thống đã có sẵn thông báo (toast/notification) và trạng thái tải để tái sử dụng cho phản hồi sync.
+- Việc sync được thực hiện theo yêu cầu người dùng, không thay thế cơ chế đồng bộ định kỳ hiện có.
