@@ -477,6 +477,9 @@ export const COMBO_BENCH_MS = {
 };
 export const COMBO_BENCH_DEPRECATED_MS = 24 * 60 * 60 * 1000;
 export const COMBO_BENCH_DEFAULT_MS = 30 * 1000;
+// Ceiling for exponential bench growth: a member that keeps failing never holds a longer
+// window than an hour, so a recovered member is reconsidered at least once an hour.
+export const COMBO_BENCH_MAX_MS = 60 * 60 * 1000;
 // One recoverable failure is normal traffic; only a repeat means the member is unhealthy.
 export const COMBO_BENCH_MIN_FAILS = 2;
 
@@ -484,6 +487,18 @@ export const COMBO_BENCH_MIN_FAILS = 2;
 export function benchMsFor(errKind) {
   const ms = COMBO_BENCH_MS[errKind];
   return ms === undefined ? 0 : ms;
+}
+
+/**
+ * Exponential bench window for the n-th consecutive temporary failure:
+ * base(kind) doubled per repeat, capped at COMBO_BENCH_MAX_MS. A credential/quota
+ * outage usually outlives one fixed window, so a repeat must hold longer, not the same.
+ * Unknown kinds fall back to the default window.
+ */
+export function nextBenchMs(benchFails, errKind) {
+  const base = benchMsFor(errKind) || COMBO_BENCH_DEFAULT_MS;
+  const n = Math.max(1, Number(benchFails) || 1);
+  return Math.min(base * 2 ** (n - 1), COMBO_BENCH_MAX_MS);
 }
 
 /**
@@ -497,7 +512,9 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
   const m = s.members.get(model) || {};
   m.lastSeq = s.seq;
   if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; if (errKind) m.lastFailKind = errKind; }
-  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; delete m.deprecated; m.ok = (m.ok || 0) + 1; m.failStreak = 0; delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
+  // A success is evidence, not proof: decrement the removal counter instead of resetting it,
+  // so a member that mostly fails (6353 fails / 131 ok) cannot clear its streak with one answer.
+  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; delete m.deprecated; m.ok = (m.ok || 0) + 1; m.failStreak = Math.max(0, (m.failStreak || 0) - 1); delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
   if (errText) {
     m.lastError = String(errText).slice(0, 500);
     m.lastErrorAt = new Date().toISOString();
@@ -505,7 +522,9 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
   if (failed && !dead) {
     const prevBenchUntil = m.benchUntil || 0;
     m.benchFails = (m.benchFails || 0) + 1;
-    const benchMs = m.benchFails >= COMBO_BENCH_MIN_FAILS ? benchMsFor(errKind) : 0;
+    // Exponential: each repeat doubles the window (capped), so an ongoing quota/credential
+    // outage stops leading instead of returning every fixed window.
+    const benchMs = m.benchFails >= COMBO_BENCH_MIN_FAILS ? nextBenchMs(m.benchFails, errKind) : 0;
     if (benchMs > 0) {
       const now = Date.now();
       m.benchUntil = now + benchMs;

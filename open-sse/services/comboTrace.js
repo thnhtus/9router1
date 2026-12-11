@@ -104,4 +104,23 @@ export const listComboTraces = () => {
   hydrate().catch(() => {});
   return store.runs;
 };
+
+/**
+ * Aggregate failed-attempt cost over traces: how many attempts failed and how much
+ * wall-clock they burned. This is the number that explains combo latency (FR-014);
+ * a trace attempt is failed when its status is "failed".
+ */
+export function summarizeAttemptWaste(runs = listComboTraces()) {
+  let requests = 0, failedAttempts = 0, wastedMs = 0;
+  for (const run of runs || []) {
+    if (!Array.isArray(run?.attempts)) continue;
+    requests++;
+    for (const a of run.attempts) {
+      if (a?.status !== "failed") continue;
+      failedAttempts++;
+      wastedMs += Number(a.ms) || 0;
+    }
+  }
+  return { requests, failedAttempts, wastedMs };
+}
 export function getCurrentCombo() { const ctx = als.getStore(); return ctx?.run?.combo || null; }

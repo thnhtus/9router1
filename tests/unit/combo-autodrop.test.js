@@ -17,18 +17,22 @@ afterEach(() => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-it("drops after 5 dead routings, resets on success, ignores request-scoped, keeps last member", async () => {
+it("drops after 5 dead routings, decrements on success, ignores request-scoped, keeps last member", async () => {
   const repo = await import("@/lib/db/repos/combosRepo.js");
   const { markComboMember, COMBO_DROP_FAILS, getComboHealthMap } = await import("../../open-sse/services/combo.js");
   await repo.createCombo({ name: "c", models: ["a", "b"] });
 
   for (let i = 0; i < COMBO_DROP_FAILS - 1; i++) expect(markComboMember("c", "a", true)).toBeNull();
-  markComboMember("c", "a"); // success resets streak
-  for (let i = 0; i < 10; i++) markComboMember("c", "a", true, false); // request-scoped: no count
-  expect((await getComboHealthMap()).c).toBeUndefined();
+  markComboMember("c", "a"); // success decrements the streak by 1 (never resets)
+  for (let i = 0; i < 10; i++) markComboMember("c", "a", true, false); // request-scoped: no count, but a bench can remain
+  // The member keeps its residual failStreak (4 → 3) and may still be benched; it must not be removed.
+  const afterScoped = (await getComboHealthMap()).c?.a;
+  expect(afterScoped?.failStreak).toBe(COMBO_DROP_FAILS - 2);
+  expect(afterScoped?.removedAt ?? null).toBeNull();
 
-  for (let i = 0; i < COMBO_DROP_FAILS - 1; i++) markComboMember("c", "a", true);
-  expect((await getComboHealthMap()).c.a.failStreak).toBe(4);
+  // One permanent failure later the streak reaches the threshold and drops (4 → 5).
+  for (let i = 0; i < COMBO_DROP_FAILS - 4; i++) markComboMember("c", "a", true);
+  expect((await getComboHealthMap()).c.a.failStreak).toBe(COMBO_DROP_FAILS - 1);
   expect(await markComboMember("c", "a", true)).toBe(true);
   expect((await repo.getComboByName("c")).models).toEqual(["b"]);
   expect((await getComboHealthMap()).c.a.removedAt).toBeTruthy();
