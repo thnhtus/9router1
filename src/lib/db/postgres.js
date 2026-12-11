@@ -30,7 +30,7 @@ export function getPostgresHealth() {
 
 async function loadPg() {
   try {
-    const mod = await import("pg");
+    const mod = await import(/* webpackIgnore: true */ "pg");
     return mod.default || mod;
   } catch (err) {
     globalState.error = `pg unavailable: ${err?.message || err}`;

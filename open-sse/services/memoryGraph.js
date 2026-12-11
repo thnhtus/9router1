@@ -13,7 +13,7 @@ async function getSaver() {
   if (_saver) return _saver;
   if (isPostgresEnabled()) {
     try {
-      const mod = await import("@langchain/langgraph-checkpoint-postgres");
+      const mod = await import(/* webpackIgnore: true */ "@langchain/langgraph-checkpoint-postgres");
       const PostgresSaver = mod.PostgresSaver || mod.default?.PostgresSaver;
       if (PostgresSaver && process.env.DATABASE_URL) {
         _saver = await PostgresSaver.fromConnString(process.env.DATABASE_URL);
