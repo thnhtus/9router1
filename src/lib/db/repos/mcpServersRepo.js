@@ -278,6 +278,19 @@ export async function updateMcpServerRuntimeState(id, { cachedTools, lastError, 
   );
 }
 
+/**
+ * Flip a server to "the Hub handles OAuth for this upstream".
+ * Only touches authMode (+ optional lastError), so the rest of the config is preserved.
+ */
+export async function markServerHubOAuth(id, { lastError } = {}) {
+  const server = await getMcpServerById(id);
+  if (!server) return null;
+  // Only HTTP/SSE upstreams can be driven by the Hub's OAuth client.
+  if (server.transport !== "http" && server.transport !== "sse") return server;
+  const config = { ...server.config, authMode: "hub_oauth" };
+  return updateMcpServer(id, { config, ...(lastError !== undefined ? { lastError } : {}) });
+}
+
 export async function deleteMcpServer(id) {
   const db = await getAdapter();
   await deleteOAuthRecord(id).catch(() => {});

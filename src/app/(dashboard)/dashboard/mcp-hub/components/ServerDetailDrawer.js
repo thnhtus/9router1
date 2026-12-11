@@ -495,7 +495,7 @@ export default function ServerDetailDrawer({
                               : "Not connected"}
                       </div>
                       <div className="mt-0.5 text-[11px] text-muted-foreground">
-                        {server.oauthMeta?.issuer ? `Issuer: ${server.oauthMeta.issuer}` : "Sign in once via 9Router Hub to enable Code Mode & all harnesses."}
+                        {server.oauthMeta?.issuer ? `Issuer: ${server.oauthMeta.issuer}` : "Connect once here — the Hub keeps the tokens and refreshes them, so Pi and every other harness just call the tools through /mcp."}
                         {server.oauthMeta?.scope ? ` · Scope: ${server.oauthMeta.scope}` : ""}
                         {server.oauthMeta?.expiresAt ? ` · Expires ${formatDateTime(server.oauthMeta.expiresAt)}` : ""}
                       </div>

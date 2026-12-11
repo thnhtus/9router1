@@ -5,14 +5,17 @@ import crypto from "node:crypto";
 import {
   listMcpServers,
   getMcpServerById,
+  markServerHubOAuth,
   resolveServerAuthMode,
   updateMcpServerRuntimeState,
   ensureBuiltinMemoryServer,
 } from "@/lib/db/repos/mcpServersRepo.js";
 import { clearOAuthTokens } from "@/lib/db/repos/mcpOAuthRepo.js";
 import {
+  buildOAuthRequiredMessage,
   createHubOAuthProvider,
   getOAuthRedactionValues,
+  isOAuthChallengeError,
   McpOAuthRequiredError,
   withRefreshLock,
 } from "./oauthProvider.js";
@@ -199,7 +202,7 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
         throw new McpOAuthRequiredError(
           base.id,
           base.slug,
-          `OAuth authentication required for "${base.name}". Click Connect OAuth in Dashboard → MCP Hub.`
+          buildOAuthRequiredMessage({ slug: base.slug, name: base.name })
         );
       }
       const rawProvider = createHubOAuthProvider(effectiveRecord, { mode: "background" });
@@ -245,6 +248,23 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
       }
       return client;
     } catch (err) {
+      // An HTTP/SSE upstream that rejects us with an OAuth challenge is not a dead
+      // server: flip it to hub-managed OAuth so the dashboard can offer Connect OAuth,
+      // and hand the caller an actionable error instead of a raw 401 (FR-008/FR-009).
+      if (
+        authMode === "none" &&
+        (effectiveRecord.transport === "http" || effectiveRecord.transport === "sse") &&
+        isOAuthChallengeError(err)
+      ) {
+        const message = buildOAuthRequiredMessage({ slug: base.slug, name: base.name });
+        await markServerHubOAuth(base.id, { lastError: message }).catch(() => {});
+        if (!ephemeral) {
+          await updateMcpServerRuntimeState(serverId, { lastError: message }).catch(() => {});
+        } else {
+          state.clients.delete(key);
+        }
+        throw new McpOAuthRequiredError(base.id, base.slug, message);
+      }
       if (!ephemeral) {
         await updateMcpServerRuntimeState(serverId, {
           lastError: err.message,
@@ -306,19 +326,20 @@ async function profileSecrets(routeMap, credential = null) {
         }
       }
     }
-    if (resolveServerAuthMode(route.server.config) === "hub_oauth") {
-      const oauthVals = await getOAuthRedactionValues(route.server.id).catch(() => []);
-      for (const v of oauthVals) values.push(v);
-    }
+    // Always attempt OAuth redaction: a server may still hold tokens from a previous
+    // hub_oauth session even after being switched back to a manual auth mode.
+    const oauthVals = await getOAuthRedactionValues(route.server.id).catch(() => []);
+    for (const v of oauthVals) values.push(v);
   }
   // Secret helpers expect the { env, headers } shape.
   return { env: {}, headers: Object.fromEntries(values.map((v, i) => [`s${i}`, v])) };
 }
 
 async function handleUpstreamAuthFailure(server, err) {
-  const isOAuthErr = err?.code === "OAUTH_REAUTH_REQUIRED" || /Unauthorized/i.test(String(err?.message || ""));
-  if (!isOAuthErr || resolveServerAuthMode(server?.config) !== "hub_oauth") return;
-  const msg = `OAuth session expired or revoked for "${server.name}". Reconnect OAuth in Dashboard → MCP Hub.`;
+  if (!isOAuthChallengeError(err)) return;
+  const authMode = resolveServerAuthMode(server?.config);
+  if (authMode !== "hub_oauth" && authMode !== "none") return;
+  const msg = buildOAuthRequiredMessage({ slug: server?.slug, name: server?.name });
   await clearOAuthTokens(server.id, { status: "needs_auth", lastError: msg }).catch(() => {});
   await stopServer(server.id).catch(() => {});
 }
@@ -428,8 +449,10 @@ export async function getProfileAggregatedTools(profileSlug, { connectMissing = 
           return { server, profileToolFilter, tools: client.tools };
         } catch (err) {
           errors.push({ serverId: server.id, slug: server.slug, error: err.message });
-          // Fall back to empty tools when upstream is unreachable so callers don't try to call dead tools
-          return { server, profileToolFilter, tools: [] };
+          // Keep the last known tool list when the upstream is merely unauthenticated or
+          // unreachable: a hub_oauth server still needs its tools routable so tools/call can
+          // answer with the actionable "reconnect OAuth" error instead of "tool not found".
+          return { server, profileToolFilter, tools: server.cachedTools || [] };
         }
       }
       const live = getState().clients.get(server.id);

@@ -9,19 +9,24 @@
  *   - A server that was stopped is disconnected again after the probe, so a
  *     test never leaves a new process/socket alive.
  *   - Direct-OAuth servers are skipped (their handshake happens in a harness popup).
+ *   - An HTTP/SSE server that answers with an OAuth challenge is flipped to hub-managed
+ *     OAuth (authMode=hub_oauth) instead of surfacing a raw 401 to the caller.
  *
  * `deps` are injectable so this can be unit-tested without spawning anything.
  */
-import { getMcpServerById, resolveServerAuthMode } from "@/lib/db/repos/mcpServersRepo.js";
+import { getMcpServerById, markServerHubOAuth, resolveServerAuthMode } from "@/lib/db/repos/mcpServersRepo.js";
 import { ensureConnected, getServerRuntime, stopServer } from "./hubManager.js";
+import { buildOAuthRequiredMessage, isOAuthChallengeError } from "./oauthProvider.js";
 
 const SUPPORTED_TRANSPORTS = new Set(["stdio", "http", "sse", "builtin"]);
+const OAUTH_CAPABLE_TRANSPORTS = new Set(["http", "sse"]);
 
 const defaultDeps = {
   getServer: (id) => getMcpServerById(id, { includeSecrets: true }),
   getRuntime: getServerRuntime,
   ensureConnected,
   stopServer,
+  markHubOAuth: (id) => markServerHubOAuth(id),
   now: () => Date.now(),
 };
 
@@ -67,12 +72,44 @@ export async function probeServerConnection(serverId, deps = {}) {
   try {
     client = await d.ensureConnected(serverId);
   } catch (e) {
-    error = e?.message ?? String(e);
+    error = e;
   }
   const latencyMs = Math.max(0, d.now() - startedAt);
 
   if (error) {
-    return { ok: false, code: "connect_failed", transport, latencyMs, wasRunning, error };
+    const authChallenge = isOAuthChallengeError(error);
+    if (authChallenge && OAUTH_CAPABLE_TRANSPORTS.has(transport)) {
+      // Auto-tag the server so the dashboard offers "Connect OAuth" next time.
+      let nextAuthMode = authMode;
+      if (authMode === "none") {
+        try {
+          await d.markHubOAuth(serverId);
+          nextAuthMode = "hub_oauth";
+        } catch {
+          /* best-effort: the probe result is still actionable */
+        }
+      }
+      return {
+        ok: false,
+        skipped: false,
+        code: "oauth_required",
+        needsOAuth: true,
+        authMode: nextAuthMode,
+        transport,
+        latencyMs,
+        wasRunning,
+        error: error?.message ?? String(error),
+        message: buildOAuthRequiredMessage({ slug: server.slug, name: server.name }),
+      };
+    }
+    return {
+      ok: false,
+      code: "connect_failed",
+      transport,
+      latencyMs,
+      wasRunning,
+      error: error?.message ?? String(error),
+    };
   }
 
   // connect() already ran initialize + tools/list, so client.tools is fresh.

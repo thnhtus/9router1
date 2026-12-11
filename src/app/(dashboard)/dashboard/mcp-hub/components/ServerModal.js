@@ -306,7 +306,7 @@ export default function ServerModal({
                 className="h-9 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground focus:border-primary focus:outline-none"
               >
                 <option value="none">Standard (static headers / none)</option>
-                <option value="hub_oauth">Hub OAuth (recommended — works in Code Mode)</option>
+                <option value="hub_oauth">Hub OAuth (recommended — Hub keeps & refreshes the tokens; clients just call /mcp)</option>
                 <option value="direct_oauth">Direct OAuth (harness-side browser login only)</option>
               </select>
               <p className="mt-1 text-[11px] text-muted-foreground">

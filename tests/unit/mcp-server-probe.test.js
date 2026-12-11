@@ -16,6 +16,7 @@ function makeDeps(overrides = {}) {
     getRuntime: vi.fn(async () => ({ status: "stopped" })),
     ensureConnected: vi.fn(async () => ({ tools: [{ name: "a" }, { name: "b" }, { name: "c" }] })),
     stopServer: vi.fn(async () => ({ status: "stopped" })),
+    markHubOAuth: vi.fn(async () => ({ id: "s1", config: { authMode: "hub_oauth" } })),
     // Monotonic fake clock: 10ms per call.
     now: (() => {
       let t = 1000;
@@ -56,13 +57,54 @@ describe("probeServerConnection", () => {
   it("returns ok:false with the connect error instead of throwing", async () => {
     const deps = makeDeps({
       ensureConnected: vi.fn(async () => {
-        throw new Error("HTTP 401 Unauthorized");
+        throw new Error("connect ECONNREFUSED 127.0.0.1:9");
       }),
     });
     const out = await probeServerConnection("s1", deps);
 
-    expect(out).toMatchObject({ ok: false, code: "connect_failed", error: "HTTP 401 Unauthorized" });
+    expect(out).toMatchObject({ ok: false, code: "connect_failed", error: "connect ECONNREFUSED 127.0.0.1:9" });
     expect(deps.stopServer).not.toHaveBeenCalled();
+    expect(deps.markHubOAuth).not.toHaveBeenCalled();
+  });
+
+  // FR-008: an HTTP server that answers with an OAuth challenge is auto-tagged
+  // as hub-managed OAuth so the dashboard can offer "Connect OAuth".
+  it("auto-tags an HTTP server as hub_oauth when the handshake returns 401", async () => {
+    const deps = makeDeps({
+      ensureConnected: vi.fn(async () => {
+        const err = new Error("HTTP 401 Unauthorized");
+        err.status = 401;
+        throw err;
+      }),
+    });
+    const out = await probeServerConnection("s1", deps);
+
+    expect(out).toMatchObject({
+      ok: false,
+      code: "oauth_required",
+      needsOAuth: true,
+      authMode: "hub_oauth",
+      transport: "http",
+    });
+    expect(out.message).toContain('OAuth required for server "github"');
+    expect(deps.markHubOAuth).toHaveBeenCalledTimes(1);
+    expect(deps.markHubOAuth).toHaveBeenCalledWith("s1");
+  });
+
+  // FR-009: stdio servers keep env/header auth — never auto-tagged.
+  it("does not auto-tag stdio servers even on an auth-like error", async () => {
+    const deps = makeDeps({
+      getServer: vi.fn(async () => ({ ...httpServer, transport: "stdio", config: { command: "node" } })),
+      ensureConnected: vi.fn(async () => {
+        const err = new Error("HTTP 401 Unauthorized");
+        err.status = 401;
+        throw err;
+      }),
+    });
+    const out = await probeServerConnection("s1", deps);
+
+    expect(out).toMatchObject({ ok: false, code: "connect_failed" });
+    expect(deps.markHubOAuth).not.toHaveBeenCalled();
   });
 
   it("skips Direct-OAuth servers without touching the hub", async () => {

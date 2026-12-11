@@ -205,6 +205,57 @@ describe("HubOAuthProvider & flows", () => {
     expect(cbRes.ok).toBe(true);
   });
 
+  it("rejects a replayed callback without wiping credentials already stored", async () => {
+    const srv = await createMcpServer({
+      slug: "replay-srv",
+      name: "Replay Server",
+      transport: "http",
+      config: { url: `http://127.0.0.1:${port}/mcp`, authMode: "hub_oauth", allowLocalNetwork: true },
+    });
+
+    const startRes = await startHubOAuthFlow(srv, {
+      redirectUri: "http://127.0.0.1:20128/api/mcp-hub/oauth/callback",
+    });
+    const challenge = new URL(startRes.authorizationUrl).searchParams.get("code_challenge");
+    const code = mock.issueCode(challenge);
+
+    const first = await completeHubOAuthCallback({ state: startRes.state, code });
+    expect(first.ok).toBe(true);
+    const connected = await getOAuthRecord(srv.id, { includeSecrets: true });
+    expect(connected.status).toBe("connected");
+    expect(connected.meta.hasTokens).toBe(true);
+
+    // Double-submit / browser refresh: the single-use state is gone.
+    const second = await completeHubOAuthCallback({ state: startRes.state, code });
+    expect(second.ok).toBe(false);
+    expect(second.error).toMatch(/Invalid or expired OAuth state/);
+
+    // The successful login must survive the replay.
+    const after = await getOAuthRecord(srv.id, { includeSecrets: true });
+    expect(after.status).toBe("connected");
+    expect(after.meta.hasTokens).toBe(true);
+    expect(after.credentials.tokens.access_token).toBe("access_initial_token_123456");
+  });
+
+  it("runs a single flight for concurrent refresh-lock callers", async () => {
+    let calls = 0;
+    const callers = Array.from({ length: 5 }, () =>
+      withRefreshLock("flight-srv", async () => {
+        calls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return "done";
+      })
+    );
+    await expect(Promise.all(callers)).resolves.toEqual(["done", "done", "done", "done", "done"]);
+    expect(calls).toBe(1);
+
+    // The lock is released once the flight settles, so the next caller runs again.
+    await withRefreshLock("flight-srv", async () => {
+      calls += 1;
+    });
+    expect(calls).toBe(2);
+  });
+
   it("coalesces concurrent refreshes via withRefreshLock and transitions to needs_auth on failure", async () => {
     const srv = await createMcpServer({
       slug: "refresh-srv",
