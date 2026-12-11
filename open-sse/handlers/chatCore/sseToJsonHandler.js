@@ -1,5 +1,6 @@
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+import { extractToolSchemaMap, normalizeResponseToolCalls } from "../../utils/toolArgNormalizer.js";
 import { createErrorResult } from "../../utils/error.js";
 import { normalizeResponseText } from "../../services/responseNormalize.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -205,6 +206,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
   const makeJsonResult = (payload, usageObj = null) => {
     const restored = restoreToolNames(payload, toolNameMap);
+    const toolSchemaMap = extractToolSchemaMap(body?.tools);
+    if (toolSchemaMap) normalizeResponseToolCalls(restored, toolSchemaMap);
     const cacheHeaders = {};
     if (responseCacheKey) {
       const canonical = canonicalizeUsage(usageObj || payload?.usage);

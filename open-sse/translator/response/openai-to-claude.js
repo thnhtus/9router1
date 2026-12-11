@@ -3,6 +3,7 @@ import { FORMATS } from "../formats.js";
 import { ROLE, CLAUDE_BLOCK, MODEL_FALLBACK } from "../schema/index.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
+import { normalizeToolArguments } from "../../utils/toolArgNormalizer.js";
 
 // Legacy "proxy_" prefix used by older request translators. Response strips it
 // defensively so tool names from such turns resolve back (e.g. proxy_Read → Read
@@ -11,13 +12,14 @@ import { extractReasoningText } from "../concerns/reasoning.js";
 const CLAUDE_OAUTH_TOOL_PREFIX = "proxy_";
 
 // Sanitize tool call arguments to fix bad params from non-Anthropic models
-function sanitizeToolArgs(toolName, argsJson) {
+function sanitizeToolArgs(toolName, argsJson, toolSchemaMap = null) {
   try {
-    const args = JSON.parse(argsJson);
+    let args = JSON.parse(argsJson);
     const name = toolName.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
       ? toolName.slice(CLAUDE_OAUTH_TOOL_PREFIX.length)
       : toolName;
     if (name === "Read") sanitizeReadArgs(args);
+    if (toolSchemaMap) args = normalizeToolArguments(name, args, toolSchemaMap);
     return JSON.stringify(args);
   } catch {
     return argsJson;
@@ -223,7 +225,7 @@ export function openaiToClaudeResponse(chunk, state) {
           if (!state.emittedToolArgs.has(idx)) {
             try {
               const probe = JSON.parse(next);
-              const sanitized = sanitizeToolArgs(toolInfo.name, JSON.stringify(probe));
+              const sanitized = sanitizeToolArgs(toolInfo.name, JSON.stringify(probe), state.toolSchemaMap);
               if (sanitized !== next) {
                 results.push({
                   type: "content_block_delta",
@@ -250,7 +252,7 @@ export function openaiToClaudeResponse(chunk, state) {
       // Emit buffered + sanitized args as single delta before stop
       const buffered = state.toolArgBuffers?.get(idx);
       if (buffered) {
-        const sanitized = sanitizeToolArgs(toolInfo.name, buffered);
+        const sanitized = sanitizeToolArgs(toolInfo.name, buffered, state.toolSchemaMap);
         results.push({
           type: "content_block_delta",
           index: toolInfo.blockIndex,

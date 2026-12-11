@@ -371,6 +371,12 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
         pickPlanner: ranker?.pickPlanner || null,
         sessionId,
         dropFails: Number.isInteger(comboStrategies[modelStr]?.dropFails) ? comboStrategies[modelStr].dropFails : undefined,
+        // Failover resilience (spec 023): client disconnect + per-attempt timeout + hedging
+        // + opt-in mid-stream recovery, all configurable per combo.
+        signal: request?.signal ?? null,
+        attemptTimeoutMs: Number(comboStrategies[modelStr]?.attemptTimeoutMs) || 0,
+        hedgeDelayMs: Number(comboStrategies[modelStr]?.hedgeDelayMs) || 0,
+        midStreamRecovery: comboStrategies[modelStr]?.midStreamRecovery === true,
       });
     }
 
@@ -398,6 +404,11 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
       shuffle: comboCfg.shuffle === true,
       confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.7,
       smartWaitMs: typeof comboCfg.smartWaitMs === "number" ? comboCfg.smartWaitMs : 1200,
+      // Failover resilience (spec 023).
+      signal: request?.signal ?? null,
+      attemptTimeoutMs: Number(comboCfg.attemptTimeoutMs) || 0,
+      hedgeDelayMs: Number(comboCfg.hedgeDelayMs) || 0,
+      midStreamRecovery: comboCfg.midStreamRecovery === true,
       forceModel,
       oneTurn: modelStr === "auto" ? {
         models: ["team", "council"],
@@ -578,6 +589,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           assign: ranker?.assign || null,
           pickPlanner: ranker?.pickPlanner || null,
           sessionId: nestedSessionId,
+          signal: request?.signal ?? null,
+          attemptTimeoutMs: Number(comboStrategies[modelStr]?.attemptTimeoutMs) || 0,
+          hedgeDelayMs: Number(comboStrategies[modelStr]?.hedgeDelayMs) || 0,
+          midStreamRecovery: comboStrategies[modelStr]?.midStreamRecovery === true,
         });
       }
 
@@ -602,6 +617,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         shuffle: comboCfg.shuffle === true,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.7,
         smartWaitMs: typeof comboCfg.smartWaitMs === "number" ? comboCfg.smartWaitMs : 1200,
+        signal: request?.signal ?? null,
+        attemptTimeoutMs: Number(comboCfg.attemptTimeoutMs) || 0,
+        hedgeDelayMs: Number(comboCfg.hedgeDelayMs) || 0,
+        midStreamRecovery: comboCfg.midStreamRecovery === true,
         resolveSmartChoice: comboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,

@@ -11,6 +11,7 @@ import { dbg, isDebugEnabled } from "./debugLog.js";
 import { collectMcpCalls } from "./mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { createResponseTextStripper } from "../services/responseNormalize.js";
+import { extractToolSchemaMap, createStreamToolArgNormalizer } from "./toolArgNormalizer.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -109,8 +110,13 @@ export function createSSEStream(options = {}) {
   // Per-stream decoder with stream:true to correctly handle multi-byte chars split across chunks
   const decoder = new TextDecoder("utf-8", { fatal: false });
 
+  const toolSchemaMap = extractToolSchemaMap(body?.tools);
+  const streamToolArgNormalizer = toolSchemaMap
+    ? createStreamToolArgNormalizer(toolSchemaMap)
+    : null;
+
   const state = mode === STREAM_MODE.TRANSLATE
-    ? { ...initState(sourceFormat), provider, toolNameMap, customToolNames: new Set(customToolNames || []), model, sessionId: credentials?._clientSessionId || null,
+    ? { ...initState(sourceFormat), provider, toolNameMap, toolSchemaMap, customToolNames: new Set(customToolNames || []), model, sessionId: credentials?._clientSessionId || null,
         // Which upstream format this stream came from. A response translator can be
         // reached either directly (target === its registered source) or as the second
         // hop of a pivot, and on the terminal null chunk the pivot drops it — so a
@@ -291,6 +297,9 @@ export function createSSEStream(options = {}) {
 
               // Ensure OpenAI-required fields are present on streaming chunks (Letta compat)
               let fieldsInjected = false;
+              if (streamToolArgNormalizer?.normalizeChunk(parsed)) {
+                fieldsInjected = true;
+              }
               if (parsed.choices !== undefined) {
                 if (!parsed.object) { parsed.object = "chat.completion.chunk"; fieldsInjected = true; }
                 if (!parsed.created) { parsed.created = Math.floor(Date.now() / 1000); fieldsInjected = true; }
@@ -521,6 +530,7 @@ export function createSSEStream(options = {}) {
 
         // Responses same-format passthrough: re-emit with original event framing
         if (keepsOpenAIResponsesFormat && openAIResponsesEventName) {
+          streamToolArgNormalizer?.normalizeChunk(parsed);
           const output = formatSSE({ event: openAIResponsesEventName, data: parsed }, sourceFormat);
           reqLogger?.appendConvertedChunk?.(output);
           controller.enqueue(sharedEncoder.encode(output));
@@ -612,6 +622,12 @@ export function createSSEStream(options = {}) {
           for (const tail of flushFaTail()) {
             reqLogger?.appendConvertedChunk?.(tail.output);
             controller.enqueue(sharedEncoder.encode(tail.output));
+          }
+          const pendingToolChunk = streamToolArgNormalizer?.flushPending();
+          if (pendingToolChunk) {
+            const pendingOutput = `data: ${JSON.stringify(pendingToolChunk)}\n\n`;
+            reqLogger?.appendConvertedChunk?.(pendingOutput);
+            controller.enqueue(sharedEncoder.encode(pendingOutput));
           }
           if (!streamDoneSent && !isGeminiFamily) {
             const doneOutput = "data: [DONE]\n\n";

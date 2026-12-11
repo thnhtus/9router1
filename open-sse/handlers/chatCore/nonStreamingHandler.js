@@ -12,6 +12,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
 import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
+import { extractToolSchemaMap, normalizeResponseToolCalls } from "../../utils/toolArgNormalizer.js";
 import { collectMcpCalls } from "../../utils/mcpCalls.js";
 import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
@@ -422,6 +423,8 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   });
 
   const finalResponse = restoreToolNames(translatedResponse, toolNameMap);
+  const toolSchemaMap = extractToolSchemaMap(body?.tools);
+  if (toolSchemaMap) normalizeResponseToolCalls(finalResponse, toolSchemaMap);
   const cacheHeaders = {};
   if (responseCacheKey) {
     let savedCost = 0;

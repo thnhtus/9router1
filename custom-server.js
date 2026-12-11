@@ -73,6 +73,12 @@ http.createServer = (...args) => {
     return handler(req, res);
   };
   const server = origCreate(...rest, wrapped);
+  // Prevent Node's 5s default keepAliveTimeout from racing with undici client pools
+  // (UND_ERR_SOCKET: other side closed) and disable the 5-minute requestTimeout
+  // so long-running LLM streaming/prefill requests aren't killed mid-flight.
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 0;
   server.once("listening", () => {
     startBackgroundTokenRefreshFromCustomServer();
   });
