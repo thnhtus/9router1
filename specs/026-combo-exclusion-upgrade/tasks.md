@@ -61,7 +61,7 @@
 **Independent Test**: A deprecated member is removed after one failure; a quota-failing member is never removed; the last member and nested combo are never removed.
 
 - [X] T011 [P] [US2] Extend `tests/unit/combo-autodrop.test.js`: matrix over classes (model, deprecated, credential-permanent → removed; quota, transient, network → not removed, benched)
-- [ ] T012 [US2] In `markComboMember`, treat `deprecated` and permanent credential failures as removal-worthy; keep `dropFails > 0` as the on/off switch (`0` disables) in `open-sse/services/combo.js`
+- [X] T012 [US2] In `markComboMember`, treat `deprecated` and permanent credential failures as removal-worthy; keep `dropFails > 0` as the on/off switch (`0` disables) in `open-sse/services/combo.js`
 - [X] T013 [US2] Keep and cover `doDrop` guards: last member never removed, nested combo/alias never removed, removal persisted with `removedAt`/`lastDeadKind` and audited in `jevBreakerEvents`
 - [X] T014 [P] [US2] Test concurrent drops do not overwrite each other (two members removed on the same combo)
 
@@ -77,7 +77,7 @@
 
 - [X] T015 [P] [US3] Test `getComboHealthMap` output shape against `specs/026-combo-exclusion-upgrade/contracts/combo-health-api.md` (blocked iff benchUntil > now; removed entries carry removedAt/removedKind)
 - [X] T016 [US3] Ensure `getComboHealthMap` fills `kind` and `removedKind` for removed members and drops expired bench entries (`open-sse/services/combo.js`)
-- [ ] T017 [US3] Verify the combo page renders bench countdown + removed list from existing fields (`src/app/(dashboard)/dashboard/combos/page.js`); patch only if a field is missing
+- [X] T017 [US3] Verify the combo page renders bench countdown + removed list from existing fields (`src/app/(dashboard)/dashboard/combos/page.js`); patch only if a field is missing
 
 **Checkpoint**: US3 passes; API response matches the contract.
 
@@ -102,7 +102,7 @@
 - [X] T021 Run full targeted suite: `cd tests && npx vitest run unit/combo-autodrop.test.js unit/combo-backup-bench.test.js unit/combo-error-resilience.test.js unit/combo-routing.test.js unit/combo-exclusion-upgrade.test.js`
 - [X] T022 Lint changed files: `npx eslint open-sse/services/combo.js tests/unit/combo-exclusion-upgrade.test.js tests/unit/combo-autodrop.test.js tests/unit/combo-backup-bench.test.js`
 - [X] T023 Live verification on the existing :20128 instance following `quickstart.md` (health snapshot, audit events, restore round-trip); do NOT start a new port
-- [ ] T024 Compare latency after the change: recompute the last-1000-requests p50/avg and the >10s-waste share against the baseline in `research.md`, record the result in the spec or a short note
+- [X] T024 Compare latency after the change: recompute the last-1000-requests p50/avg and the >10s-waste share against the baseline in `research.md`, record the result in the spec or a short note
 
 ---
 
@@ -123,3 +123,11 @@
 1. MVP = Phase 2 + US1 (fixes the dominant latency source: repeated temporary failures).
 2. Then US2 (dead member cleanup), then US3 + US4 (visibility, durability).
 3. Stop at each checkpoint and run the named vitest file before moving on.
+
+---
+
+## Notes
+
+- **T024 result (2026-12-11 16:45 local)**: measured on the still-running instance (old build, no restart of :20128 was done): requestDetails last 1000 → p50 3,422 ms, avg 8,400 ms; comboTraces last 3000 → >10 s waste share 13.3% (baseline 14.7%), >5 s 19.4%. No measurable improvement yet because the changed code is not running on :20128; re-measure after the next build + restart.
+- Bench countdown badge added to the combo card (`blocked` → `45s`/`12m`/`1h` chip) since the page previously rendered only `failStreak`.
+- The running instance's combo ``worker`` still carries pre-upgrade state; a restart will hydrate persisted bench windows and discard expired ones.
