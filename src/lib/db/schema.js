@@ -435,6 +435,7 @@ export const TABLES = {
       description: "TEXT",
       triggerType: "TEXT NOT NULL DEFAULT 'manual'", // manual | webhook | combo-fail | task-done | delegation-alert | chat-message
       chatFilter: "TEXT",
+      autoSelect: "INTEGER NOT NULL DEFAULT 0",
       enabled: "INTEGER NOT NULL DEFAULT 1",
       cooldownSeconds: "INTEGER NOT NULL DEFAULT 60",
       stepsJson: "TEXT NOT NULL",

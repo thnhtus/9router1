@@ -13,8 +13,9 @@ import m009 from "./009-semantic-cache-safety.js";
 import m010 from "./010-agent-workflows.js";
 import m011 from "./011-chat-workflow-automation.js";
 import m012 from "./012-state-persistence-to-db.js";
+import m013 from "./013-chat-workflow-autoselect.js";
 
-export const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012].sort((a, b) => a.version - b.version);
+export const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012, m013].sort((a, b) => a.version - b.version);
 
 export function latestVersion() {
   return MIGRATIONS.length ? MIGRATIONS[MIGRATIONS.length - 1].version : 0;

@@ -32,6 +32,7 @@ export default {
       "x-taste-learning": "false",
     },
   },
+  modelsFetcher: { url: "https://api.commandcode.ai/provider/v1/models", type: "commandcode" },
   models: [
     { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro" },
     { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash" },

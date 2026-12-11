@@ -24,6 +24,7 @@ export function rowToWorkflow(row) {
     description: row.description || "",
     triggerType: row.triggerType || "manual",
     chatFilter: row.chatFilter || "",
+    autoSelect: !!row.autoSelect,
     enabled: !!row.enabled,
     cooldownSeconds: Number(row.cooldownSeconds ?? 60),
     steps: safeParseJson(row.stepsJson, []),
@@ -101,9 +102,9 @@ export async function createWorkflow(data) {
   if (isPostgresEnabled()) {
     try {
       await pgQuery(
-        `INSERT INTO "${WORKFLOWS_TABLE}"(id, name, description, "triggerType", "chatFilter", enabled, "cooldownSeconds", "stepsJson", "lastFiredAt", "createdAt", "updatedAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11)`,
-        [id, data.name, description, triggerType, chatFilter, !!enabled, cooldownSeconds, stepsJson, null, t, t],
+        `INSERT INTO "${WORKFLOWS_TABLE}"(id, name, description, "triggerType", "chatFilter", "autoSelect", enabled, "cooldownSeconds", "stepsJson", "lastFiredAt", "createdAt", "updatedAt")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12)`,
+        [id, data.name, description, triggerType, chatFilter, Number(!!data.autoSelect), !!enabled, cooldownSeconds, stepsJson, null, t, t],
       );
       return getWorkflow(id);
     } catch { /* fall through */ }
@@ -111,9 +112,9 @@ export async function createWorkflow(data) {
 
   const db = await getAdapter();
   db.run(
-    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, enabled, cooldownSeconds, stepsJson, lastFiredAt, createdAt, updatedAt)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, data.name, description, triggerType, chatFilter, enabled, cooldownSeconds, stepsJson, null, t, t],
+    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, autoSelect, enabled, cooldownSeconds, stepsJson, lastFiredAt, createdAt, updatedAt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, data.name, description, triggerType, chatFilter, Number(!!data.autoSelect), enabled, cooldownSeconds, stepsJson, null, t, t],
   );
   return getWorkflow(id);
 }
@@ -129,13 +130,14 @@ export async function updateWorkflow(id, data) {
           description: data.description !== undefined ? (data.description || null) : existing.description,
           triggerType: data.triggerType ?? existing.triggerType,
           chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : existing.chatFilter,
+          autoSelect: data.autoSelect !== undefined ? (!!data.autoSelect) : !!existing.autoSelect,
           enabled: data.enabled !== undefined ? !!data.enabled : !!existing.enabled,
           cooldownSeconds: data.cooldownSeconds !== undefined ? Number(data.cooldownSeconds) : Number(existing.cooldownSeconds ?? 60),
           stepsJson: data.steps !== undefined ? JSON.stringify(data.steps) : (typeof existing.stepsJson === "string" ? existing.stepsJson : JSON.stringify(existing.stepsJson || [])),
         };
         await pgQuery(
-          `UPDATE "${WORKFLOWS_TABLE}" SET name=$2, description=$3, "triggerType"=$4, "chatFilter"=$5, enabled=$6, "cooldownSeconds"=$7, "stepsJson"=$8::jsonb, "updatedAt"=$9 WHERE id=$1`,
-          [id, merged.name, merged.description, merged.triggerType, merged.chatFilter, merged.enabled, merged.cooldownSeconds, merged.stepsJson, now()],
+          `UPDATE "${WORKFLOWS_TABLE}" SET name=$2, description=$3, "triggerType"=$4, "chatFilter"=$5, "autoSelect"=$6, enabled=$7, "cooldownSeconds"=$8, "stepsJson"=$9::jsonb, "updatedAt"=$10 WHERE id=$1`,
+          [id, merged.name, merged.description, merged.triggerType, merged.chatFilter, merged.autoSelect ? 1 : 0, merged.enabled, merged.cooldownSeconds, merged.stepsJson, now()],
         );
         return getWorkflow(id);
       }
@@ -150,17 +152,19 @@ export async function updateWorkflow(id, data) {
     description: data.description !== undefined ? (data.description || null) : existing.description,
     triggerType: data.triggerType ?? existing.triggerType,
     chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : existing.chatFilter,
+    autoSelect: data.autoSelect !== undefined ? (data.autoSelect ? 1 : 0) : (existing.autoSelect ? 1 : 0),
     enabled: data.enabled !== undefined ? (data.enabled ? 1 : 0) : existing.enabled,
     cooldownSeconds: data.cooldownSeconds !== undefined ? Number(data.cooldownSeconds) : existing.cooldownSeconds,
     stepsJson: data.steps !== undefined ? JSON.stringify(data.steps) : existing.stepsJson,
   };
   db.run(
-    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, enabled=?, cooldownSeconds=?, stepsJson=?, updatedAt=? WHERE id=?`,
+    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, autoSelect=?, enabled=?, cooldownSeconds=?, stepsJson=?, updatedAt=? WHERE id=?`,
     [
       merged.name,
       merged.description,
       merged.triggerType,
       merged.chatFilter,
+      merged.autoSelect,
       merged.enabled,
       merged.cooldownSeconds,
       merged.stepsJson,

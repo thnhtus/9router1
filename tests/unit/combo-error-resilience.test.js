@@ -68,7 +68,7 @@ describe("US1 - Fusion judge failover", () => {
     const handleSingleModel = vi.fn(async (body, model) => {
       calls.push(model);
       const last = JSON.stringify(body?.messages?.at?.(-1)?.content || "");
-      const isJudgeTurn = last.includes("CANDIDATE ANSWERS") || last.includes("Return ONLY JSON");
+      const isJudgeTurn = last.includes("CANDIDATE ANSWERS") || last.includes("Return ONLY JSON") || last.includes("PANEL RESPONSES");
       if (model === "p/judge") return errResponse(503, "judge down");
       if (isJudgeTurn) return okJson("judged-by-" + model);
       if (model === "p/a") return okJson("ans-a");

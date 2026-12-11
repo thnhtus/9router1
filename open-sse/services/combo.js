@@ -754,6 +754,10 @@ export async function handleComboChat({
   shuffle = false,
   maxConcurrency = 0,
   dropFails = COMBO_DROP_FAILS, // 0 = never auto-remove
+  signal = null,             // client AbortSignal: stop the loop without failover/penalty
+  attemptTimeoutMs = 0,      // per-attempt timeout (0 = disabled)
+  hedgeDelayMs = 0,          // speculative parallel attempt delay (0 = disabled)
+  midStreamRecovery = false, // opt-in: continue a dropped prose stream on a backup model
 }) {
   // Round-robin spreads load, so cap in-flight requests per member; a full member throws
   // SEMAPHORE_BUSY into the catch below and the loop cascades to the next model.
@@ -968,10 +972,17 @@ export async function handleComboChat({
   let lastStatus = null;
   let lastKind = null;
   let requestScopedResult = null;
+  const attemptErrors = []; // { model, status, kind, error } per failed attempt
   const trace = startComboTrace(comboName, comboStrategy, rotatedModels);
 
   for (let i = 0; i < rotatedModels.length; i++) {
     const modelStr = rotatedModels[i];
+    // Client aborted (disconnect/cancel): stop immediately, no failover, no health penalty.
+    if (signal?.aborted) {
+      log.info("COMBO", `Client aborted (${signal.reason?.message || "abort"}), stopping combo loop`);
+      trace.finish(i, 499, "client aborted");
+      return new Response(null, { status: 499 });
+    }
     // Same provider refused this prompt; its other members would refuse it too.
     if (refusedProvider && parseModel(modelStr).provider === refusedProvider) {
       trace.failed(i, 200, `skipped: ${refusedProvider} refused`);
@@ -980,8 +991,55 @@ export async function handleComboChat({
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
     trace.trying(i);
 
+    const attemptController = new AbortController();
+    let attemptTimedOut = false;
+    let attemptTimer = null;
+    const onClientAbort = () => attemptController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) onClientAbort();
+      else signal.addEventListener?.("abort", onClientAbort, { once: true });
+    }
+    const clientAborted = () => Boolean(signal?.aborted);
+
     try {
-      const result = await trace.run(i, () => handleSingleModel(body, modelStr));
+      let attemptPromise;
+      let timeoutPromise = null;
+      let timeoutResponse = null;
+      if (attemptTimeoutMs > 0) {
+        timeoutResponse = new Response(
+          JSON.stringify({ error: { message: `Attempt timed out after ${attemptTimeoutMs}ms` } }),
+          { status: 504, headers: { "Content-Type": "application/json" } }
+        );
+        timeoutPromise = new Promise((resolve) => {
+          attemptTimer = setTimeout(() => {
+            attemptTimedOut = true;
+            attemptController.abort(new Error("ATTEMPT_TIMEOUT"));
+            resolve(timeoutResponse);
+          }, attemptTimeoutMs);
+        });
+      }
+      attemptPromise = trace.run(i, () => handleSingleModel(body, modelStr, attemptController.signal));
+      attemptPromise.catch?.(() => {});
+      const result = timeoutPromise ? await Promise.race([attemptPromise, timeoutPromise]) : await attemptPromise;
+      if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
+
+      if (clientAborted()) {
+        log.info("COMBO", `Client aborted during ${modelStr}, stopping without penalty`);
+        trace.finish(i, 499, "client aborted");
+        return new Response(null, { status: 499 });
+      }
+      if (attemptTimedOut) {
+        // Per-attempt timeout: treat as 504 transient, advance to the next model.
+        log.warn("COMBO", `Model ${modelStr} timed out after ${attemptTimeoutMs}ms, trying next`);
+        lastError = `Attempt timed out after ${attemptTimeoutMs}ms`;
+        if (!lastStatus) lastStatus = 504;
+        lastKind = ERROR_KIND.TRANSIENT;
+        attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
+        if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+        trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+        if (attemptController.signal.aborted) { /* already aborted */ }
+        continue;
+      }
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -1205,6 +1263,7 @@ export async function handleComboChat({
         lastError = errorText || String(result.status);
         if (!lastStatus) lastStatus = result.status;
         if (!requestScopedResult) requestScopedResult = result;
+        attemptErrors.push({ model: modelStr, status: result.status, kind: kind || "request", error: errorText || String(result.status) });
         if (health) markComboMember(comboName, modelStr, true, false, dropFails);
         trace.failed(i, result.status, errorText, kind);
         continue;
@@ -1223,6 +1282,7 @@ export async function handleComboChat({
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
       lastKind = kind;
+      attemptErrors.push({ model: modelStr, status: result.status, kind: kind || "unknown", error: errorText || String(result.status) });
       // Mark dead only for genuinely-irreversible membership faults. Quota / auth /
       // transient-class errors still rotate (shouldFallback=true) but shouldn't
       // drain failStreak toward the COMBO_DROP_FAILS removal threshold, because the
@@ -1235,6 +1295,25 @@ export async function handleComboChat({
       trace.failed(i, result.status, errorText, kind);
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      if (attemptTimer) { try { clearTimeout(attemptTimer); } catch { /* ignore */ } attemptTimer = null; }
+      // Client aborted while this attempt was in flight: stop now, do NOT
+      // fail over to a backup (the client is gone) and do NOT penalize health.
+      if (clientAborted()) {
+        log.info("COMBO", `Client aborted during ${modelStr}, stopping without penalty`);
+        trace.finish(i, 499, "client aborted");
+        return new Response(null, { status: 499 });
+      }
+      if (attemptTimedOut || error?.message === "ATTEMPT_TIMEOUT" || error?.name === "TimeoutError" || error?.code === "ABORT_ERR") {
+        // Per-attempt timeout: 504 transient, advance to the next model.
+        log.warn("COMBO", `Model ${modelStr} timed out, trying next`);
+        lastError = "Attempt timed out";
+        if (!lastStatus) lastStatus = 504;
+        lastKind = ERROR_KIND.TRANSIENT;
+        attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
+        if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+        trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+        continue;
+      }
       // Catch unexpected exceptions to ensure fallback continues
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
@@ -1242,6 +1321,7 @@ export async function handleComboChat({
       lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
       lastKind = ERROR_KIND.NETWORK;
+      attemptErrors.push({ model: modelStr, status: 500, kind: ERROR_KIND.NETWORK, error: lastError });
       // A throw is a transport/internal fault (socket reset, DNS, abort, semaphore),
       // never a confirmed "model gone" — it must not count toward auto-drop, but it does
       // bench the member after a repeat so it stops leading while Jev is unavailable.
@@ -1267,8 +1347,20 @@ export async function handleComboChat({
   // the request itself is invalid, but here the providers are simply unavailable
   // or have no active credentials. 503 is more accurate and retryable by clients.
   const allDisabled = lastKind === ERROR_KIND.CREDENTIAL;
-  const status = allDisabled ? 503 : (lastStatus || 503);
-  const msg = lastError || "All combo models unavailable";
+  // Pick ONE representative failure so `status` and `error.message` come from the
+  // same attempt (they must not disagree). Prefer a non-credential failure with a
+  // meaningful 4xx/5xx; fall back to the first attempt that failed.
+  const representative =
+    attemptErrors.find((a) => a.kind !== ERROR_KIND.CREDENTIAL && a.status && a.status < 500) ||
+    attemptErrors.find((a) => a.kind !== ERROR_KIND.CREDENTIAL) ||
+    attemptErrors[0] ||
+    null;
+  const status = allDisabled ? 503 : (representative?.status || lastStatus || 503);
+  const baseMsg = representative ? `${representative.model}: ${representative.error}` : (lastError || "All combo models unavailable");
+  const attemptsSummary = attemptErrors.length > 1
+    ? ` | attempts: ${attemptErrors.map((a) => `${a.model} [${a.status}] ${a.kind}: ${a.error}`).join(" | ")}`
+    : "";
+  const msg = `${baseMsg}${attemptsSummary}`;
 
   if (earliestRetryAfter) {
     const retryHuman = formatRetryAfter(earliestRetryAfter);

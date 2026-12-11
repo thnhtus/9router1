@@ -82,8 +82,6 @@ export default function McpHubClient() {
   const [lastUpdated, setLastUpdated] = useState(null);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState(null);
-  // Per-server connection test results: { [serverId]: { pending?, ok, latencyMs, toolCount, skipped, error, at } }
-  const [testResults, setTestResults] = useState({});
 
   // Filters (Servers ledger)
   const [search, setSearch] = useState("");
@@ -308,30 +306,6 @@ export default function McpHubClient() {
       await loadAll({ silent: true });
     } catch (err) {
       setError(`${server.name}: ${err.message}`);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleTestServer = async (server) => {
-    setBusyId(`${server.id}:test`);
-    setTestResults((prev) => ({ ...prev, [server.id]: { pending: true } }));
-    try {
-      const res = await fetch(`/api/mcp-hub/servers/${server.id}/action`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "test" }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setTestResults((prev) => ({ ...prev, [server.id]: { ...data, at: Date.now() } }));
-      // A successful probe refreshes cachedTools/lastConnectedAt server-side.
-      if (data.ok) await loadAll({ silent: true });
-    } catch (err) {
-      setTestResults((prev) => ({
-        ...prev,
-        [server.id]: { ok: false, error: err.message, at: Date.now() },
-      }));
     } finally {
       setBusyId(null);
     }
@@ -1017,43 +991,12 @@ export default function McpHubClient() {
                             </div>
                           </td>
 
-                          {/* Single clean status indicator + last connection test */}
+                          {/* Single clean status indicator */}
                           <td className="whitespace-nowrap px-3 py-3 align-middle">
                             <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${st.text}`}>
                               <span className={`size-1.5 shrink-0 rounded-full ${st.dot}`} />
                               {st.label}
                             </span>
-                            {(() => {
-                              const probe = testResults[srv.id];
-                              if (!probe) return null;
-                              if (probe.pending) {
-                                return (
-                                  <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-                                    Testing connection…
-                                  </div>
-                                );
-                              }
-                              const okLabel = probe.skipped
-                                ? "Skipped · direct OAuth"
-                                : `${probe.latencyMs}ms · ${probe.toolCount} tool${probe.toolCount === 1 ? "" : "s"}`;
-                              return (
-                                <div
-                                  className={`mt-1 max-w-[210px] truncate text-[11px] font-medium tabular-nums ${
-                                    probe.ok
-                                      ? "text-emerald-700 dark:text-emerald-400"
-                                      : "text-red-600 dark:text-red-400"
-                                  }`}
-                                  title={
-                                    probe.ok
-                                      ? `Connection OK${probe.stoppedByProbe ? " — temporary process stopped after test" : ""}`
-                                      : probe.error || "Connection test failed"
-                                  }
-                                >
-                                  {probe.ok ? "✓ " : "✕ "}
-                                  {probe.ok ? okLabel : `Failed · ${probe.error || "unknown error"}`}
-                                </div>
-                              );
-                            })()}
                           </td>
 
                           {/* Right-aligned tabular tool count */}
@@ -1166,22 +1109,6 @@ export default function McpHubClient() {
                                     {busyId === `${srv.id}:start` ? "progress_activity" : "play_arrow"}
                                   </span>
                                   <span>Start</span>
-                                </button>
-                              )}
-
-                              {!(srv.config?.directOAuth || srv.config?.authMode === "direct_oauth") && (
-                                <button
-                                  type="button"
-                                  disabled={!srv.enabled || busyId === `${srv.id}:test`}
-                                  onClick={() => handleTestServer(srv)}
-                                  title={srv.enabled ? "Test connection (initialize + tools/list)" : "Enable server first"}
-                                  aria-label={`Test connection for ${srv.name}`}
-                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-40"
-                                >
-                                  <span className={`material-symbols-outlined text-[14px]! leading-none ${busyId === `${srv.id}:test` ? "animate-spin" : ""}`}>
-                                    {busyId === `${srv.id}:test` ? "progress_activity" : "network_check"}
-                                  </span>
-                                  <span>Test</span>
                                 </button>
                               )}
 

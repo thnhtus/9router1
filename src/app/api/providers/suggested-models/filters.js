@@ -56,6 +56,12 @@ export const FILTERS = {
       .map((m) => ({ id: m.id, name: m.name || m.id, contextLength: m.context_length }))
       .sort((a, b) => String(a.id).localeCompare(String(b.id))),
 
+  "commandcode": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter((m) => m.id?.endsWith(":free"))
+      .map((m) => ({ id: m.id, name: m.name || m.id, contextLength: m.context_length }))
+      .sort((a, b) => (b.contextLength || 0) - (a.contextLength || 0)),
+
   "nous-free": normalizeNousFreeModels,
 
   "openai": (models) =>

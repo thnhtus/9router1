@@ -89,6 +89,10 @@ export default function ServerDetailDrawer({
   const [dirtyFilter, setDirtyFilter] = useState(false);
   const [savingFilter, setSavingFilter] = useState(false);
 
+  // Connection test (initialize + tools/list against the live upstream)
+  const [connTesting, setConnTesting] = useState(false);
+  const [connTest, setConnTest] = useState(null); // { ok, skipped, latencyMs, toolCount, error, stoppedByProbe, message }
+
   // Live tool call tester inside expanded tool
   const [testArgsText, setTestArgsText] = useState("{}");
   const [runningTool, setRunningTool] = useState(false);
@@ -191,6 +195,27 @@ export default function ServerDetailDrawer({
       setLocalError(err.message);
     } finally {
       setSavingFilter(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    if (!server) return;
+    setConnTesting(true);
+    setConnTest(null);
+    try {
+      const res = await fetch(`/api/mcp-hub/servers/${server.id}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "test" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setConnTest({ ...data, at: Date.now() });
+      onUpdated?.();
+    } catch (err) {
+      setConnTest({ ok: false, error: err.message, at: Date.now() });
+    } finally {
+      setConnTesting(false);
     }
   };
 
@@ -371,6 +396,20 @@ export default function ServerDetailDrawer({
                   </Button>
                 </>
               )}
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!server.enabled}
+                loading={connTesting}
+                onClick={handleTestConnection}
+                title={
+                  server.enabled
+                    ? "Test connection (initialize + tools/list)"
+                    : "Enable this server first"
+                }
+              >
+                Test connection
+              </Button>
               <Button size="xs" variant="ghost" onClick={() => onEdit?.(server)}>
                 Edit
               </Button>
@@ -509,6 +548,35 @@ export default function ServerDetailDrawer({
                   >
                     View logs
                   </button>
+                </div>
+              )}
+
+              {connTest && (
+                <div
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                    connTest.ok
+                      ? "border-emerald-500/30 bg-emerald-500/[0.05] text-foreground"
+                      : "border-red-500/25 bg-red-500/[0.06] text-red-700 dark:text-red-400"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <span className={`size-1.5 rounded-full ${connTest.ok ? "bg-emerald-500" : "bg-red-500"}`} />
+                    {connTest.ok
+                      ? connTest.skipped
+                        ? "Connection test skipped"
+                        : "Connection OK"
+                      : "Connection test failed"}
+                    {connTesting && <span className="text-muted-foreground">· testing…</span>}
+                  </div>
+                  <div className="mt-0.5 break-words font-mono text-[11px]">
+                    {connTest.ok
+                      ? connTest.skipped
+                        ? connTest.message || "Direct OAuth — verified inside each harness"
+                        : `${connTest.latencyMs} ms · ${connTest.toolCount} tool${
+                            connTest.toolCount === 1 ? "" : "s"
+                          }${connTest.stoppedByProbe ? " · probe process stopped after test" : ""}`
+                      : connTest.error || "Unknown error"}
+                  </div>
                 </div>
               )}
 
