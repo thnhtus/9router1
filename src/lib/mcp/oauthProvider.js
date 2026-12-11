@@ -30,6 +30,47 @@ export class McpOAuthRequiredError extends Error {
 
 const refreshLocks = new Map(); // serverId -> Promise
 
+/**
+ * Stable, action-oriented message for an MCP server whose OAuth session cannot be used.
+ * Kept in one place so gateway/tool results, UI and tests agree on the wording.
+ */
+export function buildOAuthRequiredMessage({ slug, name } = {}) {
+  const label = slug || name || "unknown";
+  return `OAuth required for server "${label}". Reconnect OAuth in Dashboard → MCP Hub.`;
+}
+
+const OAUTH_CHALLENGE_CODES = new Set([
+  "OAUTH_REAUTH_REQUIRED",
+  "invalid_token",
+  "invalid_grant",
+  401,
+  403,
+]);
+
+/**
+ * Decide whether an upstream error means "this server needs OAuth", as opposed to
+ * a bad payload, a dead host or a plain 5xx.
+ *
+ * Used to auto-tag HTTP/SSE servers with authMode=hub_oauth instead of surfacing a
+ * raw 401 to the caller (FR-008 / FR-009).
+ */
+export function isOAuthChallengeError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof McpOAuthRequiredError) return true;
+  const code = err.code ?? err.status ?? err.statusCode;
+  if (OAUTH_CHALLENGE_CODES.has(code)) return true;
+
+  const challenge = String(err.wwwAuthenticate || err.headers?.["www-authenticate"] || "");
+  if (/^\s*bearer/i.test(challenge)) return true;
+
+  const message = String(err.message || err.error || "");
+  if (/\b401\b/.test(message)) return true;
+  if (/unauthori[sz]ed/i.test(message)) return true;
+  if (/invalid_token|token expired|reauth required/i.test(message)) return true;
+  if (/oauth/i.test(message) && /required|missing|expired/i.test(message)) return true;
+  return false;
+}
+
 export function withRefreshLock(serverId, fn) {
   const existing = refreshLocks.get(serverId);
   if (existing) return existing;
@@ -263,6 +304,8 @@ export async function startHubOAuthFlow(serverRecord, { redirectUri }) {
  * Complete an OAuth 2.1 callback (atomic state check + authorization_code exchange).
  */
 export async function completeHubOAuthCallback({ state, code, error, errorDescription }) {
+  // Single-use state: a replayed callback (double-submit, page refresh) consumes nothing and
+  // must NOT touch credentials that a previous successful exchange already stored (FR-011).
   const pending = await consumeOAuthState(state);
   if (!pending) {
     return {

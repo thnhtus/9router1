@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   listMcpServers,
   createMcpServer,
+  getMcpServerById,
   normalizeSlug,
   resolveServerAuthMode,
 } from "@/lib/db/repos/mcpServersRepo.js";
@@ -11,6 +12,7 @@ import {
   startServer,
   notifyToolsChanged,
 } from "@/lib/mcp/hubManager.js";
+import { isOAuthChallengeError } from "@/lib/mcp/oauthProvider.js";
 import { validateStdioConfig, validateUpstreamUrl } from "@/lib/mcp/upstreamClient.js";
 import { getBuiltinAdapter } from "@/lib/mcp/builtinAdapters.js";
 
@@ -68,24 +70,31 @@ export async function POST(request) {
     });
 
     const authMode = resolveServerAuthMode(created.config);
-    const needsOAuthLogin = authMode === "hub_oauth" && !created.oauthMeta?.hasTokens;
+    let needsOAuthLogin = authMode === "hub_oauth" && !created.oauthMeta?.hasTokens;
     let startError = null;
     if (body.connectNow && created.enabled && authMode !== "direct_oauth" && !needsOAuthLogin) {
       try {
         await startServer(created.id);
       } catch (e) {
-        startError = e.message;
+        // FR-008: an upstream that answers with an OAuth challenge is flipped to
+        // hub-managed OAuth by ensureConnected — surface it as "needs login", not an error.
+        if (isOAuthChallengeError(e)) needsOAuthLogin = true;
+        else startError = e.message;
       }
     } else {
       notifyToolsChanged();
     }
 
+    // ensureConnected may have flipped authMode to hub_oauth, so re-read the record.
+    const finalServer = needsOAuthLogin ? (await getMcpServerById(created.id)) || created : created;
+
     return NextResponse.json(
       {
         server: {
-          ...created,
+          ...finalServer,
           runtime: getServerRuntime(created.id),
         },
+        ...(needsOAuthLogin ? { needsOAuthLogin: true, authMode: "hub_oauth" } : {}),
         ...(startError ? { startError } : {}),
       },
       { status: 201 }
