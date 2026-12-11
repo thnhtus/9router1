@@ -233,3 +233,41 @@ describe("openaiToCommandCodeRequest — native image blocks", () => {
     expect(texts).not.toContain("[image omitted]");
   });
 });
+
+describe("openaiToCommandCodeRequest — max_tokens ceiling", () => {
+  // Upstream Zod-validates params.max_tokens <= 200000 (400 "Too big").
+  it("clamps an oversized max_tokens to the upstream 200000 ceiling", () => {
+    const out = openaiToCommandCodeRequest("recursive/flint-v1.1:free", {
+      messages: [{ role: "user", content: "hi" }],
+      max_tokens: 384000,
+    }, true);
+    expect(out.params.max_tokens).toBe(200000);
+  });
+
+  it("clamps max_output_tokens too, and keeps smaller budgets untouched", () => {
+    const big = openaiToCommandCodeRequest(MODEL, {
+      messages: [{ role: "user", content: "hi" }],
+      max_output_tokens: 500000,
+    }, true);
+    expect(big.params.max_tokens).toBe(200000);
+
+    const small = openaiToCommandCodeRequest(MODEL, {
+      messages: [{ role: "user", content: "hi" }],
+      max_tokens: 32000,
+    }, true);
+    expect(small.params.max_tokens).toBe(32000);
+  });
+
+  it("falls back to the default budget when max_tokens is missing or invalid", () => {
+    const missing = openaiToCommandCodeRequest(MODEL, {
+      messages: [{ role: "user", content: "hi" }],
+    }, true);
+    expect(missing.params.max_tokens).toBe(64000);
+
+    const invalid = openaiToCommandCodeRequest(MODEL, {
+      messages: [{ role: "user", content: "hi" }],
+      max_tokens: -1,
+    }, true);
+    expect(invalid.params.max_tokens).toBe(64000);
+  });
+});

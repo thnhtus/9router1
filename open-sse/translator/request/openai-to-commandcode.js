@@ -17,6 +17,20 @@ import { COMMAND_CODE_WORKING_DIR, toCommandCodeSessionUuid } from "../../shared
 import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 import { parseDataUri, encodeDataUri } from "../concerns/image.js";
 
+// Upstream /alpha/generate validates `params.max_tokens` with a Zod `.max(200000)`
+// and answers 400 `Too big: expected number to be <=200000 at "params.max_tokens"`
+// for anything larger. Clients that budget output from our /v1/models
+// `max_completion_tokens` (which falls back to the 384k generic capability for
+// models with no per-model catalog entry, e.g. `recursive/flint-v1.1:free`) or
+// that hard-code a big budget would otherwise 400 on every request.
+export const COMMAND_CODE_MAX_TOKENS = 200000;
+
+function clampMaxTokens(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_MAX_TOKENS;
+  return Math.min(Math.floor(n), COMMAND_CODE_MAX_TOKENS);
+}
+
 function flattenText(content) {
   if (content == null) return "";
   if (typeof content === "string") return content;
@@ -188,7 +202,7 @@ export function openaiToCommandCodeRequest(model, body, stream, credentials) {
     model,
     messages,
     stream: stream !== false,
-    max_tokens: body.max_tokens ?? body.max_output_tokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: clampMaxTokens(body.max_tokens ?? body.max_output_tokens ?? DEFAULT_MAX_TOKENS),
     temperature: body.temperature ?? 0.3,
   };
 
