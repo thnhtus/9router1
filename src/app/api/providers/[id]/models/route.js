@@ -552,6 +552,30 @@ const PROVIDER_MODELS_CONFIG = {
       };
     },
   },
+  // CommandCode's catalog is public (the same endpoint the dashboard's
+  // suggested-models fetcher reads) and OpenAI-shaped. Send the CLI identity
+  // headers + the connection key anyway so a future auth requirement stays
+  // covered; a plain GET works today and needs no token.
+  commandcode: {
+    url: "https://api.commandcode.ai/provider/v1/models",
+    method: "GET",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "cli",
+      "x-command-code-version": "1.88.0",
+      "x-cli-environment": "production",
+      "x-cli-surface": "cli",
+      "x-taste-learning": "false",
+    },
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    parseResponse: (data) =>
+      (data?.data || data?.models || []).map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        ...(Number(m.context_length) > 0 ? { contextLength: Number(m.context_length) } : {}),
+      })),
+  },
   "ollama-local": {
     customResolver: async (connection) => {
       const url = `${resolveOllamaLocalHost(connection)}/api/tags`;
