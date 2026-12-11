@@ -75,7 +75,8 @@ function raceSmartChoice(promise, onLate, waitMs = SMART_WAIT_MS) {
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
 // For outcome "notice" the text is the quota/allowance wall the provider answered with.
 async function peekComboResponse(result) {
-  const ct = (result.headers.get("content-type") || "").toLowerCase();
+  // Defensive: some callers/tests hand back a minimal Response-like object without headers.
+  const ct = (result.headers?.get?.("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
   const peeked = await peekStreamForContent(result.body);
   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
@@ -84,6 +85,90 @@ async function peekComboResponse(result) {
     headers: result.headers,
   });
   return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response, text: peeked.text };
+}
+
+// Terminal frame per client SSE dialect, so a broken stream still ends the way the client
+// parser expects instead of dangling at an arbitrary byte.
+function terminalFrameFor(format) {
+  if (format === "claude") {
+    return 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
+  }
+  if (format === "responses") {
+    return 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n';
+  }
+  return `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+}
+
+/**
+ * Opt-in mid-stream recovery (US4). Wrap a committed SSE body so an upstream drop (reader
+ * throws) does not surface as a broken client connection:
+ *  - midStreamRecovery ON and no tool_calls emitted yet -> close the wrapped stream cleanly;
+ *    `continueOnLength` downstream sees an EOF-cut and continues the prose on the next combo
+ *    member with its CONTINUE_INCOMPLETE_PROMPT.
+ *  - midStreamRecovery OFF, or tool_calls were already emitted -> append the dialect's
+ *    terminal frame so the client gets a clean end and no half-written tool JSON is spliced.
+ * The `onBroken` callback records the health/trace failure for the model that broke.
+ */
+function wrapMidStreamRecovery(response, { enabled = false, onBroken = null } = {}) {
+  if (!response?.body) return response;
+  const ct = response.headers?.get?.("content-type") || "";
+  if (!ct.includes("text/event-stream")) return response;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let format = "openai";
+  let sawToolCalls = false;
+  let sawTerminal = false;
+  let buf = "";
+
+  const inspectLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") { sawTerminal = true; return; }
+    let obj;
+    try { obj = JSON.parse(payload); } catch { return; }
+    if (Array.isArray(obj.choices)) {
+      format = "openai";
+      const choice = obj.choices[0];
+      if (choice?.finish_reason) sawTerminal = true;
+      if (Array.isArray(choice?.delta?.tool_calls) && choice.delta.tool_calls.length) sawToolCalls = true;
+      return;
+    }
+    if (typeof obj.type !== "string") return;
+    if (obj.type.startsWith("response.")) {
+      format = "responses";
+      if (obj.type === "response.completed" || obj.type === "response.incomplete" || obj.type === "response.failed") sawTerminal = true;
+      if (obj.item?.type === "function_call" || obj.item?.type === "custom_tool_call") sawToolCalls = true;
+      return;
+    }
+    format = "claude";
+    if (obj.type === "content_block_start" && obj.content_block?.type === "tool_use") sawToolCalls = true;
+    if (obj.type === "message_stop" || (obj.type === "message_delta" && obj.delta?.stop_reason)) sawTerminal = true;
+  };
+
+  const stream = new ReadableStream({
+    async pull(ctrl) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) { ctrl.close(); return; }
+        ctrl.enqueue(value);
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) inspectLine(line);
+      } catch (err) {
+        try { onBroken?.(err); } catch { /* ignore */ }
+        // A tool call already on the wire cannot be resumed safely; end cleanly instead.
+        if ((!enabled || sawToolCalls) && !sawTerminal) {
+          try { ctrl.enqueue(encoder.encode(terminalFrameFor(format))); } catch { /* ignore */ }
+        }
+        try { ctrl.close(); } catch { /* ignore */ }
+      }
+    },
+    cancel(reason) { return reader.cancel(reason).catch(() => {}); },
+  });
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
@@ -976,7 +1061,7 @@ export async function handleComboChat({
   const trace = startComboTrace(comboName, comboStrategy, rotatedModels);
 
   for (let i = 0; i < rotatedModels.length; i++) {
-    const modelStr = rotatedModels[i];
+    let modelStr = rotatedModels[i];
     // Client aborted (disconnect/cancel): stop immediately, no failover, no health penalty.
     if (signal?.aborted) {
       log.info("COMBO", `Client aborted (${signal.reason?.message || "abort"}), stopping combo loop`);
@@ -1002,33 +1087,129 @@ export async function handleComboChat({
     const clientAborted = () => Boolean(signal?.aborted);
 
     try {
-      let attemptPromise;
-      let timeoutPromise = null;
-      let timeoutResponse = null;
-      if (attemptTimeoutMs > 0) {
-        timeoutResponse = new Response(
-          JSON.stringify({ error: { message: `Attempt timed out after ${attemptTimeoutMs}ms` } }),
-          { status: 504, headers: { "Content-Type": "application/json" } }
-        );
-        timeoutPromise = new Promise((resolve) => {
-          attemptTimer = setTimeout(() => {
-            attemptTimedOut = true;
-            attemptController.abort(new Error("ATTEMPT_TIMEOUT"));
-            resolve(timeoutResponse);
-          }, attemptTimeoutMs);
+      const wantsSignal = Boolean(signal) || attemptTimeoutMs > 0 || hedgeDelayMs > 0;
+      // Start one candidate attempt (own controller + optional per-attempt timeout).
+      // Resolves to { result } | { __timeout: true } | { error }; never rejects, so a
+      // losing hedge branch cannot surface as an unhandled rejection.
+      const startAttempt = (index, controller) => {
+        let timer = null;
+        let timedOut = false;
+        const promise = new Promise((resolve) => {
+          if (attemptTimeoutMs > 0) {
+            timer = setTimeout(() => {
+              timedOut = true;
+              controller.abort(new Error("ATTEMPT_TIMEOUT"));
+              resolve({ __timeout: true });
+            }, attemptTimeoutMs);
+          }
+          Promise.resolve()
+            .then(() => trace.run(index, () => (wantsSignal
+              ? handleSingleModel(body, rotatedModels[index], controller.signal)
+              : handleSingleModel(body, rotatedModels[index]))))
+            .then((result) => resolve({ result }))
+            .catch((error) => resolve({ error }))
+            .finally(() => { if (timer) clearTimeout(timer); });
         });
+        return { index, controller, promise, timedOut: () => timedOut };
+      };
+      const linkClientAbort = (controller) => {
+        if (!signal) return;
+        if (signal.aborted) controller.abort(signal.reason);
+        else signal.addEventListener?.("abort", () => controller.abort(signal?.reason), { once: true });
+      };
+
+      let result;
+      if (hedgeDelayMs > 0 && i + 1 < rotatedModels.length) {
+        // Speculative hedge: if the leader is still silent after hedgeDelayMs, start
+        // candidate i+1 in parallel. A fast 2xx wins immediately. A fast failure does NOT
+        // win over a still-running hedge (old race lost to the first 503) — wait for the
+        // other branch or spawn the hedge, whichever comes first.
+        const primary = startAttempt(i, attemptController);
+        let hedge = null;
+        let hedgeTimer = null;
+        const startHedge = () => {
+          if (hedge) return hedge;
+          const ctrl = new AbortController();
+          linkClientAbort(ctrl);
+          hedge = startAttempt(i + 1, ctrl);
+          return hedge;
+        };
+        // Wrap both branches as { outcome, attempt, hedged } and race them properly.
+        const isOk = (o) => Boolean(o && !o.error && !o.__timeout && o.result?.ok);
+        const primaryWrapped = primary.promise.then((outcome) => ({ outcome, attempt: primary, hedged: false }));
+        const hedgeWrapped = new Promise((resolve) => {
+          hedgeTimer = setTimeout(() => {
+            const h = startHedge();
+            h.promise.then((outcome) => resolve({ outcome, attempt: h, hedged: true }));
+          }, hedgeDelayMs);
+          primaryWrapped.then(() => { if (!hedge) { if (hedgeTimer) clearTimeout(hedgeTimer); } });
+        });
+        const first = await Promise.race([primaryWrapped, hedgeWrapped]);
+        let winner = first;
+        if (!isOk(first.outcome)) {
+          // First branch failed (or timed out). Wait for the other branch: a healthy
+          // hedge must be allowed to beat a fast 5xx, and a fast 2xx primary must not be
+          // discarded because a hedge was slower.
+          const other = await (first.hedged ? primaryWrapped : hedgeWrapped);
+          if (isOk(other.outcome)) winner = other;
+          else winner = first.hedged ? other : first; // both failed → primary's failure
+        }
+        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+        const loser = winner.attempt === primary ? hedge : primary;
+        if (loser) {
+          loser.controller.abort(new Error("HEDGE_LOST"));
+          loser.promise.then((o) => { try { o?.result?.body?.cancel?.(); } catch { /* ignore */ } }).catch(() => {});
+        }
+        if (winner.hedged) {
+          i = winner.attempt.index;
+          modelStr = rotatedModels[i];
+          log.info("COMBO", `hedge: candidate ${i + 1} won after ${hedgeDelayMs}ms, slower branch aborted`);
+        }
+        if (winner.outcome.error) throw winner.outcome.error;
+        attemptTimedOut = Boolean(winner.outcome.__timeout);
+        result = attemptTimedOut
+          ? new Response(
+            JSON.stringify({ error: { message: `Attempt timed out after ${attemptTimeoutMs}ms` } }),
+            { status: 504, headers: { "Content-Type": "application/json" } }
+          )
+          : winner.outcome.result;
+      } else {
+        let attemptPromise;
+        let timeoutPromise = null;
+        let timeoutResponse = null;
+        if (attemptTimeoutMs > 0) {
+          timeoutResponse = new Response(
+            JSON.stringify({ error: { message: `Attempt timed out after ${attemptTimeoutMs}ms` } }),
+            { status: 504, headers: { "Content-Type": "application/json" } }
+          );
+          timeoutPromise = new Promise((resolve) => {
+            attemptTimer = setTimeout(() => {
+              attemptTimedOut = true;
+              attemptController.abort(new Error("ATTEMPT_TIMEOUT"));
+              resolve(timeoutResponse);
+            }, attemptTimeoutMs);
+          });
+        }
+        // Only pass the abort signal when the caller actually configured cancellation
+        // (client disconnect, per-attempt timeout, or hedging). Default combos keep the
+        // historical two-argument call so existing single-model handlers are untouched.
+        attemptPromise = trace.run(i, () => (wantsSignal
+          ? handleSingleModel(body, modelStr, attemptController.signal)
+          : handleSingleModel(body, modelStr)));
+        attemptPromise.catch?.(() => {});
+        result = timeoutPromise ? await Promise.race([attemptPromise, timeoutPromise]) : await attemptPromise;
+        // Keep the attempt timer running through the peek: a hung upstream that accepts the
+        // connection but never sends a first byte must fail within attemptTimeoutMs too.
       }
-      attemptPromise = trace.run(i, () => handleSingleModel(body, modelStr, attemptController.signal));
-      attemptPromise.catch?.(() => {});
-      const result = timeoutPromise ? await Promise.race([attemptPromise, timeoutPromise]) : await attemptPromise;
-      if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
 
       if (clientAborted()) {
+        if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
         log.info("COMBO", `Client aborted during ${modelStr}, stopping without penalty`);
         trace.finish(i, 499, "client aborted");
         return new Response(null, { status: 499 });
       }
       if (attemptTimedOut) {
+        if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
         // Per-attempt timeout: treat as 504 transient, advance to the next model.
         log.warn("COMBO", `Model ${modelStr} timed out after ${attemptTimeoutMs}ms, trying next`);
         lastError = `Attempt timed out after ${attemptTimeoutMs}ms`;
@@ -1050,16 +1231,53 @@ export async function handleComboChat({
         try {
           peeked = await peekComboResponse(result, log);
         } catch (peekErr) {
+          if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
+          if (attemptTimedOut) {
+            log.warn("COMBO", `Model ${modelStr} timed out during peek after ${attemptTimeoutMs}ms, trying next`);
+            lastError = `Attempt timed out after ${attemptTimeoutMs}ms`;
+            if (!lastStatus) lastStatus = 504;
+            lastKind = ERROR_KIND.TRANSIENT;
+            attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
+            if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+            trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+            continue;
+          }
           // peekStreamForContent is written not to throw; if reconstruction/Response
           // construction ever does, result.body is already locked by getReader() and can no
           // longer be streamed. Returning `result` would hand the client a locked, unreadable
           // body. Degrade to a clean, valid (empty) SSE stream instead.
-          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
-          trace.finish(i, 200, "empty-peek error");
-          return new Response("data: [DONE]\n\n", {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
-          });
+          // Still a transport fault on this candidate only: drop sticky and fail over to
+          // the next model instead of ending the whole combo on the first peek error.
+          const peekMsg = `empty-peek error: ${peekErr?.message || peekErr}`;
+          log.warn("COMBO", `${peekMsg} on ${modelStr}`);
+          if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) clearStickyComboSession(sessionId);
+          lastError = peekMsg;
+          if (!lastStatus) lastStatus = 502;
+          if (!lastKind) lastKind = ERROR_KIND.TRANSIENT;
+          if (!requestScopedResult) requestScopedResult = null;
+          attemptErrors.push({ model: modelStr, status: 502, kind: ERROR_KIND.TRANSIENT, error: peekMsg });
+          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, peekMsg);
+          trace.failed(i, 502, peekMsg);
+          if (i === rotatedModels.length - 1) {
+            trace.finish(i, 200, "empty-peek error");
+            return new Response("data: [DONE]\n\n", {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          }
+          continue;
+        }
+        if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
+        if (attemptTimedOut) {
+          log.warn("COMBO", `Model ${modelStr} timed out during peek after ${attemptTimeoutMs}ms, trying next`);
+          try { peeked?.response?.body?.cancel?.(); } catch { /* ignore */ }
+          lastError = `Attempt timed out after ${attemptTimeoutMs}ms`;
+          if (!lastStatus) lastStatus = 504;
+          lastKind = ERROR_KIND.TRANSIENT;
+          attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
+          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
+          trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+          continue;
         }
 
         if (!peeked) {
@@ -1169,7 +1387,14 @@ export async function handleComboChat({
           if (health) markComboMember(comboName, modelStr, false, false, dropFails);
           trace.answered(i);
           if (comboStrategy === "smart") recordComboAnswer(comboName, sessionId, modelStr);
-          return continueOnLength(peeked.response, { body, models: rotatedModels, from: i, handleSingleModel, log });
+          return continueOnLength(wrapMidStreamRecovery(peeked.response, {
+            enabled: midStreamRecovery,
+            onBroken: (err) => {
+              const msg = err ? String(err.message || err) : "";
+              log.warn("COMBO", `Model ${modelStr} stream dropped mid-way${msg ? ": " + msg : ""}`);
+              if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, "mid-stream drop");
+            },
+          }), { body, models: rotatedModels, from: i, handleSingleModel, log });
         }
 
         // Empty generation. Fall through to the next candidate unless this is a legitimately
@@ -1200,6 +1425,7 @@ export async function handleComboChat({
         continue;
       }
 
+      if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
       // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
@@ -1264,20 +1490,14 @@ export async function handleComboChat({
         if (!lastStatus) lastStatus = result.status;
         if (!requestScopedResult) requestScopedResult = result;
         attemptErrors.push({ model: modelStr, status: result.status, kind: kind || "request", error: errorText || String(result.status) });
-        if (health) markComboMember(comboName, modelStr, true, false, dropFails);
+        // Request-scoped faults are the payload's problem, not the model's: never touch
+        // fairness/health state here (fail/errSeq must stay clean).
         trace.failed(i, result.status, errorText, kind);
         continue;
       }
 
-      // For transient errors (503/502/504), wait for cooldown before falling through
-      // so a briefly-overloaded provider gets a chance to recover rather than being
-      // skipped immediately (fixes: combo falls through on transient 503)
-      if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
-          (result.status === 503 || result.status === 502 || result.status === 504)) {
-        log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
-        await new Promise(r => setTimeout(r, cooldownMs));
-      }
-
+      // Transient 502/503/504: no cross-model sleep. Sleeping burns the client's wall
+      // clock for a provider that a sibling model can serve right now.
       // Fallback to next model
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
@@ -1598,7 +1818,7 @@ const errInfo = async (res) => {
   }
 };
 
-export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, dropFails = COMBO_DROP_FAILS }) {
+export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, dropFails = COMBO_DROP_FAILS, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     return new Response(
@@ -1706,12 +1926,33 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
     }
     return new Response(
       JSON.stringify({ error: { message: panelLastError || "All fusion panel models failed" } }),
-      { status: panelLastStatus || 503, headers: { "Content-Type": "application/json" } }
+      // Keep the historical 503 for a thin panel: members failing with 5xx is
+      // "unavailable", not a client-visible 500 from the fusion layer itself.
+      { status: 503, headers: { "Content-Type": "application/json" } }
     );
   }
   if (answers.length === 1) {
-    log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
-    return handleSingleModel(body, answers[0].model);
+    // One survivor is not a fusion panel anymore, but it is still a single point of
+    // failure: the survivor may be rate-limited on the very next stream. Route it
+    // through combo failover so the remaining panel members can serve if it does not.
+    const survivor = answers[0].model;
+    const survivorModels = [...new Set([survivor, ...panel.filter((m) => m !== survivor)])];
+    log.info("FUSION", `Only ${survivor} answered — routing through combo failover [${survivorModels.join(", ")}]`);
+    return handleComboChat({
+      body,
+      models: survivorModels,
+      handleSingleModel,
+      log,
+      comboName: comboName ? `${comboName}::survivor` : undefined,
+      comboStrategy: "fallback",
+      autoSwitch: false,
+      sessionSticky: false,
+      dropFails,
+      signal,
+      attemptTimeoutMs,
+      hedgeDelayMs,
+      midStreamRecovery,
+    });
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
@@ -1730,6 +1971,10 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
       autoSwitch: false,
       sessionSticky: false,
       dropFails,
+      signal,
+      attemptTimeoutMs,
+      hedgeDelayMs,
+      midStreamRecovery,
     });
   };
 
@@ -1910,7 +2155,7 @@ async function summarizeLargeToolResults(body, handleSingleModel, model, log, se
  *
  * @param {Object} options - same shape as handleFusionChat; plannerModel falls back to models[0]
  */
-export async function handleOrchestrateChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, profiles, sessionId = null, dropFails = COMBO_DROP_FAILS, assign = null, pickPlanner = null }) {
+export async function handleOrchestrateChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, profiles, sessionId = null, dropFails = COMBO_DROP_FAILS, assign = null, pickPlanner = null, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
   const workers = Array.isArray(models) ? models.filter(Boolean) : [];
   // Auto planner: only when the combo names none. `pickPlanner` is injected by the caller
   // (open-sse never imports src/), and returning null keeps today's workers[0].
@@ -1947,6 +2192,10 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
       autoSwitch: false,
       sessionSticky: false,
       dropFails,
+      signal,
+      attemptTimeoutMs,
+      hedgeDelayMs,
+      midStreamRecovery,
     });
   };
 
@@ -1992,10 +2241,10 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
       const code = res?.__timeout ? 504 : res?.status ?? 500;
       const { text, upstreamStatus } = res?.__timeout || res?.__error ? { text: "", upstreamStatus: null } : await errInfo(res);
       markPanel(comboName, planner, false, code, dropFails, text, upstreamStatus);
-      return "";
+      return { text: "", failed: true, timeout: Boolean(res?.__timeout) };
     }
     markPanel(comboName, planner, true, 200, dropFails);
-    try { return extractPanelText(await res.clone().json()); } catch { return ""; }
+    try { return { text: extractPanelText(await res.clone().json()), failed: false, timeout: false }; } catch { return { text: "", failed: false, timeout: false }; }
   };
   // Budget: plan + synthesis each read the conversation once, each review round once more.
   const budget = Number(cfg.maxTokens) || 0;
@@ -2006,14 +2255,17 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
     return handleSingleModel(body, planner);
   }
 
-  // 1. Plan.
-  let subtasks = parsePlan(await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workers, profiles || {})), cfg.maxSubtasks, workers, ORCHESTRATE_NEEDS);
+  // 1. Plan. `plan.failed` marks an errored/timeout call so failover skips that model;
+  // a healthy planner that answers "no split needed" still goes direct (US2).
+  const plan = await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workers, profiles || {}));
+  let subtasks = parsePlan(plan.text, cfg.maxSubtasks, workers, ORCHESTRATE_NEEDS);
   if (budget) {
     let used = convCost;
     subtasks = subtasks.filter((s) => (used += estTokens(s.instruction)) <= budget);
   }
   log.info("ORCHESTRATE", `Combo "${comboName}" | planner=${planner}${autoPlanner ? " (auto)" : ""} | subtasks=${subtasks.length}`);
-  if (subtasks.length < 2) return fallbackDirect(true);
+  if (plan.failed) return fallbackDirect(true);
+  if (subtasks.length < 2) return handleSingleModel(body, planner);
 
   // 1b. Ranking-driven assignment (optional injection). A null record means "no opinion",
   // so the planner's pick stands and behaviour is unchanged; `assign` never throws.
@@ -2082,7 +2334,8 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   // worker on the second rejection. A failed retry keeps the old result.
   const rejections = new Map();
   for (let round = 0; round < reviewRounds; round++) {
-    const retry = (parseJsonObject(await askPlanner(buildReviewPrompt(results)))?.retry || [])
+    const review = await askPlanner(buildReviewPrompt(results));
+    const retry = (parseJsonObject(review.text)?.retry || [])
       .filter((r) => Number.isInteger(r?.index) && results[r.index] && typeof r.feedback === "string");
     log.info("ORCHESTRATE", `Review round ${round + 1}: ${retry.length} rejected`);
     if (retry.length === 0) break;
@@ -2108,6 +2361,10 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
     autoSwitch: false,
     sessionSticky: false,
     dropFails,
+    signal,
+    attemptTimeoutMs,
+    hedgeDelayMs,
+    midStreamRecovery,
   });
 }
 
