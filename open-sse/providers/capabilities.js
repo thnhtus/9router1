@@ -304,6 +304,16 @@ export const PROVIDER_CAPABILITIES = {
     // for this id (claude-haiku-4-5-20251001 is 200000, so the 1M is per-model, not
     // gateway-wide) — and the synced catalog carries maxOutput 128000.
     "claude-haiku-5-5": { vision: true, reasoning: true, search: true, thinkingFormat: "commandcode", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 128000 },
+    // Free-tier ids: context_length comes from the live catalog
+    // (GET https://api.commandcode.ai/provider/v1/models, 2026-12-11) and differs
+    // per model, so the 1M fallback overstates three of them (flint 262k, glyph
+    // 256k). maxOutput stays on the fallback's 200k upstream ceiling.
+    "recursive/flint-v1.1:free":     { contextWindow: 262144 },
+    "stealth/glyph-cluster:free":    { contextWindow: 256000 },
+    "reflection/beam-contributor:free": { contextWindow: 1048576 },
+    "stealth/crux-alpha:free":       { contextWindow: 1048576 },
+    "meta/muse-ember-1.1:free":      { contextWindow: 1048576 },
+    "subquadratic/subq-savant-1.4:free": { contextWindow: 4194304 },
   },
   "codex": {
     "gpt-6-astra":               { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 272000, maxOutput: 128000 },
@@ -831,8 +841,9 @@ export function getCapabilitiesForModel(provider, model) {
   // (deepseek-v4 → thinkingFormat:deepseek, vision:false) must not win here.
   if (provider === "commandcode" || provider === "cmc") {
     const providerCaps = PROVIDER_CAPABILITIES.commandcode;
-    if (providerCaps?.[model]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[model] };
-    if (providerCaps?.[baseModel]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[baseModel] };
+    const override = providerCaps?.[model] || providerCaps?.[baseModel];
+    // Per-model entries only pin a field or two (context limits), so they layer on
+    // the wire-level fallback instead of replacing it with DEFAULT_CAPABILITIES.
     return {
       ...DEFAULT_CAPABILITIES,
       reasoning: true,
@@ -840,7 +851,10 @@ export function getCapabilitiesForModel(provider, model) {
       thinkingEffortSupported: true,
       vision: !isCommandCodeTextOnly(model),
       contextWindow: 1000000,
-      maxOutput: 384000,
+      // The upstream API rejects params.max_tokens > 200000 for every model, so a
+      // larger advertised ceiling only makes clients send requests that 400.
+      maxOutput: 200000,
+      ...override,
     };
   }
 

@@ -283,11 +283,25 @@ describe("getCapabilitiesForModel — codebuddy-cn provider overrides", () => {
     expect(caps.maxOutput).toBe(128000);
     expect(caps.thinkingFormat).toBe("commandcode");
     expect(caps.vision).toBe(true);
-    // the generic fallback still governs unlisted commandcode models
+    // the generic fallback still governs unlisted commandcode models (maxOutput
+    // capped at the 200k the upstream API accepts)
     expect(getCapabilitiesForModel("commandcode", "deepseek/deepseek-v4.1-flash")).toMatchObject({
       contextWindow: 1000000,
-      maxOutput: 384000,
+      maxOutput: 200000,
     });
+  });
+
+  it("commandcode free-tier ids use their live catalog context, keeping the fallback flags", () => {
+    // context_length from GET api.commandcode.ai/provider/v1/models (2026-12-11) is
+    // per-model, so the 1M fallback overstates the two smallest free ids.
+    expect(getCapabilitiesForModel("commandcode", "recursive/flint-v1.1:free")).toMatchObject({
+      contextWindow: 262144,
+      maxOutput: 200000,
+      reasoning: true,
+      thinkingFormat: "commandcode",
+    });
+    expect(getCapabilitiesForModel("commandcode", "stealth/glyph-cluster:free").contextWindow).toBe(256000);
+    expect(getCapabilitiesForModel("commandcode", "subquadratic/subq-savant-1.4:free").contextWindow).toBe(4194304);
   });
 });
 
