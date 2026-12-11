@@ -712,6 +712,14 @@ function getRouterModelStatus(routerModel, activeProviders) {
   return { ready: false, label: "Not configured", providerId };
 }
 
+// Short bench countdown for the combo card: 45s, 12m, 1h.
+function formatBenchRemaining(ms) {
+  const s = Math.max(0, Math.ceil((ms || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.ceil(s / 60)}m`;
+  return `${Math.ceil(s / 3600)}h`;
+}
+
 function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], copied, onCopy, onEdit, onDelete, onRestore, strategy = {}, health = {}, onSetStrategy, selected = false, onToggleSelect, autoRoles = {}, autoFresh = false }) {
   const [showJudgeSelect, setShowJudgeSelect] = useState(false);
   const [showRouterSelect, setShowRouterSelect] = useState(false);
@@ -770,6 +778,14 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
                         title={`Jev: unreachable ${health[model].failStreak}${health[model].removedKind ? ` · ${health[model].removedKind}` : ""}${dropFails > 0 ? `/${dropFails}` : ""} routings${dropFails > 0 ? ` — auto-removed at ${dropFails}` : ""}`}
                       >
                         {health[model].failStreak}{dropFails > 0 ? `/${dropFails}` : ""}
+                      </span>
+                    )}
+                    {health[model]?.blocked && (
+                      <span
+                        className="rounded bg-amber-500/15 px-1 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                        title={`Benched for ${Math.ceil((health[model].benchRemainingMs || 0) / 1000)}s${health[model].kind ? ` · ${health[model].kind}` : ""}${health[model].lastError ? `\n${health[model].lastError}` : ""}`}
+                      >
+                        {formatBenchRemaining(health[model].benchRemainingMs)}
                       </span>
                     )}
                     <CapacityBadges caps={
