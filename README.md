@@ -712,6 +712,40 @@ Seamless translation between formats:
 
 ---
 
+## 📦 9router1 Local Features
+
+Beyond the core router, this instance ships a local control-plane for agents, MCP, caching and storage. Everything below is implemented in this repository (see `specs/001`–`028` and `docs/`).
+
+| Area | Feature | What It Does |
+| --- | --- | --- |
+| **Routing / Combos** | 🧭 **Plan–Execute strategy** | Combo runs a planner ("brain") model first, then executes with the worker model(s) |
+| | 🚫 **Combo auto-block + health map** | Failed members are benched by error kind, fallbackPool ordering, 1-click Restore, 30-day audit events |
+| | 🎚️ **Combo exclusion & context pre-check** | Exclude models per combo, pre-check context limits before dispatch, learn limits from 400/410 errors |
+| | 🏷️ **Orchestration auto-roles** | Model roles auto-labelled from benchmark ranking instead of manual tagging |
+| **Cache** | ⚡ **Response Cache v2–v4** | Opt-in, fail-open: streaming replay, SQLite/Redis L2, singleflight, cross-provider & global scope |
+| | 🧠 **Semantic cache (safe)** | Embedding-based hits, isolated by system prompt, gated on tool/multi-turn requests, metadata logged |
+| | 🎛️ **Cache controls** | Route rules, dynamic pattern masking, prompt-cache auto-anchor, `usage?tab=cache` analytics |
+| **MCP / Skills** | 🧰 **MCP Hub** | Centralized Hub OAuth (default for new OAuth servers), per-server connection test, delegated upstream auth |
+| | 💻 **Code Mode** | LLM writes JS/TS once; sandbox (`run_code` + `get_code_api`) calls MCP tools via RPC (QuickJS WASM child process or isolated-vm). SDK: `@9router/code-mode-client` |
+| | 🧩 **Skills Hub** | Canonical store `~/.agents/skills`, symlink sync to every harness, profiles, importer + AI draft, opt-in `9router-skills` MCP adapter |
+| **Agents** | 🛡️ **Delegation v2** | Active guardrails (loop-breaker nudge, auto-escalation), dangerous shell-command inspection, normalized error hashing, intent-aware triage |
+| | 🤖 **Model Agents** | Unified with Delegation (`Runs` \| `Delegation` tabs), AgentGraph, run-level correlation and alert-to-run linking |
+| | 🧵 **Agent workflow pipeline** | Multi-step Model Agents + CLI Agents pipelines, chat-message triggers, workflows exposed as virtual models |
+| | ⌨️ **CLI Agents** | `pi` runner, automations and hooks alongside the CLI-tool settings integrations |
+| **Storage** | 🗄️ **Dual-store** | SQLite control-plane (default) + optional Postgres data-plane via `DATABASE_URL` |
+| | ☁️ **Hybrid offload** | Heavy tables offloaded to Supabase REST (`JEV_SUPABASE_URL`) when SQLite is the bottleneck |
+| **Resilience** | 🩹 **SSE self-repair** | Auto-continue truncated/corrupted responses, prune leaked tool calls, schema-aware tool-arg unwrapping |
+| **Providers** | 🔄 **Provider models sync** | "Sync models" button per provider; live catalogs for OpenCode, BytePlus, Ollama, CommandCode, etc. |
+| | 🌐 **Gemini Web** | Browser-backed Gemini provider with native response handling and proxy support |
+| **Dashboard** | 🖥️ **32 dashboard pages** | Endpoint/Providers, Insights (Usage, Quota, Model Stats, Token Saver, Prompt Instructions, Jev Router, Knowledge Graph), Agents, System, Debug |
+| | 🌏 **Full i18n** | 35 locales including RTL (`ar`, `he`, `fa`, `ur`); `npm run i18n:audit` / `i18n:fill` |
+
+Every local change is logged in [`CHANGES.md`](./CHANGES.md) (grouped by date, with the matching `specs/` entry).
+
+Some features are opt-in via environment variables (e.g. `RESPONSE_CACHE_*`, `MCP_CODE_MODE_*`, `DATABASE_URL`, `JEV_SUPABASE_*`); the defaults keep the router behaving exactly as before.
+
+---
+
 ## 💰 Pricing at a Glance
 
 | Tier                | Provider              | Cost         | Quota Reset      | Best For                                |
@@ -1343,10 +1377,19 @@ docker pull decolua/9router:latest   # update to latest
 | `REQUIRE_API_KEY`                                    | `false`                                  | Enforce Bearer API key on `/v1/*` routes (recommended for internet-exposed deploys) |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | empty                                    | Optional outbound proxy for upstream provider calls                                 |
 | `SEARXNG_URL`                                        | `http://localhost:8888/search`           | Endpoint for the built-in unauthenticated SearXNG web-search provider               |
+| `OBSERVABILITY_ENABLED`                              | `true`                                   | Record per-request details (model, provider, latency, errors) in the request-details store |
+| `RESPONSE_CACHE_ENABLED`                             | `false`                                  | Opt-in automatic response cache (see `RESPONSE_CACHE_*` below)                      |
+| `DATABASE_URL`                                       | empty                                    | Optional Postgres data-plane (control-plane stays on SQLite); enables Postgres checkpoint + cache L2 |
+| `JEV_SUPABASE_URL`, `JEV_SUPABASE_SECRET_KEY`         | empty                                    | Supabase project for hybrid storage offload, agent memories and Jev metrics         |
+| `MCP_CODE_MODE_MAX_CONCURRENCY`                       | `4`                                      | Max parallel MCP calls inside one Code Mode script (1-32)                            |
+| `MCP_CODE_MODE_RUNS_PER_MIN`                          | `20`                                     | Code Mode `run_code` rate limit per profile (1-1000)                                 |
+| `MCP_CODE_MODE_MAX_CODE_CHARS`                        | `200000`                                 | Max code size accepted by `run_code` (1000-200000)                                  |
+| `HEADROOM_URL`                                       | `http://localhost:8787`                  | Headroom compression proxy used by the Headroom token saver                          |
 
 Notes:
 
 - Lowercase proxy variables are also supported: `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`.
+- **Response cache** is opt-in. When `RESPONSE_CACHE_ENABLED=true`, the rest is tunable: `RESPONSE_CACHE_TTL_MS` (5 min), `RESPONSE_CACHE_MAX_ENTRIES` (200), `RESPONSE_CACHE_SCOPE` (`per-identity` | `per-model` | `cross-provider` | `global`), `RESPONSE_CACHE_STREAM_ENABLED` (true), `RESPONSE_CACHE_L2_BACKEND` (`sqlite` | `redis`) + `RESPONSE_CACHE_REDIS_URL`, `RESPONSE_CACHE_SEMANTIC_ENABLED` (false) + `RESPONSE_CACHE_SEMANTIC_THRESHOLD` (0.92), `RESPONSE_CACHE_TOOLS_ENABLED` (false), `RESPONSE_CACHE_ROUTE_RULES` (JSON rules), `RESPONSE_CACHE_IGNORE_FIELDS`, `RESPONSE_CACHE_MASK_PATTERNS`. Runtime overrides from the dashboard take precedence over env values.
 - `.env` is not baked into Docker image (`.dockerignore`); inject runtime config with `--env-file` or `-e`.
 - On Windows, `APPDATA` can be used for local storage path resolution.
 - `INSTANCE_NAME` appears in older docs/env templates, but is currently not used at runtime.
@@ -1354,6 +1397,8 @@ Notes:
 ### Runtime Files and Storage
 
 - Main app state: `${DATA_DIR}/db/data.sqlite` (SQLite — providers, combos, aliases, keys, settings, usage history)
+- Optional Postgres data-plane when `DATABASE_URL` is set: heavy request details, checkpoints and cache L2 live there while the control-plane stays on SQLite
+- Optional Supabase REST offload when `JEV_SUPABASE_URL` is set (hybrid storage for heavy tables)
 - Auto backups: `${DATA_DIR}/db/backups/`
 - Optional request/translator logs: `<repo>/logs/...` when `ENABLE_REQUEST_LOGS=true`
 - Both `${DATA_DIR}` and `~/.9router` resolve to the same location in a Docker container — the symlink `/root/.9router -> /app/data` is created at build time.

@@ -1,4 +1,4 @@
-import { cpSync, existsSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -37,9 +37,28 @@ export function copyStandaloneAssets({ projectRoot = process.cwd(), distDir = pr
     console.log(`[standalone-assets] Copied built-in skills to ${skillsDestination}`);
   }
 
-  // Without it beside server.js the standalone build serves requests unsanitized.
+  // Changelog markdown served by /api/changelog (English canonical + i18n translations).
+  for (const changelog of ["CHANGES.md", "CHANGELOG.md"]) {
+    const source = resolve(projectRoot, changelog);
+    if (!existsSync(source)) continue;
+    cpSync(source, resolve(standaloneDir, changelog), { force: true });
+    console.log(`[standalone-assets] Copied ${changelog} to ${standaloneDir}`);
+  }
+
+  const i18nSource = resolve(projectRoot, "i18n");
+  const i18nDestination = resolve(standaloneDir, "i18n");
+  if (existsSync(i18nSource)) {
+    mkdirSync(i18nDestination, { recursive: true });
+    for (const name of readdirSync(i18nSource)) {
+      if (!/^CHANGES\.[A-Za-z0-9_-]+\.md$/.test(name)) continue;
+      cpSync(resolve(i18nSource, name), resolve(i18nDestination, name), { force: true });
+    }
+    console.log(`[standalone-assets] Copied changelog translations to ${i18nDestination}`);
+  }
+
   const serverWrapperSource = resolve(projectRoot, "custom-server.js");
   const serverWrapperDestination = resolve(standaloneDir, "custom-server.js");
+  // Without it beside server.js the standalone build serves requests unsanitized.
   if (existsSync(serverWrapperSource)) {
     cpSync(serverWrapperSource, serverWrapperDestination, { force: true });
     console.log(`[standalone-assets] Copied custom-server.js to ${serverWrapperDestination}`);

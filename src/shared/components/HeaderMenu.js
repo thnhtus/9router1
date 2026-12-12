@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import { useTheme } from "@/shared/hooks/useTheme";
 import ChangelogModal from "./ChangelogModal";
+import { t } from "@/i18n/runtime";
 import { ConfirmModal } from "./Modal";
 
 function MenuItem({ icon, label, onClick, trailing, danger }) {
@@ -83,7 +84,7 @@ export default function HeaderMenu({ onLogout }) {
           <div className="absolute right-0 top-full mt-2 w-60 bg-card border border-black/10 dark:border-white/10 rounded-xl shadow-2xl z-50 animate-in fade-in zoom-in-95 duration-150 overflow-hidden py-1">
             <MenuItem
               icon="history"
-              label="Change Log"
+              label={t("Change Log")}
               onClick={() => { close(); setChangelogOpen(true); }}
             />
             <MenuItem
