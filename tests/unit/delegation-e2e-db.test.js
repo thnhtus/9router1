@@ -34,7 +34,7 @@ describe("Bounded Delegation DB Migration & Secret Redaction E2E (T038)", () => 
 
     const db = await getAdapter();
     const { SCHEMA_VERSION } = await import("../../src/lib/db/schema.js");
-    expect(SCHEMA_VERSION).toBe(13);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(13);
     const tables = db.all("SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name);
     expect(tables).toContain("agentRunInterventions");
     expect(tables).toContain("delegationAlerts");

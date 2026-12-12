@@ -1,9 +1,15 @@
 // Built-in in-process MCP adapters exposed directly through MCP Hub without network/stdio overhead.
 
 import { listMemories, getMemoryById, memoryStatus } from "@/lib/db/repos/agentMemoriesRepo.js";
-import { listHubSkills, getHubSkillBySlug } from "@/lib/db/repos/skillsHubRepo.js";
+import {
+  listHubSkills,
+  getHubSkillBySlug,
+  normalizeSkillSlug,
+  validateSkillSlug,
+} from "@/lib/db/repos/skillsHubRepo.js";
 import { getSkillProfileBySlug, resolveProfileSkills } from "@/lib/db/repos/skillProfilesRepo.js";
-import { readSkillResourceFile } from "@/lib/skillsHub/store.js";
+import { readSkillResourceFile, writeSkillContent } from "@/lib/skillsHub/store.js";
+import { pickSkillsEmbedding } from "@/lib/piSkills.js";
 
 const ownerScope = (extra = {}) => ({
   ownerType: "agent",
@@ -126,6 +132,45 @@ const SKILLS_TOOLS = [
       required: ["slug"],
     },
   },
+  {
+    name: "create_skill",
+    description: "Create a new skill in 9Router Skills Hub. Fails if the slug already exists. Skill deletion is not available.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", description: "Lowercase slug: letters, digits, hyphen, underscore" },
+        content: { type: "string", description: "Full SKILL.md markdown with YAML frontmatter (name, description)" },
+        category: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["slug", "content"],
+    },
+  },
+  {
+    name: "update_skill",
+    description: "Update the SKILL.md content of an existing skill in 9Router Skills Hub. Cannot create or delete skills.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string" },
+        content: { type: "string", description: "Full replacement SKILL.md markdown" },
+      },
+      required: ["slug", "content"],
+    },
+  },
+  {
+    name: "pick_skills",
+    description: "Pick the most relevant skills from 9Router Skills Hub for a task, returning a short list with scores instead of the whole catalog.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Task or question to match skills against" },
+        topK: { type: "number", description: "Maximum skills to return (default 3)" },
+        profile: { type: "string", description: "Skill profile slug (default: 'default')" },
+      },
+      required: ["query"],
+    },
+  },
 ];
 
 async function resolveAdapterSkills(profileSlug = "default") {
@@ -185,6 +230,46 @@ async function callSkillsTool(name, a = {}) {
       file: res.file,
       truncated: res.truncated,
       content: res.content,
+    });
+  }
+  if (name === "create_skill") {
+    const slug = normalizeSkillSlug(a.slug);
+    validateSkillSlug(slug);
+    const content = typeof a.content === "string" ? a.content : "";
+    if (!content.trim() || content.length > 200_000) {
+      return fail("content is required (max 200,000 chars)");
+    }
+    const existing = await getHubSkillBySlug(slug);
+    if (existing) return fail(`skill already exists: ${slug} (use update_skill)`);
+    const saved = await writeSkillContent(slug, content, {
+      category: a.category,
+      tags: Array.isArray(a.tags) ? a.tags : undefined,
+      sourceType: "ai",
+    });
+    return ok(summarizeSkill(saved));
+  }
+  if (name === "update_skill") {
+    const slug = String(a.slug || "").trim().toLowerCase();
+    if (!slug) return fail("slug is required");
+    const content = typeof a.content === "string" ? a.content : "";
+    if (!content.trim() || content.length > 200_000) {
+      return fail("content is required (max 200,000 chars)");
+    }
+    const existing = await getHubSkillBySlug(slug);
+    if (!existing) return fail(`skill not found: ${slug} (use create_skill)`);
+    const saved = await writeSkillContent(slug, content);
+    return ok(summarizeSkill(saved));
+  }
+  if (name === "pick_skills") {
+    const query = String(a.query || "").trim();
+    if (!query) return fail("query is required");
+    const topK = Math.min(Math.max(1, Math.round(Number(a.topK) || 3)), 10);
+    const res = await pickSkillsEmbedding(query, { topK, profileSlug: a.profile || "default" });
+    return ok({
+      query,
+      source: res.source,
+      confidence: Number(res.confidence.toFixed(3)),
+      skills: (res.names || []).map((n) => ({ name: n })),
     });
   }
   return fail(`unknown tool: ${name}`);

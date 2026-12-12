@@ -13,6 +13,10 @@ Legend: `spec` = feature spec under `specs/<NNN>-…/` · `docs` = design docs u
 
 ---
 
+## 2026-12-13
+
+- **Harness memory mirror into the real DB** (`spec 030`) — pi's `memory_write` / `scratchpad` tool calls are now mirrored into `agentMemories` (Postgres when `DATABASE_URL` is set, Supabase REST or SQLite otherwise). The pi extension buffers the calls per turn and sends them as `entries` to `POST /api/v1/memory/ingest`; the route normalizes them (redact → 8K cap → type mapping `long_term→semantic`, `daily→episodic`, `scratchpad→working`), stores them as approved rows under `harness:pi`, and retries are idempotent through `metadata.entryKey` + a partial unique index (migration 015, Postgres DDL, `scripts/supabase/agent-memory-entry-key.sql`). Toggle with the new `memoryHarnessIngest` setting (dashboard memory page) or `NINEROUTER_MEMORY_INGEST=0` on the pi side. Markdown stays the source of truth.
+
 ## 2026-12-12
 
 - **MCP call counter accuracy** — `mcpCallHourly` now records which path counted a call (`source`: `hub` = real forwarded calls, `proxy` = MCP tool calls the model only asked for) so one call is no longer double counted; the dashboard reads the Hub recorder. Supabase writes go through an atomic `mcp_call_hourly_inc` RPC instead of an upsert that overwrote the count, write failures are logged (throttled) instead of swallowed, and the 24h read merges every storage backend hour-bucket-wise. `schema` v15, migration 014, `scripts/supabase/mcp-call-hourly.sql`.

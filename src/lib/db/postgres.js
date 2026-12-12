@@ -103,6 +103,9 @@ const DDL = [
     last_accessed_at TIMESTAMPTZ, expires_at TIMESTAMPTZ
   )`,
   `CREATE INDEX IF NOT EXISTS idx_pg_am_owner ON "agentMemories"(owner_type, owner_id)`,
+  // Harness ingest idempotency: retries of the same memory write carry the same
+  // metadata.entryKey; the partial unique index makes the retry a no-op.
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_am_entry_key ON "agentMemories"((metadata->>'entryKey')) WHERE metadata->>'entryKey' IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS "memoryRelations" (
     id BIGSERIAL PRIMARY KEY, "sourceId" TEXT NOT NULL, "targetId" TEXT NOT NULL,
     "relationType" TEXT NOT NULL, "createdAt" TIMESTAMPTZ NOT NULL
@@ -196,8 +199,8 @@ const DDL = [
   )`,
   `CREATE TABLE IF NOT EXISTS "mcpCallHourly" (
     hour TEXT NOT NULL, server TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '',
-    calls INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (hour, server, tool)
+    source TEXT NOT NULL DEFAULT 'hub', calls INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, server, tool, source)
   )`,
 ];
 
