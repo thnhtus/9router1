@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 const WORKFLOWS_TABLE = "agentWorkflows";
 const RUNS_TABLE = "agentWorkflowRuns";
@@ -116,6 +117,12 @@ export async function createWorkflow(data) {
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     [id, data.name, description, triggerType, chatFilter, Number(!!data.autoSelect), enabled, cooldownSeconds, stepsJson, null, t, t],
   );
+  if (supabaseEnabled()) {
+    void supabaseInsert("agentWorkflows", [{
+      id, name: data.name, description, triggerType, chatFilter, autoSelect: Number(!!data.autoSelect),
+      enabled, cooldownSeconds, stepsJson, lastFiredAt: null, createdAt: t, updatedAt: t,
+    }]).catch(() => {});
+  }
   return getWorkflow(id);
 }
 

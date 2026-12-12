@@ -1,6 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const MAX_ROWS = 100;
 
@@ -46,6 +47,17 @@ export async function appendComboTrace(trace) {
       // fall through to SQLite
     }
   }
+  if (supabaseEnabled()) {
+    try {
+      await supabaseInsert("comboTraces", [{
+        combo: t.combo, strategy: t.strategy, status: t.status, cost: t.cost,
+        attempts: t.attempts, startedAt: t.startedAt, endedAt: t.endedAt,
+      }], { onConflict: "id", resolution: "ignore-duplicates" });
+      return t;
+    } catch {
+      // fall through to SQLite
+    }
+  }
 
   const db = await getAdapter();
   db.transaction(() => {
@@ -70,6 +82,14 @@ export async function listRecentComboTraces(limit = MAX_ROWS) {
         [safeLimit]
       );
       if (res?.rows) return res.rows.map(rowToTrace);
+    } catch {
+      // fall through
+    }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet("comboTraces", `select=*&order=startedAt.desc&limit=${safeLimit}`);
+      if (Array.isArray(rows)) return rows.map(rowToTrace);
     } catch {
       // fall through
     }

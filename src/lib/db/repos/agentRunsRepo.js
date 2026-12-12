@@ -1,6 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 const TABLE = "agentRuns";
 const LOG_CAP = 32 * 1024;
@@ -63,6 +64,11 @@ export async function createAgentRun({
     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     values,
   );
+  if (supabaseEnabled()) {
+    void supabaseInsert("agentRuns", [Object.fromEntries(
+      ["id", "provider", "status", "prompt", "cwd", "logTail", "delegationContract", "delegationLevel", "workspaceBaseline", "diffSummary", "sessionRef", "parentRunId", "createdAt", "updatedAt"].map((k, i) => [k, values[i]])
+    )]).catch(() => {});
+  }
   return getAgentRun(id);
 }
 

@@ -2,6 +2,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { pgMirrorInsert, pgMirrorUpdate, isPostgresEnabled, pgQuery } from "../postgres.js";
 import { redactDelegationText, redactStringArray } from "../../agentRunner/redact.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 const TABLE = "delegationAlerts";
 const now = () => new Date().toISOString();
@@ -72,6 +73,9 @@ export async function createDelegationAlert({
     cols.map((c) => row[c]),
   );
   void pgMirrorInsert(TABLE, row);
+  if (supabaseEnabled()) {
+    void supabaseInsert("delegationAlerts", [row]).catch(() => {});
+  }
   return rowToAlert(db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]));
 }
 

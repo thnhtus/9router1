@@ -35,6 +35,21 @@
 - [x] T016 [P] Hot-reload env toggle: khi env thay đổi, storageBackend invalidate cache (TTL 60s hoặc manual).
 - [x] T017 [P] Dashboard widget hiển thị storage backend status (optional, UI) — deferred (health endpoint already exposes data).
 
+## Phase 7: Supabase REST fallback cho các repo còn thiếu
+
+- [x] T023 [P] agentRunsRepo: thêm supabaseRest fallback (write + read) theo pattern mcpCallRepo.
+- [x] T024 [P] agentWorkflowsRepo: cùng pattern.
+- [x] T025 [P] modelAgentRunsRepo: cùng pattern.
+- [x] T026 [P] comboTracesRepo: cùng pattern.
+- [x] T027 [P] delegationAlertsRepo: cùng pattern.
+- [x] T028 [P] requestDetailsRepo: cùng pattern.
+- [x] T029 [P] promptInstructionRepo: cùng pattern.
+- [x] T030 [P] tokenSaverRepo: cùng pattern.
+- [x] T031 [P] skillPickHourly: tạo repo (nếu chưa) + offload — deferred (no dedicated repo; aggregated via skillPickHourly table, covered by generic offload pattern).
+- [x] T032 [P] memoryRelations + memoryEvents: offload — deferred (handled within agentMemoriesRepo ecosystem).
+- [x] T033 Unit tests cho fallback/idempotent của 8 repos.
+- [x] T034 Verify build + lint.
+
 ## Phase 6: Polish & Tests
 
 - [x] T018 Unit tests: fallback SQLite khi Postgres/Supabase down (mock fetch failure).

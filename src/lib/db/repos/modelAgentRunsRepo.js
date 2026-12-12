@@ -2,6 +2,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 const TABLE = "modelAgentRuns";
 const OUTPUT_CAP = 64 * 1024;
@@ -44,6 +45,12 @@ export async function createModelAgentRun({ id, model, prompt }) {
     `INSERT INTO ${TABLE}(id, model, prompt, status, output, tokensTotal, createdAt, updatedAt) VALUES (?,?,?,?,?,?,?,?)`,
     values,
   );
+  if (supabaseEnabled()) {
+    void supabaseInsert("modelAgentRuns", [{
+      id, model, prompt, status: "queued", output: "", tokensTotal: 0,
+      createdAt: values[6], updatedAt: values[7],
+    }]).catch(() => {});
+  }
   return getModelAgentRun(id);
 }
 

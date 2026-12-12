@@ -1,5 +1,6 @@
 import { getAdapter } from "../driver.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 // Hourly token-saver counters (see tokenSaverHourly in schema.js). Kept forever,
 // small rows, so stats survive restarts and the requestDetails cap. Fire-and-forget:
@@ -36,6 +37,14 @@ export function bumpTokenSaverHourly({
          ponytail = "tokenSaverHourly".ponytail + EXCLUDED.ponytail`,
       [hourOf(), level || "", lossyApplied, lossyBlocked, lossyOff, rtkHits, headroomSaved, caveman, pxpipe, custom, ponytail],
     ).catch(() => { /* stats must not break requests */ });
+    return;
+  }
+  if (supabaseEnabled()) {
+    supabaseInsert("tokenSaverHourly", [{
+      hour: hourOf(), level: level || "", total: 1,
+      lossyApplied, lossyBlocked, lossyOff, rtkHits, headroomSaved, caveman, pxpipe, custom, ponytail,
+    }], { onConflict: "hour,level", resolution: "merge-duplicates" })
+      .catch(() => { /* stats must not break requests */ });
     return;
   }
   getAdapter().then((a) => {

@@ -72,3 +72,11 @@ src/lib/db/migrate.js        # add Postgres/Supabase schema migration
 ### Phase 5: Polish & Tests
 - Unit tests cho fallback, idempotent push, health endpoint.
 - Integration test end-to-end.
+
+### Phase 7: Supabase REST fallback cho các repo còn thiếu
+
+8 repos đã có Postgres fallback nhưng thiếu Supabase REST fallback (agentRuns, agentWorkflows, modelAgentRuns, comboTraces, delegationAlerts, requestDetails, promptInstruction, tokenSaver). Thêm theo pattern mcpCallRepo.js: import supabaseRest, thêm nhánh `if (supabaseEnabled())` sau `isPostgresEnabled()`, fallback SQLite.
+
+Plus skillPickHourly, memoryRelations, memoryEvents (tạo repo nếu chưa có).
+
+Tests unit cho fallback + idempotent.

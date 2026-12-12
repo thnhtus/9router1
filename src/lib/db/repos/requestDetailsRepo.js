@@ -1,6 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
 
 const DEFAULT_MAX_RECORDS = 200;
 const DEFAULT_BATCH_SIZE = 20;
@@ -153,6 +154,17 @@ async function flushToDatabase() {
           continue;
         } catch (e) {
           console.error("[requestDetailsRepo] PG batch write failed, fallback sqlite:", e?.message || e);
+        }
+      }
+      if (supabaseEnabled()) {
+        try {
+          await supabaseInsert("requestDetails", items.map((d) => ({
+            id: d.id, timestamp: d.timestamp, provider: d.provider, model: d.model,
+            connectionId: d.connectionId, status: d.status, data: d.data,
+          })), { onConflict: "id", resolution: "merge-duplicates" });
+          continue;
+        } catch (e) {
+          console.error("[requestDetailsRepo] Supabase batch write failed, fallback sqlite:", e?.message || e);
         }
       }
       const db = await getAdapter();

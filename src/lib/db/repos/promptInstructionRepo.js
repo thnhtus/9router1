@@ -4,6 +4,7 @@
 
 import { getAdapter } from "../driver.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const hourOf = (ms = Date.now()) => new Date(Math.floor(ms / 3600000) * 3600000).toISOString();
 
@@ -23,6 +24,14 @@ export function bumpPromptInstructions(ids) {
           [hour, String(id)],
         );
       }
+    })().catch(() => { /* stats must not break requests */ });
+    return;
+  }
+  if (supabaseEnabled()) {
+    (async () => {
+      await supabaseInsert("promptInstructionHourly", ids.map((id) => ({
+        hour, instructionId: String(id), total: 1,
+      })), { onConflict: "hour,instructionId", resolution: "merge-duplicates" });
     })().catch(() => { /* stats must not break requests */ });
     return;
   }
@@ -50,6 +59,18 @@ export async function promptInstructionStats(hours = 24) {
         [since]
       );
       if (res?.rows) return Object.fromEntries(res.rows.map((r) => [r.instructionId, Number(r.total) || 0]));
+    } catch {
+      // fall through
+    }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet("promptInstructionHourly", `select=instructionId,total&hour=gte.${encodeURIComponent(since)}`);
+      if (Array.isArray(rows)) {
+        const agg = {};
+        for (const r of rows) agg[r.instructionId] = (agg[r.instructionId] || 0) + (Number(r.total) || 0);
+        return agg;
+      }
     } catch {
       // fall through
     }
