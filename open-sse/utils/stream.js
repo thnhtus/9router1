@@ -9,7 +9,7 @@ import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
 import { collectMcpCalls } from "./mcpCalls.js";
-import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
+import { bumpMcpCalls, SOURCE_PROXY } from "@/lib/db/repos/mcpCallRepo.js";
 import { createResponseTextStripper } from "../services/responseNormalize.js";
 import { extractToolSchemaMap, createStreamToolArgNormalizer } from "./toolArgNormalizer.js";
 
@@ -179,7 +179,7 @@ export function createSSEStream(options = {}) {
     if (completionFlushTimer) { clearTimeout(completionFlushTimer); completionFlushTimer = null; }
     if (finalized) return;
     finalized = true;
-    bumpMcpCalls(mcpCalls);
+    bumpMcpCalls(mcpCalls, { source: SOURCE_PROXY });
 
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
     let finalUsage = isPassthrough ? usage : state?.usage;

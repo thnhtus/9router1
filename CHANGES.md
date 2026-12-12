@@ -15,6 +15,8 @@ Legend: `spec` = feature spec under `specs/<NNN>-…/` · `docs` = design docs u
 
 ## 2026-12-12
 
+- **MCP call counter accuracy** — `mcpCallHourly` now records which path counted a call (`source`: `hub` = real forwarded calls, `proxy` = MCP tool calls the model only asked for) so one call is no longer double counted; the dashboard reads the Hub recorder. Supabase writes go through an atomic `mcp_call_hourly_inc` RPC instead of an upsert that overwrote the count, write failures are logged (throttled) instead of swallowed, and the 24h read merges every storage backend hour-bucket-wise. `schema` v15, migration 014, `scripts/supabase/mcp-call-hourly.sql`.
+
 - **Code Mode performance upgrades** (`spec 028`) — per-run server record cache in `hubManager.ensureConnected`, configurable concurrency (`MCP_CODE_MODE_MAX_CONCURRENCY`, default 4) and rate (`MCP_CODE_MODE_RUNS_PER_MIN`, default 20). Verified parallel MCP calls were already working; the cost was per-call DB reads, not sandbox overhead.
 - **Hybrid storage offload to Supabase REST** (`spec 027`) — heavy repos (request details, usage, memories…) moved to a Supabase REST backend with a SQLite fallback, then a read path and REST fallback for the remaining heavy repos. Selected by `src/lib/db/storageBackend.js` (Postgres > Supabase REST > SQLite).
 - **Provider list page size** — client provider list uses the fixed default page size.

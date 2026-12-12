@@ -21,8 +21,8 @@ afterEach(async () => {
 });
 
 describe("schema version", () => {
-  it("bumps SCHEMA_VERSION to 14", () => {
-    expect(SCHEMA_VERSION).toBe(14);
+  it("bumps SCHEMA_VERSION to 15", () => {
+    expect(SCHEMA_VERSION).toBe(15);
   });
 
   it("creates chatSessions & comboTraces tables", async () => {

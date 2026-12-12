@@ -14,7 +14,7 @@ import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { extractToolSchemaMap, normalizeResponseToolCalls } from "../../utils/toolArgNormalizer.js";
 import { collectMcpCalls } from "../../utils/mcpCalls.js";
-import { bumpMcpCalls } from "@/lib/db/repos/mcpCallRepo.js";
+import { bumpMcpCalls, SOURCE_PROXY } from "@/lib/db/repos/mcpCallRepo.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { normalizeResponseText } from "../../services/responseNormalize.js";
 import { recordCachedResponse } from "../../services/responseCache.js";
@@ -344,7 +344,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const usage = extractUsageFromResponse(responseBody);
   const mcpCalls = new Map();
   collectMcpCalls(responseBody, new Set(), mcpCalls);
-  bumpMcpCalls(mcpCalls);
+  bumpMcpCalls(mcpCalls, { source: SOURCE_PROXY });
   appendLog({ tokens: usage, status: "200 OK" });
   saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
