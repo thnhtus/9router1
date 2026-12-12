@@ -150,7 +150,7 @@ export function getServerLogs(serverId) {
 /**
  * Single-flight connect to an upstream MCP server.
  */
-export async function ensureConnected(serverId, { credential = null } = {}) {
+export async function ensureConnected(serverId, { credential = null, recordCache = null } = {}) {
   const state = getState();
 
   // A delegated token only ever reaches servers that opted in; otherwise we use the shared
@@ -158,7 +158,12 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
   let record = null;
   let key = serverId;
   if (credential?.token) {
-    record = await getMcpServerById(serverId, { includeSecrets: true });
+    const cacheKey = `record:${serverId}`;
+    record = recordCache?.get(cacheKey) || null;
+    if (!record) {
+      record = await getMcpServerById(serverId, { includeSecrets: true });
+      if (recordCache && record) recordCache.set(cacheKey, record);
+    }
     if (!record) throw new Error(`MCP server not found: ${serverId}`);
     if (normalizeDelegatedAuth(record.options).enabled) {
       key = credentialCacheKey(serverId, credential);
@@ -175,7 +180,15 @@ export async function ensureConnected(serverId, { credential = null } = {}) {
   }
 
   const p = (async () => {
-    const base = record || await getMcpServerById(serverId, { includeSecrets: true });
+    let base = record;
+    if (!base) {
+      const cacheKey = `record:${serverId}`;
+      base = recordCache?.get(cacheKey) || null;
+      if (!base) {
+        base = await getMcpServerById(serverId, { includeSecrets: true });
+        if (recordCache && base) recordCache.set(cacheKey, base);
+      }
+    }
     if (!base) throw new Error(`MCP server not found: ${serverId}`);
     const authMode = resolveServerAuthMode(base.config);
     if (authMode === "direct_oauth") {
@@ -568,6 +581,9 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
 
     if (isReservedToolName(toolName)) {
       const getApi = ({ server } = {}) => buildProfileApi(profile, profileTools, routeMap, { server });
+      // Per-run memo: parallel calls in one run_code share server records instead of
+      // re-reading + decrypting them from SQLite on every call.
+      const runRecordCache = new Map();
       const callToolExposed = async (exposed, callArgs) => {
         if (isReservedToolName(exposed)) {
           const e = new Error(`reserved tool name: ${exposed}`);
@@ -598,7 +614,7 @@ export async function handleJsonRpcMessage(profileSlug, msg, { sessionId = null,
           throw e;
         }
         try {
-          const client = await ensureConnected(route.server.id, { credential: activeCredential });
+          const client = await ensureConnected(route.server.id, { credential: activeCredential, recordCache: runRecordCache });
           const raw = await client.callTool(route.originalName, callArgs && typeof callArgs === "object" ? callArgs : {});
           bumpMcpCalls(new Map([[`${route.server.slug}\n${route.originalName}`, 1]]));
           return filterToolResult(raw, {

@@ -169,6 +169,53 @@ describe("code-mode sandbox (quickjs child process)", () => {
     expect(r.calls).toBe(1);
   });
 
+  it("keeps every result when one parallel call fails", async () => {
+    const r = await runInSandbox({
+      code: `
+        const [a, b] = await Promise.allSettled([mcp.demo.echo({ v: 1 }), mcp.demo.fail({})]);
+        return text(a.value) + ',' + b.status + ':' + b.reason.code;
+      `,
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("echo:1,rejected:TOOL_ERROR");
+    expect(r.calls).toBe(2);
+  });
+
+  it("rejects calls past maxCallsPerRun across parallel calls", async () => {
+    let invoked = 0;
+    const countingCall = (exposed, args) => {
+      invoked += 1;
+      return callTool(exposed, args);
+    };
+    const r = await runInSandbox({
+      code: "const rs = await Promise.allSettled([...Array(6)].map(() => mcp.demo.echo({ v: 1 }))); return rs.map((x) => x.status === 'rejected' ? x.reason.code : 'ok').join(',');",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000, maxCallsPerRun: 3 }, callTool: countingCall, backend: "quickjs",
+    });
+    expect(r.ok).toBe(true);
+    expect(invoked).toBe(3);
+    expect(r.output).toContain("LIMIT_CALLS");
+  });
+
+  it("runs parallel calls concurrently in isolated-vm", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const slowCall = async (exposed, args) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 50));
+      inFlight -= 1;
+      return { content: [{ type: "text", text: `echo:${args?.v}` }] };
+    };
+    const r = await runInSandbox({
+      code: "await Promise.all([mcp.demo.echo({ v: 1 }), mcp.demo.echo({ v: 2 }), mcp.demo.echo({ v: 3 })]);",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool: slowCall, backend: "isolated-vm",
+    });
+    expect(r.ok).toBe(true);
+    expect(r.calls).toBe(3);
+    expect(peak).toBeGreaterThan(1);
+  });
+
   it("supports concurrent tool calls via Promise.all", async () => {
     const r = await runInSandbox({
       code: "const [a, b] = await Promise.all([mcp.demo.echo({ v: 1 }), mcp.demo.echo({ v: 2 })]); return text(a) + ',' + text(b);",
