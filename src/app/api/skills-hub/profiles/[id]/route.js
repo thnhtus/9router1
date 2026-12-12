@@ -5,6 +5,7 @@ import {
   deleteSkillProfile,
 } from "@/lib/db/repos/skillProfilesRepo.js";
 import { clearSkillCatalog } from "@/lib/piSkills.js";
+import { profileBudgets } from "@/lib/skillsHub/budget.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,7 +15,8 @@ export async function GET(_request, { params }) {
     const { id } = await params;
     const profile = await getSkillProfileById(id);
     if (!profile) return NextResponse.json({ error: "Profile not found" }, { status: 404 });
-    return NextResponse.json({ profile });
+    const budgets = await profileBudgets({ slug: profile.slug });
+    return NextResponse.json({ profile, budget: budgets.profiles[0] || null, threshold: budgets.threshold });
   } catch (err) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }

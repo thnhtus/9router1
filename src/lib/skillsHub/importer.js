@@ -374,16 +374,16 @@ async function fetchChecked(fetcher, url, init = {}) {
   return res;
 }
 
-export async function installSkillFromUrl({
-  url,
-  slugOverride = "",
-  overwrite = false,
-  storeDir,
-  fetcher = fetchPublic,
-} = {}) {
+/**
+ * Download a skill source (GitHub dir / raw SKILL.md / URL) into a staging
+ * directory, applying the same depth/file/size limits as install. Shared by
+ * installSkillFromUrl and the updater so both enforce identical rules.
+ * Returns { stageDir, spec, rawMd }.
+ */
+export async function fetchSkillSourceToStage({ url, storeDir, fetcher = fetchPublic } = {}) {
   const spec = parseSkillSourceUrl(url);
   const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
-  const stageDir = path.join(resolvedStore, `.tmp-url-${crypto.randomUUID()}`);
+  const stageDir = path.join(resolvedStore, `.tmp-fetch-${crypto.randomUUID()}`);
 
   try {
     await fsp.mkdir(stageDir, { recursive: true });
@@ -458,7 +458,24 @@ export async function installSkillFromUrl({
     if (!rawMd) {
       throw new Error("No SKILL.md found at the specified source");
     }
+    return { stageDir, spec, rawMd };
+  } catch (err) {
+    await fsp.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
 
+export async function installSkillFromUrl({
+  url,
+  slugOverride = "",
+  overwrite = false,
+  storeDir,
+  fetcher = fetchPublic,
+} = {}) {
+  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const { stageDir, spec, rawMd } = await fetchSkillSourceToStage({ url, storeDir: resolvedStore, fetcher });
+
+  try {
     const fm = parseSkillFrontmatter(rawMd);
     const slug = normalizeSkillSlug(slugOverride || fm.name || spec.suggestedSlug);
     validateSkillSlug(slug);

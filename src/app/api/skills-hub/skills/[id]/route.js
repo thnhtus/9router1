@@ -12,7 +12,9 @@ import {
   readSkillResourceFile,
   writeSkillContent,
   deleteSkillDir,
+  trustLevel,
 } from "@/lib/skillsHub/store.js";
+import { listSkillVersions } from "@/lib/db/repos/skillsHubRepo.js";
 import { pruneDeletedSkillLinks } from "@/lib/skillsHub/harnessSync.js";
 
 export const runtime = "nodejs";
@@ -43,11 +45,14 @@ export async function GET(request, { params }) {
       truncated: false,
       resources: skill.resources || [],
     }));
+    const versions = await listSkillVersions(skill.id).catch(() => []);
     return NextResponse.json({
       skill,
       raw: doc.raw,
       truncated: doc.truncated,
       resources: doc.resources,
+      trust: trustLevel({ ...skill, resources: doc.resources }),
+      versions,
     });
   } catch (err) {
     const status = /Invalid|Path|Symlink|escapes|not a readable file/i.test(err.message) ? 400 : 500;

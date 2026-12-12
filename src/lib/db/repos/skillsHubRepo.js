@@ -2,9 +2,12 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { SKILL_VERSION_RETENTION } from "@/shared/constants/skills.js";
 
 const TABLE = "skillsHub";
+const VERSIONS_TABLE = "skillVersions";
 const VALID_SOURCE_TYPES = new Set(["local", "github", "url", "builtin", "ai"]);
+export const VALID_UPDATE_STATUSES = new Set(["unknown", "current", "outdated", "unreachable", "modified"]);
 export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 
 const now = () => new Date().toISOString();
@@ -68,6 +71,8 @@ function rowToSkill(row) {
     resources: parseJson(row.resources, []),
     contentHash: row.contentHash || null,
     charCount: Number(row.charCount) || 0,
+    lastCheckedAt: row.lastCheckedAt || null,
+    updateStatus: row.updateStatus || "unknown",
     installedAt: row.installedAt,
     updatedAt: row.updatedAt,
   };
@@ -145,13 +150,19 @@ export async function upsertHubSkill(data) {
   const charCount = data.charCount !== undefined
     ? Math.max(0, Math.round(Number(data.charCount) || 0))
     : (Number(existing?.charCount) || 0);
+  const lastCheckedAt = data.lastCheckedAt !== undefined
+    ? (data.lastCheckedAt || null)
+    : (existing?.lastCheckedAt || null);
+  const updateStatus = data.updateStatus !== undefined
+    ? (VALID_UPDATE_STATUSES.has(data.updateStatus) ? data.updateStatus : "unknown")
+    : (existing?.updateStatus || "unknown");
 
   if (existing) {
     db.run(
       `UPDATE ${TABLE}
        SET name = ?, description = ?, category = ?, sourceType = ?, sourceRef = ?, enabled = ?,
            tags = ?, autoScore = ?, autoGrade = ?, userRating = ?, signals = ?, resources = ?,
-           contentHash = ?, charCount = ?, updatedAt = ?
+           contentHash = ?, charCount = ?, lastCheckedAt = ?, updateStatus = ?, updatedAt = ?
        WHERE id = ?`,
       [
         name,
@@ -168,6 +179,8 @@ export async function upsertHubSkill(data) {
         stringifyJson(resources),
         contentHash,
         charCount,
+        lastCheckedAt,
+        updateStatus,
         ts,
         existing.id,
       ]
@@ -180,8 +193,8 @@ export async function upsertHubSkill(data) {
     `INSERT INTO ${TABLE}(
       id, slug, name, description, category, sourceType, sourceRef, enabled,
       tags, autoScore, autoGrade, userRating, signals, resources, contentHash, charCount,
-      installedAt, updatedAt
-    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      lastCheckedAt, updateStatus, installedAt, updatedAt
+    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       slug,
@@ -199,6 +212,8 @@ export async function upsertHubSkill(data) {
       stringifyJson(resources),
       contentHash,
       charCount,
+      lastCheckedAt,
+      updateStatus,
       ts,
       ts,
     ]
@@ -223,11 +238,16 @@ export async function updateHubSkill(id, patch = {}) {
   const resources = patch.resources !== undefined ? normalizeStringArray(patch.resources) : parseJson(existing.resources, []);
   const contentHash = patch.contentHash !== undefined ? (patch.contentHash || null) : existing.contentHash;
   const charCount = patch.charCount !== undefined ? Math.max(0, Math.round(Number(patch.charCount) || 0)) : existing.charCount;
+  const lastCheckedAt = patch.lastCheckedAt !== undefined ? (patch.lastCheckedAt || null) : existing.lastCheckedAt;
+  const updateStatus = patch.updateStatus !== undefined
+    ? (VALID_UPDATE_STATUSES.has(patch.updateStatus) ? patch.updateStatus : "unknown")
+    : (existing.updateStatus || "unknown");
 
   db.run(
     `UPDATE ${TABLE}
      SET name = ?, description = ?, category = ?, enabled = ?, tags = ?, userRating = ?,
-         autoScore = ?, autoGrade = ?, signals = ?, resources = ?, contentHash = ?, charCount = ?, updatedAt = ?
+         autoScore = ?, autoGrade = ?, signals = ?, resources = ?, contentHash = ?, charCount = ?,
+         lastCheckedAt = ?, updateStatus = ?, updatedAt = ?
      WHERE id = ?`,
     [
       name,
@@ -242,6 +262,8 @@ export async function updateHubSkill(id, patch = {}) {
       stringifyJson(resources),
       contentHash,
       charCount,
+      lastCheckedAt,
+      updateStatus,
       now(),
       id,
     ]
@@ -254,4 +276,96 @@ export async function deleteHubSkill(id) {
   const db = await getAdapter();
   const res = db.run(`DELETE FROM ${TABLE} WHERE id = ?`, [id]);
   return (res?.changes ?? 0) > 0;
+}
+
+// ─── Skill versions (snapshot history for update diff / rollback) ───────
+
+function rowToVersion(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    skillId: row.skillId,
+    slug: row.slug,
+    reason: row.reason,
+    sourceRef: row.sourceRef || null,
+    contentHash: row.contentHash,
+    files: parseJson(row.files, []),
+    backupDir: row.backupDir || null,
+    createdAt: row.createdAt,
+  };
+}
+
+/**
+ * Record a version snapshot, then prune to `retention` newest rows so the
+ * per-skill history never grows unbounded. Returns the removed versions so
+ * the caller can delete their backup directories.
+ */
+export async function insertSkillVersion(data, { retention = SKILL_VERSION_RETENTION } = {}) {
+  const db = await getAdapter();
+  const id = uuidv4();
+  const ts = now();
+  db.run(
+    `INSERT INTO ${VERSIONS_TABLE}(id, skillId, slug, reason, sourceRef, contentHash, files, backupDir, createdAt)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      String(data.skillId),
+      String(data.slug),
+      String(data.reason || "update"),
+      data.sourceRef ? String(data.sourceRef) : null,
+      String(data.contentHash || ""),
+      stringifyJson(Array.isArray(data.files) ? data.files : []),
+      data.backupDir ? String(data.backupDir) : null,
+      ts,
+    ]
+  );
+
+  const keep = Math.max(1, Math.round(Number(retention) || SKILL_VERSION_RETENTION));
+  const stale = db.all(
+    `SELECT * FROM ${VERSIONS_TABLE} WHERE skillId = ? ORDER BY createdAt DESC, rowid DESC LIMIT -1 OFFSET ?`,
+    [String(data.skillId), keep]
+  );
+  for (const row of stale) {
+    db.run(`DELETE FROM ${VERSIONS_TABLE} WHERE id = ?`, [row.id]);
+  }
+  return { version: rowToVersion(db.get(`SELECT * FROM ${VERSIONS_TABLE} WHERE id = ?`, [id])), pruned: stale.map(rowToVersion) };
+}
+
+export async function listSkillVersions(skillId) {
+  if (!skillId) return [];
+  const db = await getAdapter();
+  const rows = db.all(
+    `SELECT * FROM ${VERSIONS_TABLE} WHERE skillId = ? ORDER BY createdAt DESC, rowid DESC`,
+    [String(skillId)]
+  );
+  return rows.map(rowToVersion);
+}
+
+export async function latestSkillVersion(skillId, { excludeId } = {}) {
+  if (!skillId) return null;
+  const db = await getAdapter();
+  const row = excludeId
+    ? db.get(
+        `SELECT * FROM ${VERSIONS_TABLE} WHERE skillId = ? AND id != ? ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+        [String(skillId), String(excludeId)]
+      )
+    : db.get(
+        `SELECT * FROM ${VERSIONS_TABLE} WHERE skillId = ? ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+        [String(skillId)]
+      );
+  return rowToVersion(row);
+}
+
+export async function pruneSkillVersions(skillId, retention = SKILL_VERSION_RETENTION) {
+  if (!skillId) return [];
+  const db = await getAdapter();
+  const keep = Math.max(1, Math.round(Number(retention) || SKILL_VERSION_RETENTION));
+  const stale = db.all(
+    `SELECT * FROM ${VERSIONS_TABLE} WHERE skillId = ? ORDER BY createdAt DESC, rowid DESC LIMIT -1 OFFSET ?`,
+    [String(skillId), keep]
+  );
+  for (const row of stale) {
+    db.run(`DELETE FROM ${VERSIONS_TABLE} WHERE id = ?`, [row.id]);
+  }
+  return stale.map(rowToVersion);
 }

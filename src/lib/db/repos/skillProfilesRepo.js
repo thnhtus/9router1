@@ -153,6 +153,45 @@ export async function removeSkillFromAllProfiles(skillId) {
 }
 
 /**
+ * Move every profile reference from `dropId` to `keepId` (merge duplicate).
+ * Enabled state per profile is the OR of the two entries: a skill stays on if
+ * either copy was on in that profile. Idempotent: a profile that already lists
+ * keepId only gets its enabled flag OR-ed, never duplicated.
+ * The whole update runs in one transaction so a failure leaves profiles intact.
+ */
+export async function reassignSkillInProfiles(dropId, keepId) {
+  if (!dropId || !keepId || dropId === keepId) return { updated: 0 };
+  const db = await getAdapter();
+  const rows = db.all(`SELECT id, skillRules FROM ${TABLE}`);
+  let updated = 0;
+
+  const apply = () => {
+    for (const r of rows) {
+      const rules = normalizeSkillRules(parseJson(r.skillRules, []));
+      const drop = rules.find((x) => x.skillId === dropId);
+      if (!drop) continue;
+      const keep = rules.find((x) => x.skillId === keepId);
+      const next = rules.filter((x) => x.skillId !== dropId);
+      if (keep) {
+        keep.enabled = Boolean(keep.enabled || drop.enabled);
+      } else {
+        next.push({ skillId: keepId, enabled: drop.enabled !== false });
+      }
+      db.run(`UPDATE ${TABLE} SET skillRules = ?, updatedAt = ? WHERE id = ?`, [
+        stringifyJson(normalizeSkillRules(next)),
+        now(),
+        r.id,
+      ]);
+      updated++;
+    }
+  };
+
+  if (typeof db.transaction === "function") db.transaction(apply);
+  else apply();
+  return { updated };
+}
+
+/**
  * Resolve enabled skills belonging to a profile.
  * Default profile: all enabled skills except explicit { enabled: false } overrides.
  * Custom profile: allowlist of enabled skills explicitly marked { enabled: true }.

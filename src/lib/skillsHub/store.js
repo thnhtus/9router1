@@ -321,6 +321,95 @@ export async function deleteSkillDir(slug) {
   await fsp.rm(skillDir, { recursive: true, force: true });
 }
 
+// ─── Skill backups (version snapshots on disk) ───────────────────────────
+// Each backup lives under <DATA_DIR>/skill-backups/<slug>/<timestamp>-<rand>/.
+// Only SKILL_VERSION_RETENTION backups are kept per skill; version rows in
+// SQLite point at these directories for rollback.
+
+export function getSkillBackupsRoot() {
+  return path.resolve(path.join(getDataDir(), "skill-backups"));
+}
+
+async function listBackupFiles(dir) {
+  const out = [];
+  async function walk(cur, rel) {
+    const entries = await fsp.readdir(cur, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (SKIP_ENTRIES.has(ent.name)) continue;
+      const relPath = rel ? `${rel}/${ent.name}` : ent.name;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full, relPath);
+      } else if (ent.isFile()) {
+        const buf = await fsp.readFile(full);
+        out.push({
+          path: relPath,
+          sha: crypto.createHash("sha256").update(buf).digest("hex"),
+          bytes: buf.length,
+        });
+      }
+    }
+  }
+  await walk(dir, "");
+  return out;
+}
+
+/**
+ * Copy a skill directory into the backup store. Returns
+ * { backupDir, files: [{ path, sha, bytes }] }.
+ */
+export async function backupSkillDir(slug, reason = "update") {
+  const normalized = String(slug || "").trim().toLowerCase();
+  validateSkillSlug(normalized);
+  const skillDir = resolveSkillDir(normalized);
+  const st = await fsp.stat(skillDir).catch(() => null);
+  if (!st?.isDirectory()) throw new Error(`Skill directory does not exist: ${normalized}`);
+
+  const root = getSkillBackupsRoot();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const dest = path.join(root, normalized, `${stamp}-${crypto.randomUUID().slice(0, 8)}`);
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+
+  // Copy without following symlinks out of the skill root.
+  await copyDirDereferenced(skillDir, dest);
+  const files = await listBackupFiles(dest);
+  return { backupDir: dest, files, reason };
+}
+
+/**
+ * Replace a skill's directory with a backup. `backupDir` must resolve inside
+ * the backup store; the skill root is re-created atomically via staging.
+ */
+export async function restoreSkillDir(slug, backupDir) {
+  const normalized = String(slug || "").trim().toLowerCase();
+  validateSkillSlug(normalized);
+  if (!backupDir) throw new Error("backupDir is required");
+
+  const root = getSkillBackupsRoot();
+  await fsp.mkdir(root, { recursive: true });
+  const rootReal = await fsp.realpath(root);
+  const backupReal = await fsp.realpath(backupDir).catch(() => null);
+  if (!backupReal || !isInsideRoot(rootReal, backupReal)) {
+    throw new Error("Backup path escapes the skill-backups store");
+  }
+  const st = await fsp.stat(backupReal);
+  if (!st.isDirectory()) throw new Error("Backup is not a directory");
+
+  await copyDirDereferenced(backupReal, resolveSkillDir(normalized));
+}
+
+/** Remove a backup directory (used when a version is pruned). */
+export async function deleteSkillBackup(backupDir) {
+  if (!backupDir) return false;
+  const root = getSkillBackupsRoot();
+  await fsp.mkdir(root, { recursive: true });
+  const rootReal = await fsp.realpath(root);
+  const targetReal = await fsp.realpath(backupDir).catch(() => null);
+  if (!targetReal || !isInsideRoot(rootReal, targetReal)) return false;
+  await fsp.rm(targetReal, { recursive: true, force: true });
+  return true;
+}
+
 export async function reconcileStoreWithDb() {
   const storeDir = getSkillsStoreDir();
   const entries = await fsp.readdir(storeDir).catch(() => []);
@@ -369,6 +458,51 @@ export async function reconcileStoreWithDb() {
 
   if (changed) clearSkillCatalog();
   return listHubSkills();
+}
+
+// ─── Trust & provenance (computed, never stored) ────────────────────────
+// Trust ranks the origin and the static content of a skill. It is derived on
+// every read so it can never drift from the actual files on disk.
+
+const TRUST_RANKS = { high: 3, medium: 2, low: 1 };
+
+const SOURCE_TRUST = {
+  builtin: { level: "high", reason: "Shipped by 9Router" },
+  local: { level: "medium", reason: "Imported from a local harness" },
+  github: { level: "medium", reason: "Installed from GitHub" },
+  url: { level: "low", reason: "Installed from an arbitrary URL" },
+  ai: { level: "low", reason: "Drafted by an AI, not reviewed" },
+};
+
+const EXECUTABLE_RE = /\.(sh|bash|zsh|js|mjs|cjs|ts|py|rb|pl|ps1|exe|bin)$/i;
+
+/** Executable-looking files among a skill's resources. */
+export function executableFiles(resources = []) {
+  return (Array.isArray(resources) ? resources : []).filter((r) => EXECUTABLE_RE.test(String(r || "")));
+}
+
+/**
+ * Trust level for a skill: base from sourceType, downgraded when the skill
+ * ships executable files. Returns { level, rank, reason, flags }.
+ */
+export function trustLevel(skill = {}) {
+  const base = SOURCE_TRUST[skill.sourceType] || { level: "low", reason: "Unknown origin" };
+  const exec = executableFiles(skill.resources);
+  const flags = [];
+  let level = base.level;
+  let reason = base.reason;
+
+  if (exec.length > 0) {
+    flags.push(`executable files: ${exec.slice(0, 5).join(", ")}${exec.length > 5 ? "…" : ""}`);
+    if (level === "high") level = "medium";
+    else if (level === "medium") level = "low";
+    reason = `${reason}; contains executable files`;
+  }
+  if (skill.sourceType === "ai") {
+    flags.push("AI-drafted content");
+  }
+
+  return { level, rank: TRUST_RANKS[level] || 1, reason, flags };
 }
 
 export async function getSkillWithMeta(slugOrId) {

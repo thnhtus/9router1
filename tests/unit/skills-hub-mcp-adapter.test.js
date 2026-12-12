@@ -11,8 +11,8 @@ const storeDir = path.join(dataDir, "skills");
 process.env.DATA_DIR = dataDir;
 process.env.SKILLS_HUB_DIR = storeDir;
 
-const { writeSkillContent, resolveSkillDir } = await import("../../src/lib/skillsHub/store.js");
-const { updateHubSkill } = await import("../../src/lib/db/repos/skillsHubRepo.js");
+const { writeSkillContent, resolveSkillDir, deleteSkillDir } = await import("../../src/lib/skillsHub/store.js");
+const { updateHubSkill, getHubSkillBySlug, deleteHubSkill } = await import("../../src/lib/db/repos/skillsHubRepo.js");
 const { createSkillProfile } = await import("../../src/lib/db/repos/skillProfilesRepo.js");
 const { getBuiltinAdapter } = await import("../../src/lib/mcp/builtinAdapters.js");
 const { getSkillCatalog, clearSkillCatalog } = await import("../../src/lib/piSkills.js");
@@ -70,7 +70,14 @@ describe("9router-skills built-in MCP adapter & profile-aware piSkills", () => {
 
   it("lists and searches enabled skills with profile filtering", async () => {
     const tools = await adapter.listTools();
-    expect(tools.map((t) => t.name)).toEqual(["list_skills", "search_skills", "read_skill"]);
+    expect(tools.map((t) => t.name)).toEqual([
+      "list_skills",
+      "search_skills",
+      "read_skill",
+      "create_skill",
+      "update_skill",
+      "pick_skills",
+    ]);
 
     const allRes = await adapter.callTool("list_skills", {});
     const allList = JSON.parse(allRes.content[0].text);
@@ -99,6 +106,54 @@ describe("9router-skills built-in MCP adapter & profile-aware piSkills", () => {
 
     const travRes = await adapter.callTool("read_skill", { slug: "cf-workers", file: "../../etc/passwd" });
     expect(travRes.isError).toBe(true);
+  });
+
+  it("creates and updates skills through the adapter but never deletes", async () => {
+    const created = await adapter.callTool("create_skill", {
+      slug: "agent-made",
+      content: "---\nname: agent-made\ndescription: Created by an agent.\n---\n# Agent made",
+      tags: ["agent"],
+    });
+    expect(created.isError).toBeFalsy();
+    const createdPayload = JSON.parse(created.content[0].text);
+    expect(createdPayload.slug).toBe("agent-made");
+
+    const dup = await adapter.callTool("create_skill", {
+      slug: "agent-made",
+      content: "---\nname: agent-made\ndescription: again\n---\n# again",
+    });
+    expect(dup.isError).toBe(true);
+
+    const badSlug = await adapter.callTool("create_skill", { slug: ".", content: "# x" });
+    expect(badSlug.isError).toBe(true);
+
+    const tooBig = await adapter.callTool("create_skill", {
+      slug: "too-big",
+      content: "x".repeat(200_001),
+    });
+    expect(tooBig.isError).toBe(true);
+
+    const updated = await adapter.callTool("update_skill", {
+      slug: "agent-made",
+      content: "---\nname: agent-made\ndescription: Updated by an agent.\n---\n# Updated",
+    });
+    expect(updated.isError).toBeFalsy();
+    const updatedPayload = JSON.parse(updated.content[0].text);
+    expect(updatedPayload.description).toBe("Updated by an agent.");
+
+    const unknown = await adapter.callTool("update_skill", { slug: "nope-nope", content: "# x" });
+    expect(unknown.isError).toBe(true);
+
+    const tools = await adapter.listTools();
+    expect(tools.some((t) => t.name === "delete_skill")).toBe(false);
+
+    // Clean up so the catalog test below starts from the original store.
+    for (const slug of ["agent-made"]) {
+      const row = await getHubSkillBySlug(slug);
+      await deleteSkillDir(slug);
+      if (row) await deleteHubSkill(row.id);
+    }
+    clearSkillCatalog();
   });
 
   it("serves profile-scoped catalogs through piSkills.getSkillCatalog()", async () => {

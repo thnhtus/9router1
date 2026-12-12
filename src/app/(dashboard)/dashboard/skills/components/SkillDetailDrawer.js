@@ -66,6 +66,8 @@ export default function SkillDetailDrawer({
   const [userRating, setUserRating] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [resources, setResources] = useState([]);
+  const [trust, setTrust] = useState(null);
+  const [versions, setVersions] = useState([]);
 
   // Resource preview
   const [selectedResource, setSelectedResource] = useState("");
@@ -108,6 +110,8 @@ export default function SkillDetailDrawer({
     setUserRating(skill.userRating != null ? String(skill.userRating) : "");
     setEnabled(skill.enabled !== false);
     setResources(Array.isArray(skill.resources) ? skill.resources : []);
+    setTrust(null);
+    setVersions([]);
     setLoading(true);
 
     let active = true;
@@ -118,6 +122,8 @@ export default function SkillDetailDrawer({
         if (!active) return;
         setContent(data.raw || "");
         setResources(Array.isArray(data.resources) ? data.resources : []);
+        setTrust(data.trust || null);
+        setVersions(Array.isArray(data.versions) ? data.versions : []);
       })
       .catch((err) => {
         if (active) setError(err.message);
@@ -289,6 +295,20 @@ export default function SkillDetailDrawer({
                   Grade {liveScore.grade} · {liveScore.score}/100
                 </span>
                 <span className="tabular-nums">{content.length.toLocaleString()} chars (~{Math.round(content.length / 4)} tok)</span>
+                {!isNew && trust && (
+                  <span
+                    title={trust.reason}
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${
+                      trust.level === "high"
+                        ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                        : trust.level === "medium"
+                          ? "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                          : "border-red-500/25 bg-red-500/10 text-red-600 dark:text-red-400"
+                    }`}
+                  >
+                    trust: {trust.level}
+                  </span>
+                )}
               </div>
             </div>
             {!isNew && (
@@ -364,6 +384,30 @@ export default function SkillDetailDrawer({
                 <div className="rounded-lg border border-border bg-muted/40 p-2.5 text-xs">
                   <span className="font-medium text-foreground">Quality hints: </span>
                   <span className="text-muted-foreground">{liveScore.signals.join(" · ")}</span>
+                </div>
+              )}
+
+              {!isNew && trust && (trust.flags || []).length > 0 && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-400">
+                  <span className="font-medium">Review before enabling: </span>
+                  {trust.flags.join(" · ")}
+                </div>
+              )}
+
+              {!isNew && versions.length > 0 && (
+                <div className="rounded-lg border border-border p-2.5 text-xs">
+                  <div className="mb-1.5 font-medium text-foreground">Version history (last {versions.length})</div>
+                  <div className="space-y-1">
+                    {versions.map((v) => (
+                      <div key={v.id} className="flex items-center justify-between gap-2 text-muted-foreground tabular-nums">
+                        <span className="truncate">
+                          <span className="text-foreground">{v.reason}</span> · {v.contentHash.slice(0, 8)}
+                          {v.backupDir ? " · restorable" : ""}
+                        </span>
+                        <span className="shrink-0">{new Date(v.createdAt).toLocaleString()}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
