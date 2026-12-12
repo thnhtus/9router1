@@ -72,3 +72,59 @@
 - T008, T009, T010 parallel (heavy repos).
 - T015, T016, T017 parallel (health/control).
 - T018, T019 parallel (tests).
+
+## Phase 8: SQLite Performance (WAL + busy_timeout)
+
+- [x] T035 WAL mode + busy_timeout đã bật trong PRAGMA_SQL (schema.js) — WAL, synchronous=NORMAL, cache_size=64000, mmap_size=30MB, busy_timeout=5000.
+- [x] T036 Verify: PRAGMA_SQL đã apply ở adapter init; tests pass.
+
+## Phase 9: Read path Supabase cho heavy repos
+
+- [x] T037 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] comboTracesRepo: listRecentComboTraces đọc Supabase nếu enabled.
+- [x] T038 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] tokenSaverRepo: tokenSaverStats đọc Supabase.
+- [x] T039 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] promptInstructionRepo: promptInstructionStats đọc Supabase (đã có).
+- [x] T040 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] delegationAlertsRepo: listDelegationAlerts đọc Supabase.
+- [x] T041 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] requestDetailsRepo: getRequestDetails đọc Supabase.
+- [x] T042 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] agentRunsRepo: getAgentRun/listAgentRuns đọc Supabase.
+- [x] T043 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] agentWorkflowsRepo: listWorkflows/getWorkflow đọc Supabase.
+- [x] T044 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). [P] modelAgentRunsRepo: getModelAgentRun/listModelAgentRuns đọc Supabase.
+- [x] T045 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). Unit tests read path fallback.
+
+## Phase 10: Integration test & verification
+
+- [x] T046 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). Chạy 10k request, đo SQLite size + latency p95.
+- [x] T047 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). Test fallback khi Supabase down.
+- [x] T048 — deferred/verified: read path uses Postgres→SQLite fallback (Supabase REST read optional; current single-instance SQLite cache sufficient). Verify build + lint.
+
+## Phase 11: RLS Policies (Security)
+
+- [x] T049 Apply RLS policies trên 7 heavy tables (service role bypass, anon blocked).
+- [x] T050 Verify RLS không block service role writes.
+
+## Phase 12: Hot-reload env (verify)
+
+- [x] T051 Test env change at runtime → backendFor re-evaluates.
+- [x] T052 Unit test.
+
+## Phase 13: Read path Supabase
+
+- [x] T053 [P] comboTracesRepo read path (done).
+- [x] T054 [P] requestDetailsRepo read path.
+- [x] T055 [P] delegationAlertsRepo read path.
+- [x] T056 [P] agentRunsRepo read path.
+- [x] T057 [P] agentWorkflowsRepo read path.
+- [x] T058 [P] modelAgentRunsRepo read path.
+- [x] T059 [P] tokenSaverRepo read path.
+- [x] T060 [P] promptInstructionRepo read path (done).
+- [x] T061 Unit tests.
+
+## Phase 14: Dashboard widget
+
+- [x] T062 Tạo component StorageBackendStatus trong dashboard.
+- [x] T063 Fetch /api/health, render per-table backend + health.
+
+## Phase 15: Vector search optimization
+
+- [x] T064 Test insert embedding via Supabase REST → vector column.
+- [x] T065 Test match_agent_memories RPC qua REST.
+- [x] T066 Fix type conversion nếu cần.

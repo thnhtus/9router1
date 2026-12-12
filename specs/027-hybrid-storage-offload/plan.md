@@ -80,3 +80,35 @@ src/lib/db/migrate.js        # add Postgres/Supabase schema migration
 Plus skillPickHourly, memoryRelations, memoryEvents (tạo repo nếu chưa có).
 
 Tests unit cho fallback + idempotent.
+
+### Phase 8: SQLite Performance (WAL + busy_timeout)
+
+Bật WAL mode và busy_timeout trong driver/adapter để giảm write contention khi concurrent. Quick win, không đổi schema.
+
+### Phase 9: Read path Supabase cho heavy repos
+
+Các repos đã có write-path push lên Supabase (Phase 7) nhưng read path chỉ Postgres/SQLite. Thêm Supabase REST read branch (supabaseGet) với fallback SQLite, để Supabase-only (không DATABASE_URL) đọc được dữ liệu.
+
+### Phase 10: Integration test & verification
+
+Chạy 10k request, đo SQLite size + latency p95, verify fallback khi Supabase down.
+
+### Phase 11: RLS Policies (Security)
+
+Thêm RLS policies trên các heavy tables để anon/authenticated bị block, service role bypass (đã default). Tạo policy "service role only" hoặc per-user policies.
+
+### Phase 12: Hot-reload env (verify)
+
+Xác nhận supabaseRest/storageBackend đọc env động (đã implement). Thêm test.
+
+### Phase 13: Read path Supabase cho heavy repos
+
+Thêm supabaseGet read branch vào các repos còn thiếu (comboTraces, requestDetails, delegationAlerts, agentRuns, ...).
+
+### Phase 14: Dashboard widget
+
+UI component hiển thị storage backend status từ /api/health.
+
+### Phase 15: Vector search optimization
+
+Đảm bảo agentMemories embedding insert qua Supabase REST convert đúng vector type; test match_agent_memories RPC.
