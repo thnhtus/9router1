@@ -76,7 +76,7 @@ export async function GET(request) {
     const accountStatus = searchParams.get("accountStatus") || "all";
     const sort = searchParams.get("sort") || "priority";
     const page = parsePositiveInt(searchParams.get("page"), 1);
-    const pageSize = Math.min(parsePositiveInt(searchParams.get("pageSize"), DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE);
+    const pageSize = DEFAULT_PAGE_SIZE;
 
     const allConnections = await getProviderConnections();
     // Include every connection and label its quota source, instead of dropping
