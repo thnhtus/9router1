@@ -2,7 +2,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
-import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const TABLE = "modelAgentRuns";
 const OUTPUT_CAP = 64 * 1024;
@@ -94,6 +94,12 @@ export async function getModelAgentRun(id) {
       if (res?.rows?.[0]) return shape(res.rows[0]);
     } catch { /* fall through */ }
   }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet(TABLE, `select=*&id=eq.${encodeURIComponent(id)}`);
+      if (Array.isArray(rows) && rows[0]) return shape(rows[0]);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM ${TABLE} WHERE id = ?`, [id]);
   if (!row) return null;
@@ -106,6 +112,12 @@ export async function listModelAgentRuns({ limit = 50 } = {}) {
     try {
       const res = await pgQuery(`SELECT * FROM "${TABLE}" ORDER BY "createdAt" DESC LIMIT $1`, [lim]);
       if (res?.rows) return res.rows.map(shape);
+    } catch { /* fall through */ }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet(TABLE, `select=*&order=createdAt.desc&limit=${lim}`);
+      if (Array.isArray(rows)) return rows.map(shape);
     } catch { /* fall through */ }
   }
   const db = await getAdapter();

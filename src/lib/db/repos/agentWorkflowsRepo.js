@@ -2,7 +2,7 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
-import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const WORKFLOWS_TABLE = "agentWorkflows";
 const RUNS_TABLE = "agentWorkflowRuns";
@@ -60,6 +60,12 @@ export async function listWorkflows() {
       if (res?.rows) return res.rows.map(rowToWorkflow);
     } catch { /* fall through */ }
   }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet(WORKFLOWS_TABLE, `select=*&order=createdAt.desc`);
+      if (Array.isArray(rows)) return rows.map(rowToWorkflow);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const rows = db.all(`SELECT * FROM ${WORKFLOWS_TABLE} ORDER BY createdAt DESC`);
   return rows.map(rowToWorkflow);
@@ -70,6 +76,12 @@ export async function getWorkflow(id) {
     try {
       const res = await pgQuery(`SELECT * FROM "${WORKFLOWS_TABLE}" WHERE id = $1`, [id]);
       if (res?.rows?.[0]) return rowToWorkflow(res.rows[0]);
+    } catch { /* fall through */ }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet(WORKFLOWS_TABLE, `select=*&id=eq.${encodeURIComponent(id)}`);
+      if (Array.isArray(rows) && rows[0]) return rowToWorkflow(rows[0]);
     } catch { /* fall through */ }
   }
   const db = await getAdapter();

@@ -2,7 +2,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { pgMirrorInsert, pgMirrorUpdate, isPostgresEnabled, pgQuery } from "../postgres.js";
 import { redactDelegationText, redactStringArray } from "../../agentRunner/redact.js";
-import { supabaseEnabled, supabaseInsert } from "../supabaseRest.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const TABLE = "delegationAlerts";
 const now = () => new Date().toISOString();
@@ -115,6 +115,12 @@ export async function listDelegationAlerts({ acknowledged, alertType, modelAgent
       if (res?.rows) return res.rows.map(rowToAlert);
     } catch { /* fall through */ }
   }
+  if (supabaseEnabled() && pgClauses.length === 0) {
+    try {
+      const rows = await supabaseGet(TABLE, `select=*&order=createdAt.desc&limit=${capped}`);
+      if (Array.isArray(rows)) return rows.map(rowToAlert);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const rows = db.all(
     `SELECT * FROM ${TABLE} ${where} ORDER BY createdAt DESC LIMIT ?`,
@@ -128,6 +134,12 @@ export async function countUnacknowledgedAlerts() {
     try {
       const res = await pgQuery(`SELECT COUNT(*) AS cnt FROM "${TABLE}" WHERE acknowledged = 0`);
       if (res?.rows) return Number(res.rows[0]?.cnt || 0);
+    } catch { /* fall through */ }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet(TABLE, `select=id&acknowledged=eq.0`);
+      if (Array.isArray(rows)) return rows.length;
     } catch { /* fall through */ }
   }
   const db = await getAdapter();
