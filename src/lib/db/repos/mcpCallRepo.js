@@ -4,6 +4,7 @@
 
 import { getAdapter } from "../driver.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
 
 const hourOf = (ms = Date.now()) => new Date(Math.floor(ms / 3600000) * 3600000).toISOString();
 
@@ -27,6 +28,14 @@ export function bumpMcpCalls(calls) {
           [h, server, tool, n],
         );
       }
+    })().catch(() => { /* stats must not break requests */ });
+    return;
+  }
+  if (supabaseEnabled()) {
+    (async () => {
+      await supabaseInsert("mcp_call_hourly", rows.map(([h, server, tool, n]) => ({
+        hour: h, server, tool, calls: n,
+      })), { onConflict: "hour,server,tool", resolution: "merge-duplicates" });
     })().catch(() => { /* stats must not break requests */ });
     return;
   }
@@ -54,6 +63,18 @@ export async function mcpCallsByServer(hours = 24) {
         [since]
       );
       if (res?.rows) return Object.fromEntries(res.rows.map((r) => [r.server, Number(r.calls) || 0]));
+    } catch {
+      // fall through
+    }
+  }
+  if (supabaseEnabled()) {
+    try {
+      const rows = await supabaseGet("mcp_call_hourly", `select=server,calls&hour=gte.${encodeURIComponent(since)}`);
+      if (Array.isArray(rows)) {
+        const agg = {};
+        for (const r of rows) agg[r.server] = (agg[r.server] || 0) + (Number(r.calls) || 0);
+        return agg;
+      }
     } catch {
       // fall through
     }

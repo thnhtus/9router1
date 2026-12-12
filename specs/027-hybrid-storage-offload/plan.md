@@ -1,0 +1,74 @@
+# Implementation Plan: Hybrid Storage Offload (SQLite + Postgres Supabase)
+
+**Branch**: `027-hybrid-storage-offload` | **Date**: 2026-12-12 | **Spec**: specs/027-hybrid-storage-offload/spec.md
+
+**Input**: Feature specification from `/specs/027-hybrid-storage-offload/spec.md`
+
+## Summary
+
+Giảm tải SQLite bằng cách offload các bảng heavy/append-only (jevLogs, jevHourly, jevBreakerEvents, agentMemories, mcpCalls, usage, codeModeRuns) sang Postgres (DATABASE_URL) → fallback Supabase REST (JEV_SUPABASE_URL) → fallback SQLite. Transactional data (settings, providers, keys, combos, users, mcpServers) giữ trên SQLite. Pattern fail-open đã có sẵn ở agentMemoriesRepo và jevLogs; cần mở rộng + health endpoint + migration.
+
+## Technical Context
+
+**Language/Version**: JavaScript (Node.js), Next.js 16
+**Primary Dependencies**: better-sqlite3 (SQLite), pg (Postgres, lazy), fetch (Supabase REST)
+**Storage**: SQLite (primary, transactional) + Postgres/Supabase (heavy data-plane)
+**Testing**: Vitest (tests/unit)
+**Target Platform**: Node.js server (localhost + remote)
+**Performance Goals**: p95 latency không tăng > 5%; SQLite size tăng < 20% cho 10k request
+**Constraints**: fail-open (không block request khi backend down); không push raw prompts/responses; idempotent upsert
+**Scale/Scope**: ~7 heavy tables, ~6 transactional tables giữ SQLite
+
+## Constitution Check
+
+- Principle III (fail-open): offload là best-effort, fallback SQLite. ✅
+- Principle V (evidence): mỗi task có test. ✅
+- Không thêm dependency mới (pg đã có, fetch built-in). ✅
+
+## Project Structure
+
+```text
+specs/027-hybrid-storage-offload/
+├── plan.md
+├── spec.md
+├── tasks.md
+└── checklists/requirements.md
+
+src/lib/db/
+├── postgres.js              # isPostgresEnabled, pgQuery, getPgPool (existing)
+├── supabaseRest.js          # NEW: REST client cho JEV_SUPABASE_URL
+├── storageBackend.js        # NEW: abstraction + health per-table
+└── repos/
+    ├── agentMemoriesRepo.js # existing (supabaseEnabled)
+    ├── mcpCallRepo.js       # add offload
+    ├── usageRepo.js         # add offload (if exists)
+    └── codeModeRunsRepo.js  # add offload
+
+src/lib/jevLogs.js           # existing (pushJevMetrics)
+src/app/api/health/route.js  # extend: per-table backend health
+src/lib/db/migrate.js        # add Postgres/Supabase schema migration
+```
+
+## Phases
+
+### Phase 0: Research & Baseline
+- Xác nhận env vars, schema hiện có trên Supabase, baseline SQLite size.
+
+### Phase 1: Foundational (Supabase REST client + storage backend abstraction)
+- Tạo `supabaseRest.js` (fetch wrapper với apikey/Authorization, upsert).
+- Tạo `storageBackend.js` (per-table backend selection + health).
+
+### Phase 2: US1 — Offload heavy tables
+- Mở rộng pattern sang mcpCallRepo, usageRepo, codeModeRunsRepo.
+- Migration script tạo schema trên Postgres/Supabase.
+
+### Phase 3: US2 — Giữ transactional data trên SQLite (verify, không đổi)
+- Audit đảm bảo config tables không đi qua offload.
+
+### Phase 4: US3 — Health endpoint + control
+- Extend `/api/health` với per-table backend status.
+- Hot-reload env/config toggle.
+
+### Phase 5: Polish & Tests
+- Unit tests cho fallback, idempotent push, health endpoint.
+- Integration test end-to-end.

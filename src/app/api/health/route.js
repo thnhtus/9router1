@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { health as storageHealth } from "@/lib/db/storageBackend.js";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -7,7 +8,13 @@ const CORS_HEADERS = {
 };
 
 export async function GET() {
-  return NextResponse.json({ ok: true }, { headers: CORS_HEADERS });
+  let storage = null;
+  try {
+    storage = await storageHealth();
+  } catch {
+    storage = { error: "unavailable" };
+  }
+  return NextResponse.json({ ok: true, storage }, { headers: CORS_HEADERS });
 }
 
 export async function OPTIONS() {
