@@ -345,7 +345,7 @@ export default function ServerModal({
                           <button
                             type="button"
                             onClick={() => { setClearOauthSecret(true); setOauthClientSecret(""); }}
-                            className="text-[11px] text-red-500 hover:underline"
+                            className="text-[11px] text-red-600 hover:underline dark:text-red-400"
                           >
                             Clear ({server.oauthMeta.manualClient.clientSecretPreview})
                           </button>

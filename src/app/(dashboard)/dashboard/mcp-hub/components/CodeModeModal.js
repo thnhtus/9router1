@@ -135,7 +135,7 @@ export default function CodeModeModal({ isOpen, onClose, profile, onSaved }) {
     >
       <div className="space-y-5">
         {error && (
-          <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-500">
+          <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
             {error}
           </div>
         )}
@@ -203,7 +203,7 @@ export default function CodeModeModal({ isOpen, onClose, profile, onSaved }) {
               <span>{apiMeta.toolCount} tools</span>
               <span>{apiMeta.charCount} chars</span>
               <span>hash {apiMeta.hash}</span>
-              {apiMeta.truncated && <span className="text-amber-500">truncated ({apiMeta.truncated})</span>}
+              {apiMeta.truncated && <span className="text-amber-600 dark:text-amber-400">truncated ({apiMeta.truncated})</span>}
             </div>
           )}
 
@@ -231,7 +231,7 @@ export default function CodeModeModal({ isOpen, onClose, profile, onSaved }) {
           />
 
           <pre className={`custom-scrollbar max-h-56 overflow-auto rounded-lg border p-3 font-mono text-[11px] whitespace-pre-wrap break-all ${
-            testError ? "border-red-500/40 bg-red-500/5 text-red-500" : "border-border bg-background text-foreground"
+            testError ? "border-red-500/40 bg-red-500/5 text-red-600 dark:text-red-400" : "border-border bg-background text-foreground"
           }`}>
             {testOut || "Output appears here."}
           </pre>

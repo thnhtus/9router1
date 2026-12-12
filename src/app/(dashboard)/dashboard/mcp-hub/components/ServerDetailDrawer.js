@@ -53,10 +53,10 @@ function getStatusMeta(server) {
   }
   const rt = server.runtime?.status || "stopped";
   if (rt === "connected") {
-    return { label: "Running", dot: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-400" };
+    return { label: "Running", dot: "bg-emerald-500", text: "text-emerald-600 dark:text-emerald-400" };
   }
   if (rt === "starting") {
-    return { label: "Starting", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    return { label: "Starting", dot: "bg-amber-500", text: "text-amber-600 dark:text-amber-400" };
   }
   if (rt === "error" || server.runtime?.lastError || server.lastError) {
     return { label: "Error", dot: "bg-red-500", text: "text-red-600 dark:text-red-400" };
@@ -312,7 +312,7 @@ export default function ServerDetailDrawer({
               {server.name}
             </SheetTitle>
             <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-              {server.slug}__
+              {server.slug}
             </code>
             <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${st.text}`}>
               <span className={`size-1.5 rounded-full ${st.dot}`} />

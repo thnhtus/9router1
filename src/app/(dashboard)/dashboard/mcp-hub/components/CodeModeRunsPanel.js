@@ -4,11 +4,11 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Modal } from "@/shared/components";
 
 const STATUS_TONE = {
-  ok: "border-emerald-500/40 bg-emerald-500/10 text-emerald-500",
-  error: "border-red-500/40 bg-red-500/10 text-red-500",
+  ok: "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
+  error: "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400",
   timeout: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
   limit: "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400",
-  oom: "border-red-500/40 bg-red-500/10 text-red-500",
+  oom: "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400",
 };
 
 function formatWhen(iso) {

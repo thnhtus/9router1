@@ -56,10 +56,10 @@ function getServerStatusMeta(server) {
   }
   const rt = server.runtime?.status || "stopped";
   if (rt === "connected") {
-    return { key: "running", label: "Running", dot: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-400" };
+    return { key: "running", label: "Running", dot: "bg-emerald-500", text: "text-emerald-600 dark:text-emerald-400" };
   }
   if (rt === "starting") {
-    return { key: "starting", label: "Starting", dot: "bg-amber-500", text: "text-amber-700 dark:text-amber-400" };
+    return { key: "starting", label: "Starting", dot: "bg-amber-500", text: "text-amber-600 dark:text-amber-400" };
   }
   if (rt === "error" || server.runtime?.lastError || server.lastError) {
     return { key: "error", label: "Error", dot: "bg-red-500", text: "text-red-600 dark:text-red-400" };
@@ -619,11 +619,11 @@ export default function McpHubClient() {
             <div className="px-5 py-4">
               <div className="text-xs text-muted-foreground">Exposed tools</div>
               <div className="mt-1 flex items-baseline gap-1.5">
-                <span className="text-[28px] font-semibold leading-tight tracking-tight text-foreground tabular-nums">
+                <span className="text-2xl font-semibold leading-tight tracking-tight text-foreground tabular-nums">
                   {metrics.exposedTools.toLocaleString()}
                 </span>
                 <span className="text-xs text-muted-foreground">
-                  across {metrics.hubEnabledCount} Hub{metrics.directOAuthCount > 0 ? ` · ${metrics.directOAuthCount} OAuth` : ""}
+                  across {metrics.hubEnabledCount} hub{metrics.directOAuthCount > 0 ? ` · ${metrics.directOAuthCount} OAuth` : ""}
                 </span>
               </div>
             </div>
@@ -631,23 +631,32 @@ export default function McpHubClient() {
             <div className="px-5 py-4">
               <div className="text-xs text-muted-foreground">Running servers</div>
               <div className="mt-1 flex items-baseline gap-1.5">
-                <span className="text-2xl font-medium leading-tight text-foreground tabular-nums">
+                <span className="text-2xl font-semibold leading-tight tracking-tight text-foreground tabular-nums">
                   {metrics.runningCount}
                 </span>
                 <span className="text-xs text-muted-foreground tabular-nums">
                   / {metrics.totalServers} configured
                 </span>
+                {metrics.errorCount > 0 && (
+                  <span className="text-xs font-medium text-red-600 tabular-nums dark:text-red-400">
+                    · {metrics.errorCount} error{metrics.errorCount === 1 ? "" : "s"}
+                  </span>
+                )}
               </div>
             </div>
 
             <div className="px-5 py-4">
               <div className="text-xs text-muted-foreground">Harness sessions</div>
               <div className="mt-1 flex items-baseline gap-1.5">
-                <span className="text-2xl font-medium leading-tight text-foreground tabular-nums">
+                <span className="text-2xl font-semibold leading-tight tracking-tight text-foreground tabular-nums">
                   {metrics.activeSessions}
                 </span>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {metrics.sseSubscribers > 0 ? `${metrics.sseSubscribers} live SSE` : "Streamable HTTP"}
+                  {metrics.activeSessions === 0
+                    ? "No active sessions"
+                    : metrics.sseSubscribers > 0
+                      ? `${metrics.sseSubscribers} live SSE`
+                      : "Streamable HTTP"}
                 </span>
               </div>
             </div>
@@ -655,16 +664,10 @@ export default function McpHubClient() {
             <div className="px-5 py-4">
               <div className="text-xs text-muted-foreground">Tool calls (24h)</div>
               <div className="mt-1 flex items-baseline gap-1.5">
-                <span className="text-2xl font-medium leading-tight text-foreground tabular-nums">
+                <span className="text-2xl font-semibold leading-tight tracking-tight text-foreground tabular-nums">
                   {metrics.totalCalls24h.toLocaleString()}
                 </span>
-                {metrics.errorCount > 0 ? (
-                  <span className="text-xs font-medium text-red-600 dark:text-red-400 tabular-nums">
-                    {metrics.errorCount} errored
-                  </span>
-                ) : (
-                  <span className="text-xs text-muted-foreground">0 errors</span>
-                )}
+                <span className="text-xs text-muted-foreground">across {metrics.hubEnabledCount} servers</span>
               </div>
             </div>
           </div>
@@ -954,7 +957,7 @@ export default function McpHubClient() {
                                 {srv.name}
                               </span>
                               <code className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                                {srv.slug}__
+                                {srv.slug}
                               </code>
                             </div>
                             <div
@@ -1239,7 +1242,7 @@ export default function McpHubClient() {
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
                       p.codeMode?.enabled
-                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                         : "border-border bg-muted/40 text-muted-foreground"
                     }`}>
                       <span className={`size-1.5 rounded-full ${p.codeMode?.enabled ? "bg-emerald-500" : "bg-muted-foreground/40"}`} />
