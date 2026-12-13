@@ -32,13 +32,13 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Check remote for new versions, diff, apply with rollback, never clobber manual edits silently.
 
-- [ ] T006 Create `src/lib/skillsHub/updater.js` with `resolveRemoteSnapshot(skill)` reusing `parseSkillSourceUrl` + `fetchPublic` and importer limits (MAX_DEPTH/MAX_FILES/MAX_TOTAL_BYTES/timeout)
-- [ ] T007 Implement `checkUpdates({ slugs })` → per-skill `current | outdated | unreachable | modified`, writing `lastCheckedAt`/`updateStatus`; cache check < 10 min (`SKILL_UPDATE_CHECK_TTL_MIN`); không chạy nền, chỉ khi được gọi
-- [ ] T008 Implement `applyUpdate(slug, { force })` → validate remote (non-empty, frontmatter, size), backup, version record, `writeSkillContent`, update `sourceRef/contentHash/updatedAt`
-- [ ] T009 Implement `rollbackSkill(slug)` → restore previous version, record `rollback` version, update metadata; enforce retention 5 (xoá version + backupDir cũ nhất)
-- [ ] T010 Add `GET/POST` handlers in `src/app/api/skills-hub/updates/route.js` (`check | apply | rollback`), dashboard/CLI guard
-- [ ] T011 [P] Create `tests/unit/skills-hub-updater.test.js`: current/outdated/unreachable/modified (no force → no write), invalid content, rollback one and multiple steps
-- [ ] T012 [P] Create `SkillUpdatesCard.js` + wire into `SkillsHubClient.js` (badge, diff summary, confirm when modified)
+- [x] T006 Create `src/lib/skillsHub/updater.js` with `resolveRemoteSnapshot(skill)` reusing `parseSkillSourceUrl` + `fetchPublic` and importer limits (MAX_DEPTH/MAX_FILES/MAX_TOTAL_BYTES/timeout)
+- [x] T007 Implement `checkUpdates({ slugs })` → per-skill `current | outdated | unreachable | modified`, writing `lastCheckedAt`/`updateStatus`; cache check < 10 min (`SKILL_UPDATE_CHECK_TTL_MIN`); không chạy nền, chỉ khi được gọi
+- [x] T008 Implement `applyUpdate(slug, { force })` → validate remote (non-empty, frontmatter, size), backup, version record, `writeSkillContent`, update `sourceRef/contentHash/updatedAt`
+- [x] T009 Implement `rollbackSkill(slug)` → restore previous version, record `rollback` version, update metadata; enforce retention 5 (xoá version + backupDir cũ nhất)
+- [x] T010 Add `GET/POST` handlers in `src/app/api/skills-hub/updates/route.js` (`check | apply | rollback`), dashboard/CLI guard
+- [x] T011 [P] Create `tests/unit/skills-hub-updater.test.js`: current/outdated/unreachable/modified (no force → no write), invalid content, rollback one and multiple steps
+- [x] T012 [P] Create `SkillUpdatesCard.js` + wire into `SkillsHubClient.js` (badge, diff summary, confirm when modified)
 
 **Checkpoint**: US1 fully testable via API + UI.
 
@@ -48,10 +48,10 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Compare two duplicates, choose keeper, merge resources, reassign profiles atomically.
 
-- [ ] T013 Implement `mergeDuplicatePair({ keepSlug, dropSlug, resourceDecisions })` in `src/lib/skillsHub/duplicates.js`: backup → copy chosen resources → `reassignSkillInProfiles` (enabled = OR theo profile) → `deleteSkillDir` + `pruneDeletedSkillLinks` → recompute report; restore on any failure
-- [ ] T014 Add `POST /api/skills-hub/duplicates/merge` route with validation (both exist, distinct)
-- [ ] T015 [P] Create `tests/unit/skills-hub-merge.test.js`: profile reassignment keeps enabled, resource conflicts, atomic rollback (mock delete throw), duplicate marks recomputed
-- [ ] T016 [P] Create `MergeDuplicateModal.js` (two-column compare, resource picker, destructive confirm) opened from `SkillsDuplicatesCard.js`
+- [x] T013 Implement `mergeDuplicatePair({ keepSlug, dropSlug, resourceDecisions })` in `src/lib/skillsHub/duplicates.js`: backup → copy chosen resources → `reassignSkillInProfiles` (enabled = OR theo profile) → `deleteSkillDir` + `pruneDeletedSkillLinks` → recompute report; restore on any failure
+- [x] T014 Add `POST /api/skills-hub/duplicates/merge` route with validation (both exist, distinct)
+- [x] T015 [P] Create `tests/unit/skills-hub-merge.test.js`: profile reassignment keeps enabled, resource conflicts, atomic rollback (mock delete throw), duplicate marks recomputed
+- [x] T016 [P] Create `MergeDuplicateModal.js` (two-column compare, resource picker, destructive confirm) opened from `SkillsDuplicatesCard.js`
 
 **Checkpoint**: all 5 current duplicate pairs can be resolved from the UI.
 
@@ -61,10 +61,10 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Per-profile budget visibility, threshold warning (non-blocking), dead-skill report.
 
-- [ ] T017 Create `src/lib/skillsHub/budget.js`: `profileBudget(slug)` (totalChars, estTokens, enabledCount, topSkills, overThreshold @ `SKILL_BUDGET_WARN_CHARS`) and `deadSkills({ days })``
-- [ ] T018 Extend `GET /api/skills-hub/profiles/[id]` with `budget`; extend `GET /api/skills-hub/status` with `deadSkills`
-- [ ] T019 [P] Create `tests/unit/skills-hub-budget.test.js`: totals only enabled, threshold flag, dead skills with mocked pick stats
-- [ ] T020 [P] Create `ProfileBudgetCard.js` (progress bar, warning, heavy-skill list with quick disable) in Profiles tab
+- [x] T017 Create `src/lib/skillsHub/budget.js`: `profileBudget(slug)` (totalChars, estTokens, enabledCount, topSkills, overThreshold @ `SKILL_BUDGET_WARN_CHARS`) and `deadSkills({ days })``
+- [x] T018 Extend `GET /api/skills-hub/profiles/[id]` with `budget`; extend `GET /api/skills-hub/status` with `deadSkills`
+- [x] T019 [P] Create `tests/unit/skills-hub-budget.test.js`: totals only enabled, threshold flag, dead skills with mocked pick stats
+- [x] T020 [P] Create `ProfileBudgetCard.js` (progress bar, warning, heavy-skill list with quick disable) in Profiles tab
 
 ---
 
@@ -72,8 +72,8 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Agent can create/update skills and ask for relevant picks; no delete.
 
-- [ ] T021 Add `create_skill`, `update_skill`, `pick_skills` tools to `SKILLS_TOOLS` in `src/lib/mcp/builtinAdapters.js` (slug validation, 200KB limit, update requires existing, update records a `manual-edit` version)
-- [ ] T022 [P] Extend `tests/unit/skills-hub-mcp-adapter.test.js`: happy paths + reject bad slug, too large, unknown slug, no delete tool exposed
+- [x] T021 Add `create_skill`, `update_skill`, `pick_skills` tools to `SKILLS_TOOLS` in `src/lib/mcp/builtinAdapters.js` (slug validation, 200KB limit, update requires existing, update records a `manual-edit` version)
+- [x] T022 [P] Extend `tests/unit/skills-hub-mcp-adapter.test.js`: happy paths + reject bad slug, too large, unknown slug, no delete tool exposed
 
 **Checkpoint**: agent-managed skills without dashboard.
 
@@ -83,9 +83,9 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Show origin + trust level + executable-file warning before enabling.
 
-- [ ] T023 Implement `trustLevel(skill)` and `executableFiles(resources)` in `src/lib/skillsHub/store.js` (computed, not stored)
-- [ ] T024 Expose trust in `GET /api/skills-hub/skills/[id]` and show badge + warning in `SkillDetailDrawer.js`; one-time confirm when enabling a low-trust skill
-- [ ] T025 [P] Add unit cases to `tests/unit/skills-hub-store.test.js` for trust mapping and script detection
+- [x] T023 Implement `trustLevel(skill)` and `executableFiles(resources)` in `src/lib/skillsHub/store.js` (computed, not stored)
+- [x] T024 Expose trust in `GET /api/skills-hub/skills/[id]` and show badge + warning in `SkillDetailDrawer.js`; one-time confirm when enabling a low-trust skill
+- [x] T025 [P] Add unit cases to `tests/unit/skills-hub-store.test.js` for trust mapping and script detection
 
 ---
 
