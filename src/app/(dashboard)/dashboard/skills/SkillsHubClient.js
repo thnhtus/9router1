@@ -10,6 +10,8 @@ import SkillsHarnessSync from "./components/SkillsHarnessSync";
 import ImportSkillsModal from "./components/ImportSkillsModal";
 import AiCreateSkillModal from "./components/AiCreateSkillModal";
 import SkillsDuplicatesCard from "./components/SkillsDuplicatesCard";
+import SkillUpdatesCard from "./components/SkillUpdatesCard";
+import ProfileBudgetCard from "./components/ProfileBudgetCard";
 
 const BUDGET_TONES = [
   "bg-primary",
@@ -403,6 +405,7 @@ export default function SkillsHubClient() {
             { id: "connect", label: "Connect & Sync", count: null },
             { id: "builtin", label: "9Router Built-in", count: SKILLS.length },
             { id: "duplicates", label: "Duplicates", count: null },
+            { id: "updates", label: "Updates", count: null },
           ].map((t) => {
             const active = tab === t.id;
 
@@ -645,6 +648,8 @@ export default function SkillsHubClient() {
         </div>
       ) : tab === "duplicates" ? (
         <SkillsDuplicatesCard onChanged={() => loadAll({ silent: true })} />
+      ) : tab === "updates" ? (
+        <SkillUpdatesCard onChanged={() => loadAll({ silent: true })} />
       ) : tab === "profiles" ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {profiles.map((p) => (
@@ -678,6 +683,9 @@ export default function SkillsHubClient() {
               </div>
             </Card>
           ))}
+          <div className="md:col-span-2">
+            <ProfileBudgetCard onChanged={() => loadAll({ silent: true })} />
+          </div>
         </div>
       ) : tab === "connect" ? (
         <SkillsHarnessSync

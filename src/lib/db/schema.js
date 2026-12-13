@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -245,9 +245,12 @@ export const TABLES = {
       hour: "TEXT NOT NULL", // ISO, truncated to the hour (UTC)
       server: "TEXT NOT NULL",
       tool: "TEXT NOT NULL DEFAULT ''",
+      // which recorder counted it: "hub" (real forwarded calls) or "proxy"
+      // (MCP tool calls the model asked for). Kept apart so nothing counts twice.
+      source: "TEXT NOT NULL DEFAULT 'hub'",
       calls: "INTEGER NOT NULL DEFAULT 0",
     },
-    primaryKey: "PRIMARY KEY (hour, server, tool)",
+    primaryKey: "PRIMARY KEY (hour, server, tool, source)",
   },
   // PXPIPE compression events (was DATA_DIR/pxpipe/events.jsonl), capped in src/lib/pxpipe/events.js.
   pxpipeEvents: {
@@ -577,12 +580,32 @@ export const TABLES = {
       resources: "TEXT NOT NULL DEFAULT '[]'",
       contentHash: "TEXT",
       charCount: "INTEGER NOT NULL DEFAULT 0",
+      lastCheckedAt: "TEXT",
+      updateStatus: "TEXT NOT NULL DEFAULT 'unknown'", // unknown | current | outdated | unreachable | modified
       installedAt: "TEXT NOT NULL",
       updatedAt: "TEXT NOT NULL",
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_sh_enabled ON skillsHub(enabled)",
       "CREATE INDEX IF NOT EXISTS idx_sh_category ON skillsHub(category)",
+    ],
+  },
+  skillVersions: {
+    // Snapshot history per skill for update diff/rollback. Full content is not
+    // stored here: backupDir points at a copy under <DATA_DIR>/skill-backups/.
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      skillId: "TEXT NOT NULL",
+      slug: "TEXT NOT NULL",
+      reason: "TEXT NOT NULL", // install | update | rollback | manual-edit | merge
+      sourceRef: "TEXT",
+      contentHash: "TEXT NOT NULL",
+      files: "TEXT NOT NULL DEFAULT '[]'", // [{ path, sha, bytes }]
+      backupDir: "TEXT",
+      createdAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_sv_skill ON skillVersions(skillId, createdAt)",
     ],
   },
   skillProfiles: {

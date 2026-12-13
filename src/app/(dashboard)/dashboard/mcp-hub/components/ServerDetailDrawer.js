@@ -592,7 +592,7 @@ export default function ServerDetailDrawer({
                   </div>
                 </div>
                 <div className="px-3.5 py-3">
-                  <div className="text-[11px] text-muted-foreground">Calls (24h)</div>
+                  <div className="text-[11px] text-muted-foreground" title="MCP tool calls the Hub forwarded upstream in the last 24h">Hub calls (24h)</div>
                   <div className="mt-0.5 text-lg font-semibold text-foreground tabular-nums">
                     {Number(calls24h || 0).toLocaleString()}
                   </div>

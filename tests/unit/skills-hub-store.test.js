@@ -20,6 +20,8 @@ const {
   copyDirDereferenced,
   deleteSkillDir,
   reconcileStoreWithDb,
+  trustLevel,
+  executableFiles,
 } = await import("../../src/lib/skillsHub/store.js");
 
 const { getHubSkillBySlug } = await import("../../src/lib/db/repos/skillsHubRepo.js");
@@ -118,6 +120,25 @@ describe("Skills Hub canonical store", () => {
     const afterDel = await reconcileStoreWithDb();
     expect(afterDel.some((s) => s.slug === "manual-disk-skill")).toBe(false);
     expect(await getHubSkillBySlug("manual-disk-skill")).toBeNull();
+  });
+
+  it("derives trust from origin and flags executable resources", () => {
+    expect(trustLevel({ sourceType: "builtin", resources: [] }).level).toBe("high");
+    expect(trustLevel({ sourceType: "local", resources: [] }).level).toBe("medium");
+    expect(trustLevel({ sourceType: "github", resources: [] }).level).toBe("medium");
+    expect(trustLevel({ sourceType: "url", resources: [] }).level).toBe("low");
+    expect(trustLevel({ sourceType: "ai", resources: [] }).level).toBe("low");
+
+    // Executable files downgrade one level and add a warning flag.
+    const withScript = trustLevel({ sourceType: "builtin", resources: ["scripts/run.sh"] });
+    expect(withScript.level).toBe("medium");
+    expect(withScript.flags.join(" ")).toMatch(/executable files/);
+
+    const localScript = trustLevel({ sourceType: "local", resources: ["scripts/a.py"] });
+    expect(localScript.level).toBe("low");
+
+    expect(executableFiles(["references/a.md", "scripts/run.sh", "assets/logo.png"])).toEqual(["scripts/run.sh"]);
+    expect(trustLevel({ sourceType: "ai", resources: [] }).flags.join(" ")).toMatch(/AI-drafted/);
   });
 
   it("parses frontmatter tags and descriptions reliably", () => {

@@ -8,7 +8,15 @@
 
 import { NextResponse } from "next/server";
 import { saveRequestDetail } from "@/lib/db/repos/requestDetailsRepo.js";
+import { createMemory } from "@/lib/db/repos/agentMemoriesRepo.js";
+import { getSettings } from "@/lib/db/repos/settingsRepo.js";
 import { redact, scheduleSessionEval } from "@/lib/memory/evaluate.js";
+import {
+  HARNESS_ENTRY_LIMIT,
+  groupEntriesByKey,
+  isUniqueViolation,
+  normalizeEntry,
+} from "@/lib/memory/harnessEntries.js";
 
 export const dynamic = "force-dynamic";
 function str(v) {
@@ -41,17 +49,59 @@ export async function POST(request) {
   if (typeof sessionId !== "string" || !sessionId.trim()) {
     return NextResponse.json({ error: "sessionId is required" }, { status: 400 });
   }
+  const sid = sessionId.trim().slice(0, 200);
+  const entries = Array.isArray(body?.entries) ? body.entries : null;
+  if (!entries && !body?.prompt && !body?.response && !Array.isArray(body?.tools)) {
+    return NextResponse.json({ error: "prompt, response, tools or entries is required" }, { status: 400 });
+  }
+  const memory = entries ? await ingestEntries(entries, { sessionId: sid, harness: body?.harness }) : null;
   if (!body?.prompt && !body?.response && !Array.isArray(body?.tools)) {
-    return NextResponse.json({ error: "prompt, response or tools is required" }, { status: 400 });
+    return NextResponse.json({ ok: true, ...memory });
   }
   try {
-    const detail = buildTurnDetail({ ...body, sessionId: sessionId.trim().slice(0, 200) });
+    const detail = buildTurnDetail({ ...body, sessionId: sid });
     await saveRequestDetail(detail);
     // Store path only schedules Jev; evaluateSession still gates on memoryEvalEnabled.
     scheduleSessionEval(detail.sessionId, { ownerType: "agent", ownerId: `harness:${clip(body?.harness, 40) || "unknown"}` });
-    return NextResponse.json({ ok: true, sessionId: detail.sessionId, id: detail.id ?? null });
+    return NextResponse.json({ ok: true, sessionId: detail.sessionId, id: detail.id ?? null, ...(memory || {}) });
   } catch (error) {
     console.error("Error ingesting harness turn:", error);
     return NextResponse.json({ error: "Failed to ingest turn" }, { status: 500 });
   }
+}
+
+// Mirrors harness memory writes (pi memory_write / scratchpad) into agentMemories
+// as already-approved rows. Idempotent on metadata.entryKey (unique index), so a
+// retried batch never duplicates. One bad entry is skipped, never the batch.
+async function ingestEntries(rawEntries, { sessionId, harness }) {
+  const list = rawEntries.slice(0, HARNESS_ENTRY_LIMIT);
+  const settings = await getSettings().catch(() => null);
+  if (settings?.memoryHarnessIngest === false) {
+    return { accepted: 0, skipped: list.length, memories: [] };
+  }
+  const harnessName = clip(harness, 40) || "unknown";
+  const normalized = groupEntriesByKey(
+    list.map((raw, index) => normalizeEntry(raw, { sessionId, harness: harnessName, index })).filter(Boolean),
+  );
+  const skippedBase = list.length - normalized.length;
+
+  const memories = [];
+  let skipped = skippedBase;
+  for (const entry of normalized) {
+    try {
+      const mem = await createMemory({
+        ownerType: "agent",
+        ownerId: `harness:${harnessName}`,
+        type: entry.type,
+        content: entry.content,
+        metadata: entry.metadata,
+        importance: 0.5,
+      });
+      memories.push({ id: mem?.id ?? null, type: entry.type, status: entry.metadata.status });
+    } catch (error) {
+      skipped++;
+      if (!isUniqueViolation(error)) console.warn("[memory-ingest] entry failed:", error?.message || error);
+    }
+  }
+  return { accepted: memories.length, skipped, memories };
 }

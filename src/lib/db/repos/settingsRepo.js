@@ -89,6 +89,8 @@ const DEFAULT_SETTINGS = {
   memoryEvalEnabled: false,
   memoryEvalModel: "",
   memoryAutoApprove: false,
+  // Mirror harness memory writes (pi memory_write/scratchpad) into agentMemories.
+  memoryHarnessIngest: true,
   skillAutoInject: false,
   skillPickMode: "llm",
   skillMaxSkills: 2,

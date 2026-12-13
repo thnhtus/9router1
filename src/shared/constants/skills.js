@@ -6,6 +6,16 @@ const BRANCH = "master";
 const SKILL_PATH = "skills";
 
 export const SKILLS_REPO_URL = `https://github.com/${REPO}`;
+
+// ─── Skills Hub operational limits (config-driven, never hardcoded) ───
+// How many version snapshots are kept per skill for rollback.
+export const SKILL_VERSION_RETENTION = 5;
+// How long a remote update check result is reused before hitting the source again.
+export const SKILL_UPDATE_CHECK_TTL_MIN = 10;
+// Warn (never block) when a profile's enabled skills exceed this many chars.
+export const SKILL_BUDGET_WARN_CHARS = 32000;
+// A skill enabled but never picked in this many days is reported as dead.
+export const SKILL_DEAD_DAYS_DEFAULT = 30;
 export const SKILLS_RAW_BASE = `https://raw.githubusercontent.com/${REPO}/refs/heads/${BRANCH}/${SKILL_PATH}`;
 export const SKILLS_BLOB_BASE = `https://github.com/${REPO}/blob/${BRANCH}/${SKILL_PATH}`;
 

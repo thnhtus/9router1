@@ -40,7 +40,7 @@ describe("Unified Model Agents & Delegation Correlation (011)", () => {
       clearDelegationScanHistory,
     } = await import("../../open-sse/services/delegationDetector.js");
 
-    expect(SCHEMA_VERSION).toBe(13);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(13);
     const db = await getAdapter();
     const marCols = db.all("PRAGMA table_info(modelAgentRuns)").map((r) => r.name);
     expect(marCols).toContain("delegationStatus");

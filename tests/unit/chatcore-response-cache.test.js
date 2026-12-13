@@ -128,6 +128,8 @@ vi.mock("@/lib/db/repos/promptInstructionRepo.js", () => ({
 
 vi.mock("@/lib/db/repos/mcpCallRepo.js", () => ({
   bumpMcpCalls: vi.fn(() => Promise.resolve()),
+  SOURCE_HUB: "hub",
+  SOURCE_PROXY: "proxy",
 }));
 
 function makeCompletionResponse(payload) {

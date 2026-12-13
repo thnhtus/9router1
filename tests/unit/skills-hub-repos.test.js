@@ -16,6 +16,10 @@ const {
   upsertHubSkill,
   updateHubSkill,
   deleteHubSkill,
+  insertSkillVersion,
+  listSkillVersions,
+  latestSkillVersion,
+  pruneSkillVersions,
 } = await import("../../src/lib/db/repos/skillsHubRepo.js");
 
 const {
@@ -26,6 +30,7 @@ const {
   updateSkillProfile,
   deleteSkillProfile,
   removeSkillFromAllProfiles,
+  reassignSkillInProfiles,
   resolveProfileSkills,
 } = await import("../../src/lib/db/repos/skillProfilesRepo.js");
 
@@ -143,5 +148,71 @@ describe("Skills Hub SQLite repositories", () => {
     const frontendAfter = await getSkillProfileBySlug("frontend");
     expect(frontendAfter.skillRules.some((r) => r.skillId === s2.id)).toBe(false);
     expect(await deleteSkillProfile(frontend.id)).toBe(true);
+  });
+
+  it("tracks skill versions with retention pruning", async () => {
+    const skill = await upsertHubSkill({ slug: "versioned-skill", name: "Versioned" });
+
+    for (let i = 0; i < 7; i++) {
+      await insertSkillVersion(
+        { skillId: skill.id, slug: skill.slug, reason: "update", contentHash: `hash-${i}`, files: [] },
+        { retention: 5 }
+      );
+    }
+
+    const versions = await listSkillVersions(skill.id);
+    expect(versions).toHaveLength(5);
+    expect(versions[0].contentHash).toBe("hash-6"); // newest first
+    expect(versions.map((v) => v.contentHash)).not.toContain("hash-1"); // pruned
+
+    const latest = await latestSkillVersion(skill.id);
+    expect(latest.contentHash).toBe("hash-6");
+    const previous = await latestSkillVersion(skill.id, { excludeId: latest.id });
+    expect(previous.contentHash).toBe("hash-5");
+
+    const pruned = await pruneSkillVersions(skill.id, 2);
+    expect(pruned).toHaveLength(3);
+    expect(await listSkillVersions(skill.id)).toHaveLength(2);
+  });
+
+  it("reassigns profile references on merge keeping enabled as OR", async () => {
+    const keep = await upsertHubSkill({ slug: "merge-keep", name: "Keep" });
+    const drop = await upsertHubSkill({ slug: "merge-drop", name: "Drop" });
+
+    const keepProfile = await createSkillProfile({
+      slug: "merge-keep-only",
+      name: "Keep only",
+      skillRules: [{ skillId: keep.id, enabled: false }],
+    });
+    const dropProfile = await createSkillProfile({
+      slug: "merge-drop-only",
+      name: "Drop only",
+      skillRules: [{ skillId: drop.id, enabled: true }],
+    });
+    const bothProfile = await createSkillProfile({
+      slug: "merge-both",
+      name: "Both",
+      skillRules: [
+        { skillId: keep.id, enabled: false },
+        { skillId: drop.id, enabled: true },
+      ],
+    });
+
+    const res = await reassignSkillInProfiles(drop.id, keep.id);
+    expect(res.updated).toBe(2);
+
+    const p1 = await getSkillProfileBySlug("merge-keep-only");
+    expect(p1.skillRules).toEqual([{ skillId: keep.id, enabled: false }]);
+
+    const p2 = await getSkillProfileBySlug("merge-drop-only");
+    expect(p2.skillRules).toEqual([{ skillId: keep.id, enabled: true }]);
+
+    const p3 = await getSkillProfileBySlug("merge-both");
+    expect(p3.skillRules).toEqual([{ skillId: keep.id, enabled: true }]);
+    expect(new Set(p3.skillRules.map((r) => r.skillId)).size).toBe(1);
+
+    for (const id of [keepProfile.id, dropProfile.id, bothProfile.id]) {
+      await deleteSkillProfile(id);
+    }
   });
 });

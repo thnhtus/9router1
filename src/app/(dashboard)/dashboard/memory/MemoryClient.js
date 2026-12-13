@@ -90,12 +90,12 @@ export default function MemoryClient() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadKey]);
 
-  const [cfg, setCfg] = useState({ memoryEnabled: false, memoryEmbeddingModel: "", memoryEvalEnabled: false, memoryEvalModel: "", memoryAutoApprove: false });
+  const [cfg, setCfg] = useState({ memoryEnabled: false, memoryEmbeddingModel: "", memoryEvalEnabled: false, memoryEvalModel: "", memoryAutoApprove: false, memoryHarnessIngest: true });
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     fetch("/api/settings").then((r) => r.json()).then((s) => {
-      setCfg({ memoryEnabled: !!s.memoryEnabled, memoryEmbeddingModel: s.memoryEmbeddingModel || "", memoryEvalEnabled: !!s.memoryEvalEnabled, memoryEvalModel: s.memoryEvalModel || "", memoryAutoApprove: !!s.memoryAutoApprove });
+      setCfg({ memoryEnabled: !!s.memoryEnabled, memoryEmbeddingModel: s.memoryEmbeddingModel || "", memoryEvalEnabled: !!s.memoryEvalEnabled, memoryEvalModel: s.memoryEvalModel || "", memoryAutoApprove: !!s.memoryAutoApprove, memoryHarnessIngest: s.memoryHarnessIngest !== false });
     }).catch(() => {});
   }, []);
 
@@ -203,6 +203,7 @@ export default function MemoryClient() {
           <Toggle label="Auto-file session candidates" description="Jev scores every session and files candidates for review" checked={cfg.memoryEvalEnabled} disabled={saving} onChange={(v) => saveCfg({ memoryEvalEnabled: v })} />
           <Toggle label="Auto-approve strong sessions" description="Jev task ≥ 0.90 and mean ≥ 0.85 skip review; everything else stays a candidate. Auto-approved rows can still be rejected." checked={cfg.memoryAutoApprove} disabled={saving || !cfg.memoryEvalEnabled} onChange={(v) => saveCfg({ memoryAutoApprove: v })} />
           <Input label="Evaluator model" hint="Empty = typesafe/jev-latest" value={cfg.memoryEvalModel} onChange={(e) => setCfg((c) => ({ ...c, memoryEvalModel: e.target.value }))} placeholder="typesafe/jev-latest" />
+          <Toggle label="Mirror harness memory" description="Save pi memory_write/scratchpad entries from harness ingest into the memory store (approved, owner harness:pi)." checked={cfg.memoryHarnessIngest} disabled={saving} onChange={(v) => saveCfg({ memoryHarnessIngest: v })} />
         </div>
       </Card>
 

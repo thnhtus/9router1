@@ -69,6 +69,18 @@ export async function supabaseInsert(table, rows, { onConflict, resolution = "me
   return true;
 }
 
+// Call a Postgres function over PostgREST: supabaseRpc("fn", { p_a: 1 })
+export async function supabaseRpc(fn, args = {}) {
+  if (!supabaseEnabled()) return null;
+  const res = await doFetch(`/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    body: JSON.stringify(args),
+  });
+  if (!res.ok) throw new Error(`Supabase RPC ${fn}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
 // PATCH rows by filter (e.g. filter="id=eq.xxx")
 export async function supabasePatch(table, filter, patch) {
   if (!supabaseEnabled()) return null;
@@ -89,5 +101,5 @@ export async function supabaseDelete(table, filter) {
   return true;
 }
 
-const supabaseRest = { supabaseEnabled, baseUrl, headers, supabaseGet, supabaseInsert, supabasePatch, supabaseDelete };
+const supabaseRest = { supabaseEnabled, baseUrl, headers, supabaseGet, supabaseInsert, supabaseRpc, supabasePatch, supabaseDelete };
 export default supabaseRest;

@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Button, Badge, Card } from "@/shared/components";
+import MergeDuplicateModal from "./MergeDuplicateModal";
 
 const VERDICT_STYLE = {
   "merge-candidate": { variant: "error", label: "Merge candidate" },
@@ -51,6 +52,7 @@ export default function SkillsDuplicatesCard({ onChanged }) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [mergeTarget, setMergeTarget] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -162,6 +164,16 @@ export default function SkillsDuplicatesCard({ onChanged }) {
                         marked
                       </Badge>
                     )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="merge"
+                      disabled={!pair.a.exists || !pair.b.exists}
+                      onClick={() => setMergeTarget(pair)}
+                      className="ml-auto"
+                    >
+                      Merge…
+                    </Button>
                   </div>
                   <p className="mt-1.5 text-xs text-muted-foreground">{pair.note}</p>
                   <div className="mt-2 grid gap-3 sm:grid-cols-2">
@@ -186,6 +198,15 @@ export default function SkillsDuplicatesCard({ onChanged }) {
             })
           )}
       </div>
+
+      <MergeDuplicateModal
+        pair={mergeTarget}
+        onClose={() => setMergeTarget(null)}
+        onMerged={() => {
+          load();
+          onChanged?.();
+        }}
+      />
     </Card>
   );
 }

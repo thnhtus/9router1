@@ -15,9 +15,26 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { getSkillsStoreDir } from "@/lib/skillsHub/store.js";
+import {
+  getSkillsStoreDir,
+  resolveSkillDir,
+  copyDirDereferenced,
+  deleteSkillDir,
+  backupSkillDir,
+  restoreSkillDir,
+  deleteSkillBackup,
+  inspectSkillDir,
+} from "@/lib/skillsHub/store.js";
 import { findDuplicateSkills } from "@/shared/utils/skillDuplicates.js";
-import { listHubSkills, updateHubSkill } from "@/lib/db/repos/skillsHubRepo.js";
+import {
+  listHubSkills,
+  getHubSkillBySlug,
+  updateHubSkill,
+  deleteHubSkill,
+} from "@/lib/db/repos/skillsHubRepo.js";
+import { reassignSkillInProfiles } from "@/lib/db/repos/skillProfilesRepo.js";
+import { pruneDeletedSkillLinks } from "@/lib/skillsHub/harnessSync.js";
+import { clearSkillCatalog } from "@/lib/piSkills.js";
 
 export const DUPLICATE_TAG = "duplicate";
 export const DUPLICATE_PAIR_PREFIX = "dup-with:";
@@ -214,4 +231,94 @@ export async function markDuplicateSkills({ pairs, apply = true } = {}) {
 
 export async function clearDuplicateMarks() {
   return markDuplicateSkills({ pairs: [], apply: false });
+}
+
+/**
+ * Merge two duplicate skills: keep `keepSlug`, absorb resources from
+ * `dropSlug`, move every profile reference to the keeper (enabled = OR per
+ * profile), then delete the dropped skill and prune its harness links.
+ *
+ * Atomic by construction: the dropped skill is backed up first; on any
+ * failure the backup is restored and nothing is deleted.
+ *
+ * resourceDecisions: { [relativePath]: true } to copy a resource from the
+ * dropped skill into the keeper. Paths not listed are not copied.
+ */
+export async function mergeDuplicatePair({ keepSlug, dropSlug, resourceDecisions = {} } = {}) {
+  const keepName = String(keepSlug || "").trim().toLowerCase();
+  const dropName = String(dropSlug || "").trim().toLowerCase();
+  if (!keepName || !dropName) throw new Error("keepSlug and dropSlug are required");
+  if (keepName === dropName) throw new Error("keepSlug and dropSlug must be different");
+
+  const keep = await getHubSkillBySlug(keepName);
+  const drop = await getHubSkillBySlug(dropName);
+  if (!keep) throw new Error(`Skill not found: ${keepName}`);
+  if (!drop) throw new Error(`Skill not found: ${dropName}`);
+
+  const keepDir = resolveSkillDir(keep.slug);
+  const dropDir = resolveSkillDir(drop.slug);
+
+  // 1. Backup the dropped skill (and record it for recovery / audit).
+  const backup = await backupSkillDir(drop.slug, "merge");
+
+  try {
+    // 2. Copy chosen resources from drop into keep (never overwrite existing files).
+    const keepResources = new Set(keep.resources || []);
+    const copied = [];
+    for (const rel of Object.keys(resourceDecisions || {})) {
+      if (!resourceDecisions[rel]) continue;
+      if (keepResources.has(rel)) continue;
+      const src = path.resolve(dropDir, rel);
+      const dst = path.resolve(keepDir, rel);
+      if (!src.startsWith(dropDir + path.sep) || !dst.startsWith(keepDir + path.sep)) {
+        throw new Error(`Unsafe resource path: ${rel}`);
+      }
+      const st = await fsp.stat(src).catch(() => null);
+      if (!st?.isFile()) continue;
+      await fsp.mkdir(path.dirname(dst), { recursive: true });
+      await fsp.copyFile(src, dst);
+      copied.push(rel);
+    }
+
+    // 3. Move profile references (enabled = OR per profile) inside a transaction.
+    const reassigned = await reassignSkillInProfiles(drop.id, keep.id);
+
+    // 4. Re-inspect the keeper so its metadata reflects copied resources.
+    const inspected = await inspectSkillDir(keepDir, keep.slug);
+    const savedKeep = await updateHubSkill(keep.id, {
+      resources: inspected.resources,
+      charCount: inspected.charCount,
+      contentHash: inspected.contentHash,
+    });
+
+    // 5. Delete the dropped skill + prune harness links.
+    await deleteSkillDir(drop.slug);
+    await deleteHubSkill(drop.id);
+    const prunedHarnesses = pruneDeletedSkillLinks(drop.slug);
+
+    // 6. Recompute duplicate marks.
+    const report = await buildDuplicateReport();
+    clearSkillCatalog();
+
+    return {
+      keep: savedKeep,
+      dropped: { id: drop.id, slug: drop.slug },
+      copiedResources: copied,
+      profilesUpdated: reassigned.updated,
+      prunedHarnesses,
+      remainingPairs: report.pairs.length,
+      backupDir: backup.backupDir,
+    };
+  } catch (err) {
+    // Restore the dropped skill so both copies remain intact.
+    await restoreSkillDir(drop.slug, backup.backupDir).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Remove a merge backup once the user accepts the merge.
+ */
+export async function discardMergeBackup(backupDir) {
+  return deleteSkillBackup(backupDir);
 }

@@ -667,7 +667,7 @@ export default function McpHubClient() {
                 <span className="text-2xl font-semibold leading-tight tracking-tight text-foreground tabular-nums">
                   {metrics.totalCalls24h.toLocaleString()}
                 </span>
-                <span className="text-xs text-muted-foreground">across {metrics.hubEnabledCount} servers</span>
+                <span className="text-xs text-muted-foreground">forwarded · {metrics.hubEnabledCount} servers</span>
               </div>
             </div>
           </div>
@@ -916,7 +916,7 @@ export default function McpHubClient() {
                       <th className="hidden px-3 py-2.5 font-normal md:table-cell">Transport</th>
                       <th className="px-3 py-2.5 font-normal">Status</th>
                       <th className="px-3 py-2.5 text-right font-normal">Tools</th>
-                      <th className="hidden px-3 py-2.5 text-right font-normal lg:table-cell">Calls (24h)</th>
+                      <th className="hidden px-3 py-2.5 text-right font-normal lg:table-cell" title="MCP tool calls the Hub forwarded upstream in the last 24h">Calls (24h)</th>
                       <th className="py-2.5 pl-3 pr-5 text-right font-normal">Controls</th>
                     </tr>
                   </thead>

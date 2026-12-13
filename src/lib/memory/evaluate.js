@@ -167,6 +167,7 @@ async function fileMemory({ ownerType, ownerId, grouped, out, scores, modelInfo,
     content: buildCandidateContent(grouped, out.scores),
     metadata: {
       status: autoApprove ? "approved" : "candidate",
+      source: "jev",
       autoApproved: autoApprove || undefined,
       autoApproveReason: autoApprove ? `Jev task=${taskSuccess} mean=${out.scores.mean} (gates ${AUTO_APPROVE_TASK}/${AUTO_APPROVE_MEAN})` : undefined,
       sessionId: out.sessionId,
