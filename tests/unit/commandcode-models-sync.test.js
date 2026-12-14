@@ -15,8 +15,8 @@ const nativeFetch = globalThis.fetch;
 stub.catalog = {
   data: [
     { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro", context_length: 1048576 },
-    { id: "recursive/flint-v1.1:free", name: "Flint 1.1", context_length: 262144 },
-    { id: "meta/muse-ember-1.1:free", name: "Muse Ember 1.1", context_length: 1048576 },
+    { id: "acme/atlas-1:free", name: "Atlas 1", context_length: 262144 },
+    { id: "acme/atlas-2:free", name: "Atlas 2", context_length: 1048576 },
     { id: "some/embed-model", name: "Embed", context_length: 8192 },
   ],
 };
@@ -82,13 +82,13 @@ describe("commandcode models listing", () => {
     const data = await res.json();
     expect(data.models.map((m) => m.id)).toEqual([
       "deepseek/deepseek-v4-pro",
-      "recursive/flint-v1.1:free",
-      "meta/muse-ember-1.1:free",
+      "acme/atlas-1:free",
+      "acme/atlas-2:free",
       "some/embed-model",
     ]);
-    const flint = data.models.find((m) => m.id === "recursive/flint-v1.1:free");
-    expect(flint.name).toBe("Flint 1.1");
-    expect(flint.contextLength).toBe(262144);
+    const atlas = data.models.find((m) => m.id === "acme/atlas-1:free");
+    expect(atlas.name).toBe("Atlas 1");
+    expect(atlas.contextLength).toBe(262144);
     // The connection's key is sent as Bearer but must never be echoed back.
     expect(stub.calls[0].options.headers.Authorization).toBe(`Bearer user_test_key_${n}`);
     expect(stub.calls[0].options.headers["x-command-code-version"]).toBe("1.88.0");
@@ -118,8 +118,8 @@ describe("commandcode models sync (POST)", () => {
 
     const stored = (await getCustomModels()).filter((m) => m.providerAlias === "commandcode");
     expect(stored.map((m) => m.id).sort()).toEqual([
-      "meta/muse-ember-1.1:free",
-      "recursive/flint-v1.1:free",
+      "acme/atlas-1:free",
+      "acme/atlas-2:free",
     ]);
     expect(stored.every((m) => m.type === "llm")).toBe(true);
   });
