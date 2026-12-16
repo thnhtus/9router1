@@ -89,7 +89,7 @@ describe("usageReading — forwarded totals carry no denominator", () => {
     ]);
     expect(reading.quotas.forwarded_tokens_daily.used).toBe(300);
     expect(reading.quotas.forwarded_tokens_weekly.used).toBe(2000);
-    expect(reading.quotas.forwarded_requests_daily.label).toBe("Daily requests forwarded");
+    expect(reading.quotas.forwarded_requests_daily.label).toBe("Daily (UTC) requests forwarded");
     expect(reading.period).toBe("daily");
   });
 

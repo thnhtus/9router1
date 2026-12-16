@@ -13,6 +13,13 @@ export default {
     },
   },
   category: "oauth",
+  // Automatic prompt caching; cached input is billed at a lower rate.
+  // https://docs.grok.com/developers/advanced-api-usage/prompt-caching
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   authModes: [
     "oauth",
     "apikey",

@@ -89,6 +89,28 @@ function parseIntClamped(v, def, min, max) {
   return Math.min(max, Math.max(min, n));
 }
 
+// Per-provider prompt-cache override: { <providerId>: boolean }. Only explicit
+// booleans are kept; anything else falls back to the global autoPromptCache.
+function parseProviderOverrides(v) {
+  let src = v;
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (!trimmed) return {};
+    try { src = JSON.parse(trimmed); } catch { return {}; }
+  }
+  if (!src || typeof src !== "object" || Array.isArray(src)) return {};
+  const out = {};
+  for (const [k, val] of Object.entries(src)) {
+    // Normalise to the canonical provider id so an override saved under an
+    // alias ("cmc") still applies when the request names the id ("commandcode").
+    const key = resolveProviderAlias(String(k || "").trim());
+    if (!key) continue;
+    if (typeof val === "boolean") out[key] = val;
+    else if (val === "true" || val === "false") out[key] = val === "true";
+  }
+  return out;
+}
+
 function parseIgnoreFields(v, def = DEFAULT_IGNORE_FIELDS) {
   if (Array.isArray(v)) {
     return v.map((s) => String(s || "").trim()).filter(Boolean);
@@ -123,6 +145,7 @@ export function setResponseCacheOverride(partial) {
   if (partial.compressL2 !== undefined) next.compressL2 = parseBool(partial.compressL2, true);
   if (partial.allowToolRequests !== undefined) next.allowToolRequests = parseBool(partial.allowToolRequests, false);
   if (partial.autoPromptCache !== undefined) next.autoPromptCache = parseBool(partial.autoPromptCache, true);
+  if (partial.promptCacheProviderOverrides !== undefined) next.promptCacheProviderOverrides = parseProviderOverrides(partial.promptCacheProviderOverrides);
   if (partial.maskPatterns !== undefined) next.maskPatterns = parseIgnoreFields(partial.maskPatterns, []);
   if (partial.routeRules !== undefined) next.routeRules = parseRouteRules(partial.routeRules);
   if (partial.semanticEnabled !== undefined) next.semanticEnabled = parseBool(partial.semanticEnabled, false);
@@ -153,6 +176,7 @@ export function applyResponseCacheSettings(settings) {
   if (settings.responseCacheCompressL2 !== undefined) partial.compressL2 = settings.responseCacheCompressL2;
   if (settings.responseCacheToolsEnabled !== undefined) partial.allowToolRequests = settings.responseCacheToolsEnabled;
   if (settings.responseCacheAutoPromptCache !== undefined) partial.autoPromptCache = settings.responseCacheAutoPromptCache;
+  if (settings.responseCachePromptCacheOverrides !== undefined) partial.promptCacheProviderOverrides = settings.responseCachePromptCacheOverrides;
   if (settings.responseCacheMaskPatterns !== undefined) partial.maskPatterns = settings.responseCacheMaskPatterns;
   if (settings.responseCacheRouteRules !== undefined) partial.routeRules = settings.responseCacheRouteRules;
   if (settings.responseCacheSemanticEnabled !== undefined) partial.semanticEnabled = settings.responseCacheSemanticEnabled;
@@ -179,6 +203,9 @@ export function getResponseCachePolicy() {
     compressL2: ov?.compressL2 !== undefined ? ov.compressL2 : parseBool(process.env.RESPONSE_CACHE_COMPRESS_L2, true),
     allowToolRequests: ov?.allowToolRequests !== undefined ? ov.allowToolRequests : parseBool(process.env.RESPONSE_CACHE_TOOLS_ENABLED, false),
     autoPromptCache: ov?.autoPromptCache !== undefined ? ov.autoPromptCache : parseBool(process.env.RESPONSE_CACHE_AUTO_PROMPT_CACHE, true),
+    promptCacheProviderOverrides: ov?.promptCacheProviderOverrides !== undefined
+      ? { ...ov.promptCacheProviderOverrides }
+      : parseProviderOverrides(process.env.RESPONSE_CACHE_PROMPT_CACHE_OVERRIDES),
     maskPatterns: ov?.maskPatterns !== undefined ? [...ov.maskPatterns] : parseIgnoreFields(process.env.RESPONSE_CACHE_MASK_PATTERNS, []),
     routeRules: ov?.routeRules !== undefined ? ov.routeRules.map((r) => ({ ...r, match: { ...r.match } })) : parseRouteRules(process.env.RESPONSE_CACHE_ROUTE_RULES),
     semanticEnabled: ov?.semanticEnabled !== undefined ? ov.semanticEnabled : parseBool(process.env.RESPONSE_CACHE_SEMANTIC_ENABLED, false),
@@ -186,4 +213,32 @@ export function getResponseCachePolicy() {
     l2Backend: ov?.l2Backend !== undefined ? ov.l2Backend : parseL2Backend(process.env.RESPONSE_CACHE_L2_BACKEND, "sqlite"),
     redisUrl: ov?.redisUrl !== undefined ? ov.redisUrl : String(process.env.RESPONSE_CACHE_REDIS_URL || "").trim(),
   };
+}
+
+/**
+ * Prompt-cache policy for one request. Precedence (clarified 2026-12-15):
+ *   per-provider override > global autoPromptCache > default (true)
+ * The provider id is resolved through the registry alias map, so "cmc" and
+ * "commandcode" share one override.
+ */
+export function resolvePromptCachePolicy({ provider } = {}) {
+  const capability = getCacheCapability(provider);
+  const policy = getResponseCachePolicy();
+  const overrides = policy.promptCacheProviderOverrides || {};
+  const id = resolveProviderAlias(provider);
+  const override = overrides[provider] !== undefined ? overrides[provider] : overrides[id];
+
+  let enabled;
+  let source;
+  if (override !== undefined) {
+    enabled = override;
+    source = "provider-override";
+  } else if (policy.autoPromptCache !== undefined) {
+    enabled = policy.autoPromptCache;
+    source = "global";
+  } else {
+    enabled = true;
+    source = "default";
+  }
+  return { enabled, capability, source };
 }

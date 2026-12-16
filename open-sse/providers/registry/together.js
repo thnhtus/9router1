@@ -13,6 +13,14 @@ export default {
     },
   },
   category: "apikey",
+  // Automatic prefix caching; cached tokens are a subset of prompt_tokens and
+  // have appeared both nested (prompt_tokens_details) and flat.
+  // https://docs.together.ai/docs/inference/chat/prompt-caching
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["prompt_tokens_details.cached_tokens", "cached_tokens"], creation: [], inputInclusive: true },
+  },
   authType: "apikey",
   transport: {
     baseUrl: "https://api.together.xyz/v1/chat/completions",

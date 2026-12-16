@@ -15,6 +15,11 @@ export default {
     },
   },
   category: "apikey",
+  // DashScope (intl): same as alicode — keep client cache_control, add none.
+  cache: {
+    support: "yes", mode: "passthrough", marker: "anthropic-ephemeral", markerLimit: 4,
+    markerTargets: ["messages"], ttl: "ephemeral", usage: null,
+  },
   transport: {
     baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
     headers: {},

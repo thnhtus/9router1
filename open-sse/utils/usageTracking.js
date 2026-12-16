@@ -193,8 +193,18 @@ export function canonicalizeUsage(usage) {
     // Mirror the cacheCreation fallback above: buildUsage() only ever emits the
     // nested prompt_tokens_details.cached_tokens shape, so without this the
     // cache-read count is silently dropped on every buildUsage()-derived usage.
-    cached = num(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    // prompt_cache_hit_tokens is DeepSeek's flat cache counter; its docs state
+    // hit + miss = prompt_tokens, so prompt is inclusive and hit maps to cached.
+    cached = num(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens);
   }
+
+  // Clamp: an upstream that reports more cached tokens than prompt tokens is
+  // wrong, but a negative non-cached portion would poison cost math downstream.
+  // Keep the raw values so the request details can still show what the upstream said.
+  let rawCache;
+  if (cached > prompt || cached + cacheCreation > prompt) rawCache = { cached, creation: cacheCreation };
+  cached = Math.min(cached, prompt);
+  const cacheCreationClamped = Math.min(cacheCreation, Math.max(0, prompt - cached));
 
   const result = {
     prompt_tokens: prompt,
@@ -203,8 +213,9 @@ export function canonicalizeUsage(usage) {
     // an upstream total_tokens (cache-exclusive) would otherwise be stale.
     total_tokens: prompt + completion,
     cached_tokens: cached,
-    cache_creation_input_tokens: cacheCreation,
+    cache_creation_input_tokens: cacheCreationClamped,
   };
+  if (rawCache) result.raw_cache = rawCache;
   if (reasoning > 0) result.reasoning_tokens = reasoning;
   return result;
 }

@@ -13,6 +13,13 @@ export default {
     },
   },
   category: "apikey",
+  // DashScope accepts explicit cache_control in content blocks; we only keep
+  // what the client sent (transport.quirks.preserveCacheControl). Usage field
+  // names are not documented per model, so the generic extractor stays empty.
+  cache: {
+    support: "yes", mode: "passthrough", marker: "anthropic-ephemeral", markerLimit: 4,
+    markerTargets: ["messages"], ttl: "ephemeral", usage: null,
+  },
   transport: {
     baseUrl: "https://coding.dashscope.aliyuncs.com/v1/chat/completions",
     headers: {},

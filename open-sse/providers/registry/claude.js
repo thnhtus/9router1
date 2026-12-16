@@ -17,6 +17,13 @@ export default {
     deprecationNotice: "RISK_NOTICE",
   },
   category: "oauth",
+  // Same Messages API as anthropic (OAuth transport): explicit cache_control,
+  // max 4 markers, cache-exclusive input token reporting.
+  cache: {
+    support: "yes", mode: "auto", marker: "anthropic-ephemeral", markerLimit: 4,
+    markerTargets: ["system", "tools", "messages"], ttl: "ephemeral",
+    usage: { cached: ["cache_read_input_tokens"], creation: ["cache_creation_input_tokens"], inputInclusive: false },
+  },
   transport: {
     baseUrl: "https://api.anthropic.com/v1/messages",
     format: "claude",

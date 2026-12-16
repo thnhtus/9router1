@@ -18,6 +18,23 @@ export default {
     },
   },
   category: "apikey",
+  // Upstream cache behaviour is undocumented (support stays "unknown": client
+  // markers pass through, the gateway adds none). Usage fields are the ones the
+  // API has been seen to return; input is assumed cache-INCLUSIVE (the previous
+  // extractor behaviour) until an upstream payload proves otherwise.
+  cache: {
+    support: "unknown", mode: "passthrough", marker: "none", markerLimit: null,
+    markerTargets: [], ttl: null,
+    // CommandCode /alpha/generate is an AI SDK v5 NDJSON lane: finish.totalUsage
+    // uses the AI SDK field `cachedInputTokens`; some upstreams (DeepSeek-family
+    // models) may instead pass through the native `prompt_cache_hit_tokens`.
+    // `cachedTokens`/`cached_tokens`/`cache_read_input_tokens` cover the rest.
+    usage: {
+      cached: ["cachedInputTokens", "prompt_cache_hit_tokens", "cachedTokens", "cached_tokens", "cache_read_input_tokens"],
+      creation: ["cacheCreationTokens", "cache_creation_input_tokens"],
+      inputInclusive: true,
+    },
+  },
   transport: {
     baseUrl: "https://api.commandcode.ai/alpha/generate",
     format: "commandcode",

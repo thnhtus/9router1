@@ -14,6 +14,13 @@ export default {
     },
   },
   category: "freeTier",
+  // Kimchi's upstream rejects cache_control artifacts, so the executor strips them.
+  // support "no" is what lets the shared cache policy strip them before the wire
+  // (the executor strip stays as a belt-and-braces for direct executor use).
+  cache: {
+    support: "no", mode: "none", marker: "none", markerLimit: null,
+    markerTargets: [], ttl: null, usage: null,
+  },
   authModes: ["oauth", "apikey"],
   hasOAuth: true,
   transport: {

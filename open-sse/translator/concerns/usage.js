@@ -1,3 +1,5 @@
+import { getCacheCapability } from "../../providers/capabilities.js";
+
 // Build OpenAI usage object. Caller computes prompt/completion/total (provider math).
 // Optional details added only when > 0 (matches existing claude/gemini/codex behavior).
 export function buildUsage({ promptTokens, completionTokens, totalTokens, cachedTokens = 0, cacheCreationTokens = 0, reasoningTokens = 0 }) {
@@ -14,6 +16,57 @@ export function buildUsage({ promptTokens, completionTokens, totalTokens, cached
 }
 
 const n = (v) => (typeof v === "number" ? v : 0);
+
+// Read a field by name, supporting dotted paths ("prompt_tokens_details.cached_tokens")
+// because several providers nest the cache counters one level down.
+function pick(raw, path) {
+  if (!raw || typeof raw !== "object") return 0;
+  if (path in raw) return n(raw[path]);
+  let cur = raw;
+  for (const part of String(path).split(".")) {
+    if (!cur || typeof cur !== "object") return 0;
+    cur = cur[part];
+  }
+  return n(cur);
+}
+
+function firstField(raw, names) {
+  if (!Array.isArray(names)) return 0;
+  for (const name of names) {
+    const v = pick(raw, name);
+    if (v > 0) return v;
+  }
+  return 0;
+}
+
+/**
+ * Generic cache-aware extractor driven by a capability `usage` record
+ * ({ cached: [...], creation: [...], inputInclusive }).
+ * - inputInclusive true  -> prompt already contains the cached tokens
+ * - inputInclusive false -> prompt excludes them, so fold read + creation in
+ * Cached + creation are clamped to prompt so a bad upstream count can never
+ * produce a negative non-cached portion; the raw values are kept on `rawCache`.
+ */
+export function createCacheUsageExtractor(usageRecord) {
+  return (raw) => {
+    const input = n(raw?.inputTokens ?? raw?.input_tokens ?? raw?.prompt_tokens);
+    const output = n(raw?.outputTokens ?? raw?.output_tokens ?? raw?.completion_tokens);
+    const cached = firstField(raw, usageRecord?.cached);
+    const creation = firstField(raw, usageRecord?.creation);
+    const inclusive = usageRecord?.inputInclusive !== false;
+    const prompt = inclusive ? input : input + cached + creation;
+    const total = typeof raw?.totalTokens === "number" ? raw.totalTokens
+      : typeof raw?.total_tokens === "number" ? raw.total_tokens
+        : prompt + output;
+    const out = { promptTokens: prompt, completionTokens: output, totalTokens: total };
+    const clampedCached = Math.min(cached, prompt);
+    const clampedCreation = Math.min(creation, Math.max(0, prompt - clampedCached));
+    if (clampedCached > 0) out.cachedTokens = clampedCached;
+    if (clampedCreation > 0) out.cacheCreationTokens = clampedCreation;
+    if (cached !== clampedCached || creation !== clampedCreation) out.rawCache = { cached, creation };
+    return out;
+  };
+}
 
 // Per-provider raw token field-map + math. Returns buildUsage() args (NOT the usage object).
 // Keeps each provider's exact semantics: claude/gemini fold cache+reasoning, others don't.
@@ -58,16 +111,9 @@ const USAGE_EXTRACTORS = {
       cached = n(raw.prompt_eval_cached_count);
     return { promptTokens: input, completionTokens: output, totalTokens: input + output, cachedTokens: cached };
   },
-  commandcode(raw) {
-    const input = n(raw.inputTokens), output = n(raw.outputTokens);
-    const total = typeof raw.totalTokens === "number" ? raw.totalTokens : input + output;
-    const cached = n(raw.cachedTokens) || n(raw.cached_tokens) || n(raw.cache_read_input_tokens);
-    const cacheCreation = n(raw.cacheCreationTokens) || n(raw.cache_creation_input_tokens);
-    const out = { promptTokens: input, completionTokens: output, totalTokens: total };
-    if (cached > 0) out.cachedTokens = cached;
-    if (cacheCreation > 0) out.cacheCreationTokens = cacheCreation;
-    return out;
-  },
+  // Field names come from the commandcode registry `cache.usage` record, so a new
+  // upstream field is a data change, not a code change.
+  commandcode: createCacheUsageExtractor(getCacheCapability("commandcode").usage),
 };
 
 // Convert provider-native usage object → OpenAI usage. Returns null if no extractor/raw.

@@ -40,6 +40,24 @@ const ALLOWANCE_RE = /limit|allocation|allowance|quota|budget|usage limit|free t
 
 const EXHAUSTED_RE = /reached|exceeded|used up|over the|exhausted|limit has been|no (?:more )?(?:credits|requests|tokens)|out of/i;
 
+// Plan/entitlement walls (e.g. commandcode MODEL_NOT_IN_PLAN): account-level, not a
+// model error — kept as a quota wall even though the message never names a number.
+const PLAN_LIMIT_RE = /model_not_in_plan|not included in (?:your )?plan|upgrade (?:to )?(?:a )?paid plan|available in [\w-]+ (?:and above )?plans?/i;
+
+// Model/resource failures that are NOT quota walls: model not found/activated,
+// unsupported/unknown model, retired model, context-length/validation errors.
+const NON_QUOTA_RE = new RegExp(
+  [
+    "\\bmodel\\b[^.!?\\n]{0,120}\\b(?:not (?:found|supported|available|activated|included)|does not exist|has been (?:retired|deprecated|decommissioned)|is no longer available|unknown|unavailable)\\b",
+    "\\b(?:not activated|not found|not supported|not available)\\b[^.!?\\n]{0,60}\\bmodel\\b",
+    "\\b(?:unknown|invalid|unsupported) model\\b",
+    "\\b(?:is|are|has been|have been)\\s+(?:no longer available|retired|deprecated|decommissioned|discontinued)\\b",
+    "\\bcontext (?:length|window|limit)\\b",
+    "\\binvalid[-_ ]request\\b",
+  ].join("|"),
+  "i",
+);
+
 // "daily limit of 60 free-model requests", "free allocation of 10,000 neurons",
 // "free limit of 25,000 tokens", "usage limit of 100 requests per day"
 const LIMIT_OF_RE = /(?:daily|monthly|weekly|hourly|rolling \d+[- ]day|free)?\s*(?:usage\s+|free\s+)?(?:limit|allocation|allowance|quota)\s*(?:of|:)\s*([\d][\d,]*(?:\.\d+)?)\s*([a-zA-Z][a-zA-Z-]*(?:\s+[a-zA-Z][a-zA-Z-]*){0,3})/i;
@@ -140,17 +158,24 @@ function monthIndex(name) {
 
 /**
  * Classify a block message.
+ *
+ * Content-first: a message that names a quota/allowance/credit/plan/rate-limit
+ * condition is a quota wall even behind 402/403; a model/resource failure (model
+ * not found/activated/unsupported/retired, invalid request, ...) is NOT a wall
+ * and returns null; authentication rejections return AUTH (never rendered as a
+ * quota wall by wallReading).
+ *
  * @param {string} text
  * @param {number|null} errorCode upstream HTTP status, when known
- * @returns {string} one of WALL_KIND values
+ * @returns {string|null} one of WALL_KIND values, or null when not a quota wall
  */
 export function classifyWall(text, errorCode = null) {
-  const flat = String(text || "");
+  // Ignore the HTTP status prefixes ("[403]: ", "HTTP 403: ") when reading the text:
+  // else a bare status code number would satisfy AUTH_RE's 401/403 branches.
+  const raw = String(text || "");
+  const flat = raw.replace(/^\s*(?:\[?\d{3}\]?:?\s*)+/, "").trim();
   const code = Number(errorCode) || null;
-
-  // Ordering matters: a 401 that also mentions "limit" is still auth (FR-005).
-  if (code === 401 || code === 403) return WALL_KIND.AUTH;
-  if (AUTH_RE.test(flat)) return WALL_KIND.AUTH;
+  if (!flat) return null;
 
   // A numeric allowance named in the message outranks the status code: several
   // providers answer 402 for "you hit the daily limit of N", and PAYMENT_RE would
@@ -158,15 +183,35 @@ export function classifyWall(text, errorCode = null) {
   // problem with no numbers.
   if (extractAllowance(flat).limit !== null) return WALL_KIND.ALLOWANCE;
 
+  const quotaSignal =
+    PLAN_LIMIT_RE.test(flat) ||
+    PAYMENT_RE.test(flat) ||
+    ALLOWANCE_RE.test(flat) ||
+    LIMIT_OF_RE.test(flat) ||
+    AMOUNT_PER_RE.test(flat);
+
+  // Ordering matters: an auth rejection has no quota/allowance wording. A 401
+  // status is auth; a 403 only is when the message itself does not name quota /
+  // credit / plan (a bare "[403]" prefix must not turn a quota message into auth).
+  if ((code === 401 || AUTH_RE.test(flat)) && !quotaSignal) return WALL_KIND.AUTH;
+
+  // Plan / payment / credit walls can arrive behind 402 or 403.
+  if (PLAN_LIMIT_RE.test(flat)) return WALL_KIND.PAYMENT;
   if (code === 402 || PAYMENT_RE.test(flat)) return WALL_KIND.PAYMENT;
 
-  const namesAllowance = ALLOWANCE_RE.test(flat) || LIMIT_OF_RE.test(flat) || AMOUNT_PER_RE.test(flat);
-  if (namesAllowance) return WALL_KIND.ALLOWANCE;
+  // Model/resource failures are not quota walls.
+  if (NON_QUOTA_RE.test(flat)) return null;
 
-  if (code === 429 || /429|rate.?limit|too many requests|throttl/i.test(flat)) return WALL_KIND.THROTTLE;
+  if (ALLOWANCE_RE.test(flat) || LIMIT_OF_RE.test(flat) || AMOUNT_PER_RE.test(flat)) {
+    return WALL_KIND.ALLOWANCE;
+  }
 
-  // Blocked but nothing recognisable: treat as a throttle, not as an allowance.
-  return WALL_KIND.THROTTLE;
+  if (code === 429 || /429|rate.?limit|too many requests|throttl/i.test(flat)) {
+    return WALL_KIND.THROTTLE;
+  }
+
+  // Unrecognised block text: no quota/rate-limit signal -> not a quota wall.
+  return null;
 }
 
 /**
@@ -266,6 +311,8 @@ export function parseWall(connection, options = {}) {
     const messageStatus = statusFromMessage(raw);
     const errorCode = messageStatus ?? (Number(connection.errorCode) || null);
     const kind = classifyWall(raw, errorCode);
+    // Not a quota-related block (model/config/auth-family): no wall reading at all.
+    if (!kind) return null;
     const allowance = extractAllowance(raw);
 
     // Reset precedence: what the message itself names, then a persisted cooldown,
@@ -287,16 +334,8 @@ export function parseWall(connection, options = {}) {
       summary: raw,
     };
   } catch {
-    // A wall we cannot parse is still a wall: keep the message, claim no numbers.
-    return {
-      kind: WALL_KIND.THROTTLE,
-      limit: null,
-      unit: null,
-      window: null,
-      resetAtMs: null,
-      recordedAtMs: null,
-      summary: raw,
-    };
+    // A block message we cannot parse is not evidence of a quota wall.
+    return null;
   }
 }
 

@@ -36,6 +36,8 @@
 // 2.0+, Grok, Perplexity). Verify with: curl -s https://models.dev/api.json
 
 import { matchPattern } from "./pricing.js";
+import { PROVIDER_CACHE } from "./index.js";
+import { resolveProviderAlias } from "../services/model.js";
 import { looksLikeVisionModel } from "./visionPatterns.js";
 
 /**
@@ -884,4 +886,53 @@ export function getCapabilitiesForModel(provider, model) {
 // Gemini 4 (Argon) drops sampling params and requires functionResponse-last merged user turns.
 export function isGemini4Model(model) {
   return /(?:^|\/)gemini-4(?:$|[-.])/i.test(String(model || ""));
+}
+
+// ── Prompt-cache capability ─────────────────────────────────────────────
+// Data lives on each registry entry as a top-level `cache` block (surfaced as
+// PROVIDER_CACHE in ./index.js):
+//   cache: {
+//     support: "yes" | "no" | "unknown",     // default "unknown"
+//     mode: "auto" | "passthrough" | "none", // auto = gateway anchors; passthrough = keep client markers
+//     marker: "anthropic-ephemeral" | "cache-key" | "none",
+//     markerLimit: 4,                       // max markers per request; null for cache-key
+//     markerTargets: ["system", "tools", "messages"],
+//     ttl: "ephemeral" | "1h" | null,
+//     usage: { cached: ["cached_tokens"], creation: ["cache_creation_tokens"], inputInclusive: true },
+//     models: { "<model-id>": { ...partial override } },
+//   }
+// Absent block -> unknown, which behaves conservatively: client markers pass
+// through unchanged and the gateway adds none of its own.
+const UNKNOWN_CACHE_CAPABILITY = Object.freeze({
+  support: "unknown",
+  mode: "passthrough",
+  marker: "none",
+  markerLimit: null,
+  markerTargets: [],
+  ttl: null,
+  usage: null,
+});
+
+// Registry alias -> provider id (e.g. "cmc" -> "commandcode") via the single
+// alias source in ../services/model.js, so callers may pass either.
+function resolveCacheProviderId(provider) {
+  if (!provider) return null;
+  return resolveProviderAlias(provider);
+}
+
+export function getCacheCapability(provider, model) {
+  try {
+    const id = resolveCacheProviderId(provider);
+    const record = id ? PROVIDER_CACHE[id] : null;
+    if (!record || typeof record !== "object") return { ...UNKNOWN_CACHE_CAPABILITY };
+
+    const baseModel = model && model.includes("/") ? model.split("/").pop() : model;
+    const modelOverride = record.models?.[model] || record.models?.[baseModel] || null;
+    const merged = { ...UNKNOWN_CACHE_CAPABILITY, ...record, ...(modelOverride || {}) };
+    delete merged.models;
+    return merged;
+  } catch {
+    // Fail-open: malformed registry data never breaks a request.
+    return { ...UNKNOWN_CACHE_CAPABILITY };
+  }
 }

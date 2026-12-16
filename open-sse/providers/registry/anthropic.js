@@ -13,6 +13,14 @@ export default {
     },
   },
   category: "apikey",
+  // Prompt caching: explicit cache_control breakpoints, max 4 per request,
+  // allowed on system blocks, tool definitions and message content. Input
+  // tokens are reported cache-EXCLUSIVE (cache_read_input_tokens is separate).
+  cache: {
+    support: "yes", mode: "auto", marker: "anthropic-ephemeral", markerLimit: 4,
+    markerTargets: ["system", "tools", "messages"], ttl: "ephemeral",
+    usage: { cached: ["cache_read_input_tokens"], creation: ["cache_creation_input_tokens"], inputInclusive: false },
+  },
   transport: {
     baseUrl: "https://api.anthropic.com/v1/messages",
     format: "claude",

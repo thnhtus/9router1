@@ -3,6 +3,12 @@ export default {
   id: "z-ai",
   alias: "z-ai",
   category: "freeTier",
+  // Implicit prefix caching (prefixes >= 500 tokens); no marker parameter.
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   hasFree: true,
   authType: "apikey",
   display: {

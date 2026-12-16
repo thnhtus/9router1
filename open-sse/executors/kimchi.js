@@ -44,6 +44,9 @@ function mergeTopLevelSystem(body) {
   }
 }
 
+// Kept as a safety net for direct executor use: the shared cache policy
+// (translator/concerns/cacheAnchor.js) already strips markers because the kimchi
+// registry entry declares support: "no".
 function stripMessageArtifacts(body) {
   if (!Array.isArray(body?.messages)) return;
   for (const msg of body.messages) {

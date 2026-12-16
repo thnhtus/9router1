@@ -44,7 +44,25 @@ export const CAPACITY_META = {
   vision: { icon: "visibility", label: "Vision", desc: "Supports image input", color: "text-blue-500" },
   // search: temporarily hidden (feature not wired yet)
   reasoning: { icon: "neurology", label: "Reasoning", desc: "Supports reasoning / thinking", color: "text-amber-500" },
+  // promptCache is an object { support, mode }, not a boolean; CapacityBadges
+  // renders it as a text chip rather than an icon.
+  promptCache: { icon: "cached", label: "Prompt Cache", desc: "Reuses cached prompt prefixes", color: "text-green-600" },
 };
+
+// Text chip shown for a model's prompt-cache capability. Returns null when the
+// capability is absent (older payloads) so rows render exactly as before.
+export function promptCacheChip(promptCache) {
+  if (!promptCache || typeof promptCache !== "object") return null;
+  const { support, mode } = promptCache;
+  if (support === "no") return { label: "No caching", tone: "muted" };
+  if (support === "unknown") return { label: "Unknown", tone: "warn" };
+  if (support === "yes") {
+    return mode === "passthrough"
+      ? { label: "Caching · on request", tone: "ok" }
+      : { label: "Caching · auto", tone: "ok" };
+  }
+  return null;
+}
 
 // Realtime STT transport markers accepted on custom models — single source of
 // truth across layers: the API whitelist (src/app/api/models/custom/route.js

@@ -31,7 +31,11 @@ export const PROVIDERS = {};
 export const PROVIDER_MODELS = {};
 export const PROVIDER_OAUTH = {};
 export const PROVIDER_MEDIA = {};
+// Prompt-cache capability per provider id, from a registry entry's top-level `cache` block.
+// Absent entry = unknown (see getCacheCapability in ../providers/capabilities.js).
+export const PROVIDER_CACHE = {};
 for (const entry of REGISTRY) {
+  if (entry.cache) PROVIDER_CACHE[entry.id] = entry.cache;
   if (entry.transport) {
     PROVIDERS[entry.id] = buildTransport(entry.transport, entry.oauth);
     if (entry.transports) PROVIDERS[entry.id].transports = entry.transports;

@@ -36,7 +36,21 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
   const [semanticThreshold, setSemanticThreshold] = useState("0.92");
   const [redisUrlInput, setRedisUrlInput] = useState("");
   const [routeRulesText, setRouteRulesText] = useState("[]");
+  const [promptCacheOverridesText, setPromptCacheOverridesText] = useState("{}");
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const scopeWarning = (() => {
+    switch (stats?.cacheScope) {
+      case "per-model":
+        return { tone: "text-warning", text: "Entries are shared across accounts for the same model." };
+      case "cross-provider":
+        return { tone: "text-warning", text: "Entries are shared across accounts and providers. Only use when the same model answers through multiple providers." };
+      case "global":
+        return { tone: "text-destructive", text: "Entries are shared across accounts, providers AND models. A request can be answered by a different model's cached response." };
+      default:
+        return null;
+    }
+  })();
 
   const syncForm = useCallback((data) => {
     setTtlSec(String(Math.max(1, Math.round((data.ttlMs || 300000) / 1000))));
@@ -47,6 +61,7 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
     setMaskPatternsText(Array.isArray(data.maskPatterns) ? data.maskPatterns.join(", ") : "");
     setSemanticThreshold(String(data.semanticThreshold ?? 0.92));
     setRouteRulesText(JSON.stringify(Array.isArray(data.routeRules) ? data.routeRules : [], null, 2));
+    setPromptCacheOverridesText(JSON.stringify(data.promptCacheProviderOverrides || {}, null, 2));
   }, []);
 
   const fetchStats = useCallback(async () => {
@@ -137,6 +152,18 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
       setError(err.message || "Invalid Route Rules JSON");
       return;
     }
+    let nextPromptCacheOverrides;
+    try {
+      const parsed = JSON.parse(promptCacheOverridesText || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Prompt Cache Overrides must be a JSON object");
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v !== "boolean") throw new Error(`Prompt Cache Overrides: "${k}" must be true or false`);
+      }
+      nextPromptCacheOverrides = parsed;
+    } catch (err) {
+      setError(err.message || "Invalid Prompt Cache Overrides JSON");
+      return;
+    }
     const payload = {
       ttlMs: nextTtlMs,
       maxEntries: nextMaxEntries,
@@ -146,6 +173,7 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
       maskPatterns: nextMaskPatterns,
       semanticThreshold: nextSemanticThreshold,
       routeRules: nextRouteRules,
+      promptCacheProviderOverrides: nextPromptCacheOverrides,
     };
     if (redisUrlInput.trim()) payload.redisUrl = redisUrlInput.trim();
     patchPolicy(payload);
@@ -299,6 +327,14 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
               label="Auto Prompt Cache"
               description="Auto-anchor cache_control & prompt_cache_key"
             />
+            <Input
+              label="Prompt Cache Overrides (JSON)"
+              type="text"
+              value={promptCacheOverridesText}
+              onChange={(e) => setPromptCacheOverridesText(e.target.value)}
+              hint='Per-provider on/off, wins over the global toggle, e.g. {"anthropic": false}'
+              className="min-w-[220px] flex-1"
+            />
             <Toggle
               size="sm"
               checked={Boolean(stats?.semanticEnabled)}
@@ -339,6 +375,9 @@ export default function ResponseCacheCard({ showUsageLink = false, period = "all
                   { value: "global", label: "Global" },
                 ]}
               />
+              {scopeWarning && (
+                <p className={`text-[11px] ${scopeWarning.tone}`}>{scopeWarning.text}</p>
+              )}
             </div>
           </div>
 

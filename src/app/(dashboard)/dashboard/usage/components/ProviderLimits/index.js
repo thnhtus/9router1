@@ -8,6 +8,7 @@ import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
 import {
   parseQuotaData,
+  mergeFallbackUsageRows,
   calculatePercentage,
   filterQuotasByVisibility,
   getHiddenQuotaRows,
@@ -321,28 +322,16 @@ export default function ProviderLimits() {
 
       // The forwarded-total lane carries no denominator, so it never becomes the
       // badge — append it to whatever the badge row shows, because "how much have
-      // I burned" is useful next to "am I blocked" (specs/008 FR-016).
-      for (const reading of data.fallback?.readings || []) {
-        if (!reading?.usedOnly) continue;
-        for (const [key, bucket] of Object.entries(reading.quotas || {})) {
-          if (parsedQuotas.some((row) => row.key === key)) continue;
-          parsedQuotas.push({
-            key,
-            name: bucket.label || key,
-            used: bucket.used ?? 0,
-            total: null,
-            unit: bucket.unit || null,
-            resetAt: null,
-            usedOnly: true,
-          });
-        }
-      }
+      // I burned" is useful next to "am I blocked" (specs/008 FR-016). Dedupe by
+      // bucket key / display name: a local-usage envelope already carries its own
+      // forwarded buckets (no duplicate rows).
+      const mergedQuotas = mergeFallbackUsageRows(parsedQuotas, data.fallback?.readings);
 
       // Keep the envelope's provenance: which lane produced these numbers and why
       // a provider has none (specs/008 FR-030/FR-033). Dropping them here is what
       // left every fallback reading as bare muted text.
       const quotaEntry = {
-        quotas: parsedQuotas,
+        quotas: mergedQuotas,
         plan: data.plan || null,
         message: data.message || null,
         supported: data.supported ?? null,

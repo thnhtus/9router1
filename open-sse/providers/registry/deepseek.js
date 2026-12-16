@@ -19,6 +19,15 @@ export default {
     },
   },
   category: "apikey",
+  // Context Caching on Disk is automatic; the API returns prompt_cache_hit_tokens
+  // (served from cache) and prompt_cache_miss_tokens as separate counters, so the
+  // prompt count excludes the cached part.
+  // https://api-docs.deepseek.com/guides/kv_cache/
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["prompt_cache_hit_tokens"], creation: [], inputInclusive: false },
+  },
   transport: {
     baseUrl: "https://api.deepseek.com/chat/completions",
     validateUrl: "https://api.deepseek.com/models",

@@ -13,6 +13,14 @@ export default {
     },
   },
   category: "apikey",
+  // Prompt caching is automatic upstream: no marker is needed, a stable
+  // prompt_cache_key (session id) improves routing. Cached tokens are a subset
+  // of prompt_tokens.
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   thinkingConfig: {
     options: [
       "auto",

@@ -146,7 +146,7 @@ export function isOpenRouterCacheModel(model) {
   return m.startsWith("anthropic/") || m.includes("claude-") || m.startsWith("google/") || m.includes("gemini-");
 }
 
-function countOpenAIMarkers(body) {
+export function countOpenAIMarkers(body) {
   let n = 0;
   if (Array.isArray(body?.messages)) {
     for (const m of body.messages) {

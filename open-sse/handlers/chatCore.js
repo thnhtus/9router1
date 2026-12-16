@@ -2,8 +2,8 @@ import { detectFormat, getTargetFormat, resolveTransport } from "../services/pro
 import { translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
-import { anchorOpenRouterCache, isOpenRouterCacheModel } from "../translator/formats/openai.js";
+import { normalizeClaudePassthrough } from "../translator/formats/claude.js";
+import { applyPromptCachePolicy } from "../translator/concerns/cacheAnchor.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
@@ -40,7 +40,7 @@ import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
-import { resolveSessionId } from "../utils/sessionManager.js";
+import { resolveSessionId, resolveCacheSessionId } from "../utils/sessionManager.js";
 import {
   buildResponseCacheKey,
   SKIP_RESPONSE_CACHE,
@@ -58,7 +58,7 @@ import {
 } from "../services/responseCache.js";
 import { canonicalizeUsage } from "../utils/usageTracking.js";
 import { getPricingForModel, calculateCostFromTokens } from "../providers/pricing.js";
-import { getResponseCachePolicy } from "../config/responseCacheConfig.js";
+import { getResponseCachePolicy, resolvePromptCachePolicy } from "../config/responseCacheConfig.js";
 import { SMART_SIGNAL } from "../services/systemoneRouter.js";
 
 const CAVEMAN_LOCK_KEY = "__9routerCavemanSessionLocks";
@@ -483,23 +483,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Pin cache breakpoints to the final body — every saver above can reshape
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
-  const activeCachePolicy = getResponseCachePolicy();
-  if (activeCachePolicy.autoPromptCache !== false) {
-    if (finalFormat === FORMATS.CLAUDE) {
-      anchorClaudeCache(translatedBody);
-    } else if (provider === "openrouter" && isOpenRouterCacheModel(upstreamModel || model)) {
-      anchorOpenRouterCache(translatedBody);
-    }
-
-    // Inject stable prompt_cache_key for OpenAI / Codex / Responses upstreams when absent
-    if (
-      sessionSeed &&
-      !translatedBody.prompt_cache_key &&
-      (provider === "openai" || provider === "codex" || finalFormat === FORMATS.OPENAI_RESPONSES)
-    ) {
-      translatedBody.prompt_cache_key = sessionSeed;
-    }
-  }
+  // One policy call for every provider: the capability record (registry `cache`
+  // block) decides between anchoring, passthrough and stripping. Precedence is
+  // per-provider override > global autoPromptCache > default.
+  const promptCachePolicy = resolvePromptCachePolicy({ provider });
+  applyPromptCachePolicy(translatedBody, {
+    provider,
+    model: upstreamModel || model,
+    format: finalFormat,
+    sessionSeed,
+    policy: promptCachePolicy,
+  });
 
   const executor = getExecutor(provider);
   trackPendingRequest(model, provider, connectionId, true);
@@ -531,7 +525,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       log?.debug?.("RESPONSE_CACHE", `bypass reason=${cacheBypass.reason} provider=${provider} model=${model}`);
     }
   }
-  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint });
+  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint, sessionId: resolveCacheSessionId({ headers: clientRawRequest?.headers, body, scope: provider }) });
   const cacheTenantId = resolveCacheIdentity(credentials) || "anon";
   const cachePromptText = effectiveCachePolicy.semanticEnabled ? extractPromptText(cacheBody) : "";
   const cacheSystemHash = effectiveCachePolicy.semanticEnabled ? extractSystemHash(cacheBody) : "";

@@ -78,6 +78,10 @@ vi.mock("../../open-sse/rtk/headroom.js", () => ({
 
 vi.mock("../../open-sse/providers/capabilities.js", () => ({
   getCapabilitiesForModel: vi.fn(() => ({})),
+  getCacheCapability: vi.fn(() => ({
+    support: "unknown", mode: "passthrough", marker: "none",
+    markerLimit: null, markerTargets: [], ttl: null, usage: null,
+  })),
 }));
 
 vi.mock("../../open-sse/translator/concerns/modality.js", () => ({

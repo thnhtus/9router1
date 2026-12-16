@@ -7,8 +7,41 @@ import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { getProviderAlias } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
+// ── PromptCacheBadge ──────────────────────────────────────────
+// Labels are English keys translated by the i18n runtime (public/i18n/literals).
+const PROMPT_CACHE_LABELS = {
+  auto: "Caching · auto",
+  passthrough: "Caching · on request",
+  no: "No caching",
+  unknown: "Unknown",
+};
+
+export function PromptCacheBadge({ promptCache }) {
+  const { support, mode } = promptCache || {};
+  const label = support === "no" ? PROMPT_CACHE_LABELS.no
+    : support === "yes" ? (mode === "passthrough" ? PROMPT_CACHE_LABELS.passthrough : PROMPT_CACHE_LABELS.auto)
+      : PROMPT_CACHE_LABELS.unknown;
+  const tone = support === "yes"
+    ? "bg-green-500/10 text-green-600 border-green-500/30"
+    : support === "no"
+      ? "bg-sidebar text-muted-foreground border-border"
+      : "bg-amber-500/10 text-amber-600 border-amber-500/30";
+  return (
+    <span className={`text-[10px] px-1.5 py-0.5 rounded border ${tone}`} title={label}>
+      {label}
+    </span>
+  );
+}
+
+PromptCacheBadge.propTypes = {
+  promptCache: PropTypes.shape({
+    support: PropTypes.string,
+    mode: PropTypes.string,
+  }),
+};
+
 // ── ModelRow ───────────────────────────────────────────────────
-export function ModelRow({ model, fullModel, copied, onCopy, testStatus, isCustom, isFree, onDeleteAlias, onTest, isTesting }) {
+export function ModelRow({ model, fullModel, copied, onCopy, testStatus, isCustom, isFree, onDeleteAlias, onTest, isTesting, caps }) {
   const borderColor = testStatus === "ok" ? "border-green-500/40" : testStatus === "error" ? "border-red-500/40" : "border-border";
   const iconColor = testStatus === "ok" ? "#22c55e" : testStatus === "error" ? "#ef4444" : undefined;
 
@@ -21,6 +54,9 @@ export function ModelRow({ model, fullModel, copied, onCopy, testStatus, isCusto
         <div className="flex flex-col gap-1">
           <code className="text-xs text-muted-foreground font-mono bg-sidebar px-1.5 py-0.5 rounded">{fullModel}</code>
           {model.name && <span className="text-[10px] text-muted-foreground/70 italic pl-1">{model.name}</span>}
+          {(model.promptCache || caps?.promptCache) && (
+            <PromptCacheBadge promptCache={model.promptCache || caps.promptCache} />
+          )}
         </div>
         {onTest && (
           <div className="relative group/btn">

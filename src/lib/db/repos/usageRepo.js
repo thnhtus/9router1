@@ -151,21 +151,33 @@ async function ensureRingInitialized() {
 }
 
 async function calculateCost(provider, model, tokens) {
-  if (!tokens || !provider || !model) return 0;
+  if (!tokens || !provider || !model) return { cost: 0, costKnown: false };
   try {
     const { getPricingForModel } = await import("./pricingRepo.js");
     const pricing = await getPricingForModel(provider, model);
-    if (!pricing) return 0;
+    // No pricing entry means "unknown", not "free" (ZERO_PRICING is a known $0).
+    if (!pricing) return { cost: 0, costKnown: false };
 
     // Delegate the actual math to the single source of truth (avoids the two
     // copies drifting apart — see open-sse/providers/pricing.js for the
     // cache-inclusive prompt_tokens convention this assumes).
     const { calculateCostFromTokens } = await import("open-sse/providers/pricing.js");
-    return calculateCostFromTokens(tokens, pricing);
+    return { cost: calculateCostFromTokens(tokens, pricing), costKnown: true };
   } catch (e) {
     console.error("Error calculating cost:", e);
-    return 0;
+    return { cost: 0, costKnown: false };
   }
+}
+
+// A successful usage row: status absent, or neither a failure, an error, nor a
+// pending placeholder. Mirrors the predicate used by getConnectionLastSuccessAt /
+// the daily stats queries so every usage aggregate counts the same rows.
+const SUCCESS_ROW_SQL = `(status IS NULL OR (UPPER(status) NOT LIKE '%FAIL%' AND UPPER(status) NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%PENDING%'))`;
+
+function usageMetaJson(entry) {
+  const meta = { ...(entry.agent ? { agent: entry.agent } : {}) };
+  if (typeof entry.costKnown === "boolean") meta.costKnown = entry.costKnown;
+  return stringifyJson(meta);
 }
 
 export function trackPendingRequest(model, provider, connectionId, started, error = false) {
@@ -300,7 +312,7 @@ async function saveRequestUsagePg(entry, promptTokens, completionTokens, tokens)
       entry.timestamp, entry.provider || null, entry.model || null,
       getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
       promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-      stringifyJson(tokens), stringifyJson(entry.agent ? { agent: entry.agent } : {}),
+      stringifyJson(tokens), usageMetaJson(entry),
     ]
   );
   if (!ins) return null;
@@ -333,7 +345,9 @@ export async function saveRequestUsage(entry) {
     if (!entry.timestamp) entry.timestamp = new Date().toISOString();
     if (!entry.combo) entry.combo = getCurrentCombo();
     entry.agent = getAgentTag();
-    entry.cost = await calculateCost(entry.provider, entry.model, entry.tokens);
+    const costResult = await calculateCost(entry.provider, entry.model, entry.tokens);
+    entry.cost = costResult.cost;
+    entry.costKnown = costResult.costKnown;
     recordComboCost(entry.cost, entry.tokens);
 
     const tokens = entry.tokens || {};
@@ -385,7 +399,7 @@ export async function saveRequestUsage(entry) {
           entry.timestamp, entry.provider || null, entry.model || null,
           getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), stringifyJson(entry.agent ? { agent: entry.agent } : {}),
+          stringifyJson(tokens), usageMetaJson(entry),
         ]
       );
 
@@ -423,21 +437,28 @@ export async function saveRequestUsage(entry) {
  * @returns {Promise<{tokens: number, cost: number, requests: number}>}
  */
 export async function readConnectionUsage(connectionId, since) {
-  if (!connectionId) return { tokens: 0, cost: 0, requests: 0 };
+  if (!connectionId) return { tokens: 0, cost: 0, requests: 0, costKnown: false };
+  const successExpr = `CASE WHEN ${SUCCESS_ROW_SQL} THEN 1 ELSE 0 END`;
+  const knownExpr = `CASE WHEN ${SUCCESS_ROW_SQL} AND (cost > 0 OR COALESCE(meta, '') LIKE '%"costKnown":true%') THEN 1 ELSE 0 END`;
+  const pgSuccess = `CASE WHEN ("status" IS NULL OR (UPPER("status") NOT LIKE '%FAIL%' AND UPPER("status") NOT LIKE '%ERROR%' AND UPPER("status") NOT LIKE '%PENDING%')) THEN 1 ELSE 0 END`;
+  const pgKnown = `CASE WHEN ("status" IS NULL OR (UPPER("status") NOT LIKE '%FAIL%' AND UPPER("status") NOT LIKE '%ERROR%' AND UPPER("status") NOT LIKE '%PENDING%')) AND (cost > 0 OR COALESCE("meta"::text, '') LIKE '%"costKnown":true%') THEN 1 ELSE 0 END`;
   if (isPostgresEnabled()) {
     try {
       const res = await pgQuery(
-        `SELECT COUNT(*)::int AS requests,
-                COALESCE(SUM("promptTokens"), 0) + COALESCE(SUM("completionTokens"), 0) AS tokens,
-                COALESCE(SUM(cost), 0) AS cost
+        `SELECT COALESCE(SUM(${pgSuccess}), 0)::int AS requests,
+                COALESCE(SUM(CASE WHEN ("status" IS NULL OR (UPPER("status") NOT LIKE '%FAIL%' AND UPPER("status") NOT LIKE '%ERROR%' AND UPPER("status") NOT LIKE '%PENDING%')) THEN COALESCE("promptTokens", 0) + COALESCE("completionTokens", 0) ELSE 0 END), 0) AS tokens,
+                COALESCE(SUM(CASE WHEN ("status" IS NULL OR (UPPER("status") NOT LIKE '%FAIL%' AND UPPER("status") NOT LIKE '%ERROR%' AND UPPER("status") NOT LIKE '%PENDING%')) THEN cost ELSE 0 END), 0) AS cost,
+                COALESCE(SUM(${pgKnown}), 0)::int AS known_rows
            FROM "usageHistory" WHERE "connectionId" = $1 AND timestamp >= $2::timestamptz`,
         [connectionId, since]
       );
       if (res?.rows?.[0]) {
+        const requests = Number(res.rows[0].requests || 0);
         return {
-          requests: Number(res.rows[0].requests || 0),
+          requests,
           tokens: Number(res.rows[0].tokens || 0),
           cost: Number(res.rows[0].cost || 0),
+          costKnown: requests > 0 && Number(res.rows[0].known_rows || 0) > 0,
         };
       }
     } catch {
@@ -446,17 +467,20 @@ export async function readConnectionUsage(connectionId, since) {
   }
   const db = await getAdapter();
   const row = db.get(
-    `SELECT COUNT(*) AS requests,
-            COALESCE(SUM(promptTokens), 0) + COALESCE(SUM(completionTokens), 0) AS tokens,
-            COALESCE(SUM(cost), 0) AS cost
+    `SELECT COALESCE(SUM(${successExpr}), 0) AS requests,
+            COALESCE(SUM(CASE WHEN ${SUCCESS_ROW_SQL} THEN COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0) ELSE 0 END), 0) AS tokens,
+            COALESCE(SUM(CASE WHEN ${SUCCESS_ROW_SQL} THEN cost ELSE 0 END), 0) AS cost,
+            COALESCE(SUM(${knownExpr}), 0) AS known_rows
        FROM usageHistory
       WHERE connectionId = ? AND timestamp >= ?`,
     [connectionId, since],
   );
+  const requests = Number(row?.requests || 0);
   return {
-    requests: Number(row?.requests || 0),
+    requests,
     tokens: Number(row?.tokens || 0),
     cost: Number(row?.cost || 0),
+    costKnown: requests > 0 && Number(row?.known_rows || 0) > 0,
   };
 }
 

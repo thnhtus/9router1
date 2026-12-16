@@ -15,6 +15,14 @@ export default {
     },
   },
   category: "freeTier",
+  // Claude/Gemini models accept Anthropic-style cache_control (max 4); other
+  // models ignore it. Usage fields vary by upstream model.
+  cache: {
+    support: "yes", mode: "auto", marker: "anthropic-ephemeral", markerLimit: 4,
+    markerTargets: ["system", "tools", "messages"], ttl: "ephemeral",
+    usage: { cached: ["prompt_tokens_details.cached_tokens", "cache_read_input_tokens"], creation: ["cache_creation_input_tokens"], inputInclusive: true },
+    models: {},
+  },
   authType: "apikey",
   authModes: ["apikey"],
   transport: {

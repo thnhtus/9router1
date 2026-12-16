@@ -13,6 +13,13 @@ export default {
     },
   },
   category: "apikey",
+  // Automatic prefix caching; prompt_cache_key is an optional routing hint.
+  // https://inference-docs.cerebras.ai/capabilities/prompt-caching
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   transport: {
     baseUrl: "https://api.cerebras.ai/v1/chat/completions",
     validateUrl: "https://api.cerebras.ai/v1/models",

@@ -112,6 +112,18 @@ describe("Gói A: Prompt Cache Stability & Provider Extensions", () => {
     expect(body.messages[2].content[0].cache_control).toEqual({ type: "ephemeral" });
   });
 
+  it("reads AI SDK cachedInputTokens and DeepSeek prompt_cache_hit_tokens for commandcode", () => {
+    const aiSdk = toOpenAIUsage({
+      inputTokens: 40000, outputTokens: 200, totalTokens: 40200, cachedInputTokens: 30000,
+    }, "commandcode");
+    expect(aiSdk.prompt_tokens_details.cached_tokens).toBe(30000);
+
+    const deepseek = toOpenAIUsage({
+      inputTokens: 81800, outputTokens: 511, totalTokens: 82311, prompt_cache_hit_tokens: 60000,
+    }, "commandcode");
+    expect(deepseek.prompt_tokens_details.cached_tokens).toBe(60000);
+  });
+
   it("extracts cachedTokens and cacheCreationTokens for commandcode", () => {
     const u = toOpenAIUsage({
       inputTokens: 1200,

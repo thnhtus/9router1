@@ -13,6 +13,14 @@ export default {
     },
   },
   category: "apikey",
+  // Prompt caching on by default; prompt_cache_key gives session affinity and
+  // cached_tokens is reported under prompt_tokens_details.
+  // https://docs.fireworks.ai/guides/prompt-caching
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["prompt_tokens_details.cached_tokens", "cached_tokens"], creation: [], inputInclusive: true },
+  },
   authType: "apikey",
   transport: {
     baseUrl: "https://api.fireworks.ai/inference/v1/chat/completions",

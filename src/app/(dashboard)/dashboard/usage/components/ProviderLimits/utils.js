@@ -849,6 +849,7 @@ export function parseQuotaData(provider, data) {
         if (data.quotas) {
           Object.entries(data.quotas).forEach(([name, quota]) => {
             normalizedQuotas.push({
+              key: name,
               name: quota.label || quota.name || name,
               used: quota.used ?? 0,
               total: quota.total ?? null,
@@ -904,4 +905,45 @@ export function parseQuotaData(provider, data) {
   }
 
   return normalizedQuotas;
+}
+
+/**
+ * Merge the used-only buckets from fallback readings into the parsed quota rows,
+ * keeping exactly one row per bucket (dedupe by bucket key, then display name).
+ *
+ * A local-usage envelope already carries its forwarded buckets in `data.quotas`
+ * (parsed above); re-appending them from `data.fallback.readings` used to render
+ * every bucket twice because parsed rows had no `key` to match against.
+ *
+ * @param {Array<object>} parsedQuotas rows from parseQuotaData()
+ * @param {Array<object>} fallbackReadings `data.fallback.readings` (optional)
+ * @returns {Array<object>} merged rows
+ */
+export function mergeFallbackUsageRows(parsedQuotas = [], fallbackReadings = []) {
+  const out = Array.isArray(parsedQuotas) ? [...parsedQuotas] : [];
+  const seenKeys = new Set();
+  const seenNames = new Set();
+  for (const row of out) {
+    if (row?.key) seenKeys.add(row.key);
+    if (row?.name) seenNames.add(row.name);
+  }
+  for (const reading of Array.isArray(fallbackReadings) ? fallbackReadings : []) {
+    if (!reading?.usedOnly) continue;
+    for (const [key, bucket] of Object.entries(reading.quotas || {})) {
+      const name = bucket?.label || key;
+      if (seenKeys.has(key) || seenNames.has(name)) continue;
+      out.push({
+        key,
+        name,
+        used: bucket.used ?? 0,
+        total: null,
+        unit: bucket.unit || null,
+        resetAt: null,
+        usedOnly: true,
+      });
+      seenKeys.add(key);
+      seenNames.add(name);
+    }
+  }
+  return out;
 }

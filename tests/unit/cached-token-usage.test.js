@@ -25,6 +25,27 @@ describe("canonicalizeUsage", () => {
     expect(out.cache_creation_input_tokens).toBe(30);
   });
 
+  it("reads DeepSeek's flat prompt_cache_hit_tokens as cached (prompt is inclusive)", () => {
+    const out = canonicalizeUsage({
+      prompt_tokens: 1000,
+      completion_tokens: 20,
+      prompt_cache_hit_tokens: 800,
+      prompt_cache_miss_tokens: 200,
+    });
+    expect(out.prompt_tokens).toBe(1000);
+    expect(out.cached_tokens).toBe(800);
+    expect(out.cache_creation_input_tokens).toBe(0);
+  });
+
+  it("clamps cache counters to the prompt and keeps the raw upstream values", () => {
+    // A broken upstream reports 250 cached on a 100-token prompt.
+    const out = canonicalizeUsage({ prompt_tokens: 100, completion_tokens: 5, cached_tokens: 250, cache_creation_input_tokens: 30 });
+    expect(out.prompt_tokens).toBe(100);
+    expect(out.cached_tokens).toBe(100);
+    expect(out.cache_creation_input_tokens).toBe(0);
+    expect(out.raw_cache).toEqual({ cached: 250, creation: 30 });
+  });
+
   it("passes through OpenAI inclusive prompt unchanged", () => {
     // OpenAI: prompt_tokens already includes cached_tokens (a subset)
     const out = canonicalizeUsage({
@@ -124,6 +145,15 @@ describe("calculateCostFromTokens (canonical inclusive convention)", () => {
     );
     const expected = (0 * 3 + 80 * 0.3 + 40 * 3.75) / 1_000_000;
     expect(cost).toBeCloseTo(expected, 12);
+  });
+
+  it("charges a cached request less than the identical uncached one, by cached portion × price difference", () => {
+    const cached = calculateCostFromTokens(
+      { prompt_tokens: 330, completion_tokens: 50, cached_tokens: 200 },
+      pricing
+    );
+    const uncached = calculateCostFromTokens({ prompt_tokens: 330, completion_tokens: 50 }, pricing);
+    expect(uncached - cached).toBeCloseTo((200 * (3 - 0.3)) / 1_000_000, 12);
   });
 
   it("matches plain input pricing when no cache present", () => {

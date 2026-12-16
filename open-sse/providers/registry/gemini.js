@@ -16,6 +16,13 @@ export default {
     },
   },
   category: "freeTier",
+  // Implicit caching: no marker needed; cachedContentTokenCount is a subset of
+  // promptTokenCount.
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cachedContentTokenCount"], creation: [], inputInclusive: true },
+  },
   authType: "apikey",
   authModes: ["apikey"],
   mediaPriority: 1,

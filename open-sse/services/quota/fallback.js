@@ -233,17 +233,24 @@ export function usageReading(usage) {
   const tokens = Number(widest.tokens) || 0;
   const requests = Number(widest.requests) || 0;
   const cost = Number(usage.cost) || 0;
+  // Unknown pricing (no pricing table entry) is not the same as a $0 free model.
+  const explicitKnown = typeof usage.costKnown === "boolean"
+    ? usage.costKnown
+    : (typeof widest.costKnown === "boolean" ? widest.costKnown : undefined);
+  const costKnown = explicitKnown ?? cost > 0;
   const parts = [`${tokens.toLocaleString()} tokens`, `${requests.toLocaleString()} requests`];
-  if (cost > 0) parts.push(`$${cost.toFixed(4)}`);
+  if (costKnown && cost > 0) parts.push(`$${cost.toFixed(4)}`);
+  const costSuffix = costKnown ? "" : " (cost unknown: no pricing)";
 
   return {
     origin: READING_ORIGIN.LOCAL_USAGE,
     supported: true,
     quotas: buildUsageQuotas(windows),
     usedOnly: true,
+    costKnown,
     periodStart,
     period,
-    message: `${periodLabel(widest.period)}: ${parts.join(", ")} — no provider allowance is readable`,
+    message: `${periodLabel(widest.period)} (UTC, resets 00:00 UTC): ${parts.join(", ")}${costSuffix} — no provider allowance is readable`,
   };
 }
 
@@ -268,7 +275,7 @@ function buildUsageQuotas(windows) {
       const value = Number(w[counter]) || 0;
       if (value <= 0) continue;
       const bucket = makeBucket({
-        label: `${periodLabel(w.period)} ${counter} forwarded`,
+        label: `${periodLabel(w.period)} (UTC) ${counter} forwarded`,
         used: value,
         total: null,
       });
@@ -301,6 +308,8 @@ export function budgetReading(declared, usage) {
   const cost = Number(declared.cost) || 0;
   if (tokens <= 0 && cost <= 0) return null;
   if (!usage || !usage.periodStart) return null;
+  // Absent flag (legacy callers/tests) keeps the old behaviour; false means unknown.
+  const costKnown = usage.costKnown !== false;
 
   const quotas = {};
   if (tokens > 0) {
@@ -312,7 +321,7 @@ export function budgetReading(declared, usage) {
     });
     quotas.budget_tokens.unit = "tokens";
   }
-  if (cost > 0) {
+  if (cost > 0 && costKnown) {
     quotas.budget_cost = makeBucket({
       label: `Declared ${declared.period || "monthly"} cost budget`,
       used: Number(usage.cost) || 0,
@@ -332,17 +341,21 @@ export function budgetReading(declared, usage) {
     resetAt: usage.resetsAt || null,
     periodStart: usage.periodStart,
     period: declared.period || "monthly",
-    message: `Declared locally: ${describeBudget(declared, usage)}`,
+    message: `Declared locally: ${describeBudget(declared, usage, costKnown)}`,
   };
 }
 
-function describeBudget(declared, usage) {
+function describeBudget(declared, usage, costKnown = true) {
   const parts = [];
   if (Number(declared.tokens) > 0) {
     parts.push(`${Math.round(Number(usage.tokens) || 0)}/${declared.tokens} tokens`);
   }
   if (Number(declared.cost) > 0) {
-    parts.push(`$${(Number(usage.cost) || 0).toFixed(4)}/$${declared.cost}`);
+    if (costKnown) {
+      parts.push(`$${(Number(usage.cost) || 0).toFixed(4)}/$${declared.cost}`);
+    } else {
+      parts.push("cost unknown (no pricing for this provider)");
+    }
   }
   return `${parts.join(", ")} per ${declared.period || "monthly"}`;
 }
@@ -436,6 +449,7 @@ export function readingEnvelope(reading, meta = {}) {
     quotas: reading.quotas || {},
     message: reading.message || null,
     ...(reading.usedOnly ? { usedOnly: true } : {}),
+    ...(typeof reading.costKnown === "boolean" ? { costKnown: reading.costKnown } : {}),
     ...(reading.errorCode ? { errorCode: reading.errorCode } : {}),
   };
 }

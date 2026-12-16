@@ -21,6 +21,14 @@ export default {
     },
   },
   category: "oauth",
+  // Automatic prefix caching; cached_tokens is a subset of prompt_tokens. Cache
+  // writes are only billed on kimi-k3/k3.1-pro models.
+  // https://platform.moonshot.ai/docs/guide/use-context-caching-feature-of-kimi-api
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   authModes: ["oauth", "apikey"],
   hasOAuth: true,
   transport: {

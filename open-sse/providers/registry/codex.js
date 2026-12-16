@@ -26,6 +26,12 @@ export default {
     },
   },
   category: "oauth",
+  // Responses API: same automatic prompt caching + prompt_cache_key as openai.
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "input_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   thinkingConfig: {
     options: [
       "auto",

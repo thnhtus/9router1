@@ -93,6 +93,19 @@ export async function PATCH(request) {
       patch.responseCacheL2Backend = b;
     }
 
+    if (body?.promptCacheProviderOverrides !== undefined) {
+      const v = body.promptCacheProviderOverrides;
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        return NextResponse.json({ error: "promptCacheProviderOverrides must be an object of providerId → boolean" }, { status: 400 });
+      }
+      for (const [providerId, val] of Object.entries(v)) {
+        if (typeof val !== "boolean") {
+          return NextResponse.json({ error: `promptCacheProviderOverrides.${providerId} must be true or false` }, { status: 400 });
+        }
+      }
+      patch.responseCachePromptCacheOverrides = v;
+    }
+
     if (body?.redisUrl !== undefined) {
       patch.responseCacheRedisUrl = String(body.redisUrl || "").trim();
     }

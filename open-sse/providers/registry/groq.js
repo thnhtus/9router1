@@ -14,6 +14,14 @@ export default {
     },
   },
   category: "apikey",
+  // Prompt caching is automatic (no marker) on the gpt-oss models; cached tokens
+  // are a subset of prompt_tokens and do not count toward rate limits.
+  // https://console.groq.com/docs/prompt-caching
+  cache: {
+    support: "yes", mode: "auto", marker: "cache-key", markerLimit: null,
+    markerTargets: [], ttl: null,
+    usage: { cached: ["cached_tokens", "prompt_tokens_details.cached_tokens"], creation: [], inputInclusive: true },
+  },
   transport: {
     baseUrl: "https://api.groq.com/openai/v1/chat/completions",
     validateUrl: "https://api.groq.com/openai/v1/models",

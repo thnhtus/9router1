@@ -1,6 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { makeKv } from "../helpers/kvStore.js";
+import { removeDisabledModelsFromCombos } from "./disabledModelsRepo.js";
 
 const aliasKv = makeKv("modelAliases");
 const customKv = makeKv("customModels");
@@ -52,6 +53,13 @@ export async function addCustomModel({ providerAlias, id, type = "llm", name, ca
 
 export async function deleteCustomModel({ providerAlias, id, type = "llm" }) {
   await customKv.remove(customKey(providerAlias, id, type));
+  // Removing a model from a provider also removes it from every combo that references it.
+  if (type === "llm" && providerAlias && id) {
+    const db = await getAdapter();
+    db.transaction(() => {
+      removeDisabledModelsFromCombos(db, providerAlias, [id]);
+    });
+  }
 }
 
 // mitmAlias: key=toolName, value=mappings object

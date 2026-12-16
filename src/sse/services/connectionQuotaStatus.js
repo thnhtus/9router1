@@ -100,10 +100,15 @@ export async function collectFallbackReadings(connection, options = {}) {
     const reading = budgetReading(budgetState?.budget, budgetState?.usage);
     if (reading) {
       readings.push(reading);
-    } else if (!hasDeclaredBudget(connection)) {
+    } else {
+      // No budget reading (no declared budget, or a cost-only budget whose cost is
+      // unknown) -> show the forwarded totals. costKnown rides along so an unpriced
+      // provider never renders as "$0".
+      const monthly = windows.find((w) => w && w.period === "monthly");
       const usedOnly = usageReading({
         windows,
-        cost: windows.find((w) => w.period === "monthly")?.cost || 0,
+        cost: monthly?.cost || 0,
+        costKnown: monthly?.costKnown,
       });
       if (usedOnly) readings.push(usedOnly);
     }
@@ -112,11 +117,6 @@ export async function collectFallbackReadings(connection, options = {}) {
   }
 
   return readings.map((r) => ({ ...r, originSource: normalizeOrigin(r.origin) }));
-}
-
-function hasDeclaredBudget(connection) {
-  const declared = connection?.providerSpecificData?.budget;
-  return Boolean(declared && ((Number(declared.tokens) || 0) > 0 || (Number(declared.cost) || 0) > 0));
 }
 
 /** Monthly forwarded totals for a connection, reusing the budget cache seam. */

@@ -1,6 +1,7 @@
 # v0.5.112 (2026-10-28)
 
 ## Features
+- **Prompt Cache**: make prompt caching provider-aware instead of a hardcoded Claude/OpenRouter chain. Registry entries declare a `cache` capability (support, marker style, marker limit, usage field names); one policy (`applyPromptCachePolicy`) anchors, passes through or strips markers per provider, preserving client markers first; per-provider overrides win over the global Auto Prompt Cache toggle; `/v1/models/info` exposes `promptCache` and the models card shows it; cache usage is normalised through a generic capability-driven extractor with clamping.
 - **MiniMax Code**: add lease auth mode that rides the desktop app's sign-in through a named-pipe/unix-socket broker (length-prefixed JSON protocol, broker-owned token refresh — no refresh token held locally since MiniMax tokens are single-use), with a dashboard lease button and usage attribution
 - **Nace Drex**: add the `nace` provider to the System One lane with `drex`, `drex-v2.0` and `drex-max`
 - **CommandCode**: align request headers with the official CLI 1.88.0 through a shared `commandCodeHeaders` service
