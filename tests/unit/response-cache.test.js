@@ -363,6 +363,38 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
     expect(sseResp).toContain("event: response.completed");
   });
 
+  it("keeps cache counters in the stored usage so replayed hits report the real prompt split", () => {
+    recordCachedResponse("usage-k", {
+      body: okBody,
+      status: 200,
+      usage: {
+        prompt_tokens: 1200,
+        completion_tokens: 80,
+        cached_tokens: 900,
+        cache_creation_input_tokens: 100,
+      },
+    });
+    const hit = getCachedResponse("usage-k");
+    expect(hit.usage).toEqual({
+      prompt_tokens: 1200,
+      completion_tokens: 80,
+      cached_tokens: 900,
+      cache_creation_input_tokens: 100,
+    });
+
+    // Nested-only shape (buildUsage output) is normalized to the flat keys too.
+    recordCachedResponse("usage-k2", {
+      body: okBody,
+      status: 200,
+      usage: { prompt_tokens: 600, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 512 } },
+    });
+    expect(getCachedResponse("usage-k2").usage).toEqual({ prompt_tokens: 600, completion_tokens: 20, cached_tokens: 512 });
+
+    // Zero cache counters stay omitted instead of being written as 0.
+    recordCachedResponse("usage-k3", { body: okBody, status: 200, usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    expect(getCachedResponse("usage-k3").usage).toEqual({ prompt_tokens: 10, completion_tokens: 5 });
+  });
+
   it("coalesces concurrent misses via runWithSingleflight and tracks savings telemetry", async () => {
     let calls = 0;
     const leaderFn = async () => {

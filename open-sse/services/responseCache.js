@@ -698,10 +698,18 @@ export function recordCachedResponse(key, { body, status = 200, headers = {}, us
       const lk = String(hk).toLowerCase();
       if (lk === "content-type") safeHeaders[hk] = hv;
     }
+    // Keep the cache counters: a replayed hit must report the same prompt split
+    // (cached vs fresh) as the original response, or cost/savings stats drift.
     const cleanUsage = usage && typeof usage === "object"
       ? {
           prompt_tokens: Number(usage.prompt_tokens ?? usage.input_tokens) || 0,
           completion_tokens: Number(usage.completion_tokens ?? usage.output_tokens) || 0,
+          ...(Number(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens) > 0
+            ? { cached_tokens: Number(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens) }
+            : {}),
+          ...(Number(usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) > 0
+            ? { cache_creation_input_tokens: Number(usage.cache_creation_input_tokens ?? usage.prompt_tokens_details?.cache_creation_tokens) }
+            : {}),
         }
       : null;
     const finalPromptText = typeof promptText === "string" ? promptText.slice(0, 8000) : "";

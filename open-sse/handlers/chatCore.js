@@ -554,7 +554,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         saveRequestDetail(buildRequestDetail({
           provider, model, connectionId,
           latency: { ttft: 0, total: Date.now() - requestStartTime },
-          tokens: { prompt_tokens: 0, completion_tokens: 0 },
+          // The replayed response already carries the original usage: record it
+          // instead of {0,0} so request details don't lose the cache split.
+          tokens: cached.usage || { prompt_tokens: 0, completion_tokens: 0 },
           request: extractRequestConfig(body, stream),
           providerRequest: translatedBody || null,
           response: {
