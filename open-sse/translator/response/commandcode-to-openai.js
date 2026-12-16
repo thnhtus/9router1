@@ -36,6 +36,7 @@ function ensureState(state, model) {
     state.openText = false;
     state.finishReason = null;
     state.usage = null;
+    state.textEmitted = false;
   }
 }
 
@@ -84,6 +85,7 @@ export function commandCodeToOpenAIResponse(chunk, state) {
       const delta = state.chunkIndex === 0 ? { role: ROLE.ASSISTANT, content: text } : { content: text };
       state.chunkIndex++;
       state.openText = true;
+      state.textEmitted = true;
       out.push(makeChunk(state, delta));
       break;
     }
@@ -156,7 +158,15 @@ export function commandCodeToOpenAIResponse(chunk, state) {
       break;
     }
     case "finish": {
-      const finishReason = state.finishReason || mapFinishReason(event.finishReason || "stop");
+      let finishReason = state.finishReason || mapFinishReason(event.finishReason || "stop");
+      // CommandCode's free models intermittently end a turn with content-filter after
+      // reasoning only (no text, no tool call) because max_tokens ran out inside the
+      // reasoning budget. That is a truncated turn, not a blocked one: reporting it as
+      // content_filter makes clients abort the whole run (pi: "Provider finish_reason:
+      // content_filter") when the honest answer is "retry / raise the budget".
+      if (finishReason === OPENAI_FINISH.CONTENT_FILTER && !state.textEmitted && state.toolIndex === 0) {
+        finishReason = OPENAI_FINISH.LENGTH;
+      }
       const finalChunk = makeChunk(state, {}, finishReason);
       const totalUsage = event.totalUsage || state.usage;
       const usage = toOpenAIUsage(totalUsage, "commandcode");
