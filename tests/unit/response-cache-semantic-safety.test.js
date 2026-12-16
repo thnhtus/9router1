@@ -225,6 +225,7 @@ describe("Semantic cache safety & accuracy (019)", () => {
     };
     const missHit = await getCachedResponseAsync("key-l2-miss", {
       sourceFormat: "openai",
+      model: "gpt-4o",
       body: diffSysBody,
       systemHash: extractSystemHash(diffSysBody),
     });
@@ -239,6 +240,7 @@ describe("Semantic cache safety & accuracy (019)", () => {
     };
     const goodHit = await getCachedResponseAsync("key-l2-good", {
       sourceFormat: "openai",
+      model: "gpt-4o",
       body: sameSysBody,
       systemHash: extractSystemHash(sameSysBody),
     });
@@ -250,5 +252,123 @@ describe("Semantic cache safety & accuracy (019)", () => {
     if (prevDataDir === undefined) delete process.env.DATA_DIR;
     else process.env.DATA_DIR = prevDataDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("never serves a semantic hit across models, tenants, or an empty systemHash", async () => {
+    setResponseCacheOverride({
+      enabled: true,
+      l2Enabled: false,
+      semanticEnabled: true,
+      semanticThreshold: 0.5,
+      cacheScope: "global",
+    });
+
+    const seedBody = {
+      messages: [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: "Explain database connection pooling in Node.js" },
+      ],
+    };
+    recordCachedResponse("key-model-x", {
+      body: { choices: [{ message: { role: "assistant", content: "pooled" } }] },
+      sourceFormat: "openai",
+      provider: "openai",
+      model: "gpt-4o",
+      tenantId: "tenant-A",
+      promptText: extractPromptText(seedBody),
+      systemHash: extractSystemHash(seedBody),
+    });
+
+    const query = (overrides = {}) => ({
+      sourceFormat: "openai",
+      provider: "openai",
+      model: "gpt-4o",
+      tenantId: "tenant-A",
+      body: seedBody,
+      systemHash: extractSystemHash(seedBody),
+      ...overrides,
+    });
+
+    // Same everything -> hit (control).
+    expect(await getCachedResponseAsync("q-same", query())).not.toBeNull();
+    // Different model -> miss, even under global scope.
+    expect(await getCachedResponseAsync("q-model", query({ model: "claude-sonnet" }))).toBeNull();
+    // Different tenant -> miss.
+    expect(await getCachedResponseAsync("q-tenant", query({ tenantId: "tenant-B" }))).toBeNull();
+    // Empty systemHash on the query -> miss.
+    expect(await getCachedResponseAsync("q-nosys", query({ systemHash: "" }))).toBeNull();
+  });
+
+  it("never serves a semantic hit from an entry stored without a systemHash", async () => {
+    setResponseCacheOverride({
+      enabled: true,
+      l2Enabled: false,
+      semanticEnabled: true,
+      semanticThreshold: 0.5,
+      cacheScope: "global",
+    });
+
+    const body = {
+      messages: [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: "Summarize the release notes" },
+      ],
+    };
+    recordCachedResponse("key-no-syshash", {
+      body: { choices: [{ message: { role: "assistant", content: "summary" } }] },
+      sourceFormat: "openai",
+      model: "gpt-4o",
+      tenantId: "tenant-A",
+      promptText: extractPromptText(body),
+    });
+
+    const hit = await getCachedResponseAsync("q-no-syshash", {
+      sourceFormat: "openai",
+      model: "gpt-4o",
+      tenantId: "tenant-A",
+      body,
+      systemHash: extractSystemHash(body),
+    });
+    expect(hit).toBeNull();
+  });
+
+  it("passes model/systemHash/tenant filters to the L2 semantic candidate lookup", async () => {
+    const seen = [];
+    installResponseCacheStore({
+      get: async () => null,
+      set: async () => {},
+      listSemanticCandidates: async (opts) => { seen.push(opts); return []; },
+      stats: async () => ({}),
+    });
+    setResponseCacheOverride({
+      enabled: true,
+      l2Enabled: true,
+      semanticEnabled: true,
+      semanticThreshold: 0.85,
+      cacheScope: "global",
+    });
+
+    const body = {
+      messages: [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: "What is a LOD pipeline?" },
+      ],
+    };
+    await getCachedResponseAsync("q-l2-opts", {
+      sourceFormat: "openai",
+      provider: "openai",
+      model: "gpt-4o",
+      tenantId: "tenant-A",
+      body,
+      systemHash: extractSystemHash(body),
+    });
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen[0]).toMatchObject({
+      sourceFormat: "openai",
+      model: "gpt-4o",
+      systemHash: extractSystemHash(body),
+      tenantId: "tenant-A",
+    });
   });
 });

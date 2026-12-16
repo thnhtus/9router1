@@ -3,11 +3,21 @@
  * Runtime overrides live on globalThis so all route bundles share them;
  * env vars remain the fallback when no runtime override is set.
  */
+import { getCacheCapability } from "../providers/capabilities.js";
+import { resolveProviderAlias } from "../services/model.js";
+
 const OVERRIDE_KEY = "__9routerResponseCacheOverride";
 
 const DEFAULT_IGNORE_FIELDS = ["user", "metadata", "prompt_cache_key"];
 const VALID_CACHE_SCOPES = new Set(["per-identity", "per-model", "cross-provider", "global"]);
 const VALID_L2_BACKENDS = new Set(["sqlite", "redis"]);
+
+// Envelope version of the response cache key. The active scope is appended so
+// entries written under one scope can never be served under another.
+export const KEY_ENVELOPE_VERSION = 2;
+export function cacheKeyVersion(scope) {
+  return `${KEY_ENVELOPE_VERSION}:${scope || "per-identity"}`;
+}
 
 function parseCacheScope(v, def = "per-identity") {
   if (typeof v !== "string") return def;

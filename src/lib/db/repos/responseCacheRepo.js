@@ -375,26 +375,25 @@ export async function getTelemetryByPeriod(period = "all") {
   }
 }
 
-export async function listL2SemanticCandidates({ sourceFormat = "", limit = 100 } = {}) {
+export async function listL2SemanticCandidates({ sourceFormat = "", model = "", systemHash = "", tenantId = "", limit = 100 } = {}) {
   try {
     const db = await getAdapter();
     const t = now();
     const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 100)));
-    const rows = sourceFormat
-      ? db.all(
-          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding, systemHash
-           FROM responseCache
-           WHERE expiresAt > ? AND embedding IS NOT NULL AND sourceFormat = ?
-           ORDER BY lastAccessedAt DESC LIMIT ?`,
-          [t, String(sourceFormat), safeLimit]
-        )
-      : db.all(
-          `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding, systemHash
-           FROM responseCache
-           WHERE expiresAt > ? AND embedding IS NOT NULL
-           ORDER BY lastAccessedAt DESC LIMIT ?`,
-          [t, safeLimit]
-        );
+    const clauses = ["expiresAt > ?", "embedding IS NOT NULL"];
+    const params = [t];
+    if (sourceFormat) { clauses.push("sourceFormat = ?"); params.push(String(sourceFormat)); }
+    if (model) { clauses.push("model = ?"); params.push(String(model)); }
+    if (systemHash) { clauses.push("systemHash = ?"); params.push(String(systemHash)); }
+    if (tenantId) { clauses.push("tenantId = ?"); params.push(String(tenantId)); }
+    params.push(safeLimit);
+    const rows = db.all(
+      `SELECT key, tenantId, provider, model, sourceFormat, expiresAt, embedding, systemHash
+       FROM responseCache
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY lastAccessedAt DESC LIMIT ?`,
+      params
+    );
     return (rows || []).map((r) => ({
       key: r.key,
       tenantId: r.tenantId || "anon",

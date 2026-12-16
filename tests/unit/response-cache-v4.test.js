@@ -11,6 +11,7 @@ import {
   clearResponseCacheAsync,
   installResponseCacheStore,
   extractPromptText,
+  extractSystemHash,
   computeTextEmbedding,
 } from "../../open-sse/services/responseCache.js";
 import {
@@ -105,6 +106,7 @@ describe("Response Cache v4 upgrades", () => {
 
     const origBody = {
       model: "gpt-4o",
+      system: "You are a helpful assistant.",
       messages: [{ role: "user", content: "Explain how response cache works in 9Router proxy" }],
     };
     const origKey = buildResponseCacheKey({ provider: "openai", model: "gpt-4o", sourceFormat: "openai", body: origBody });
@@ -115,21 +117,24 @@ describe("Response Cache v4 upgrades", () => {
       model: "gpt-4o",
       sourceFormat: "openai",
       promptText,
+      systemHash: extractSystemHash(origBody),
       embedding: computeTextEmbedding(promptText),
     });
 
     const similarBody = {
       model: "claude-sonnet-4-6",
+      system: "You are a helpful assistant.",
       messages: [{ role: "user", content: "Please explain how response cache works in 9Router proxy?" }],
     };
-    const similarKey = buildResponseCacheKey({ provider: "anthropic", model: "claude-sonnet-4-6", sourceFormat: "openai", body: similarBody });
+    const similarKey = buildResponseCacheKey({ provider: "anthropic", model: "gpt-4o", sourceFormat: "openai", body: similarBody });
     expect(similarKey).not.toBe(origKey);
 
     const hit = await getCachedResponseAsync(similarKey, {
       provider: "anthropic",
-      model: "claude-sonnet-4-6",
+      model: "gpt-4o",
       sourceFormat: "openai",
       body: similarBody,
+      systemHash: extractSystemHash(similarBody),
     });
     expect(hit).not.toBeNull();
     expect(hit.layer).toBe("semantic");
@@ -139,11 +144,51 @@ describe("Response Cache v4 upgrades", () => {
     const creativeBody = { ...similarBody, temperature: 0.9 };
     const miss = await getCachedResponseAsync(similarKey, {
       provider: "anthropic",
-      model: "claude-sonnet-4-6",
+      model: "gpt-4o",
       sourceFormat: "openai",
       body: creativeBody,
+      systemHash: extractSystemHash(creativeBody),
     });
     expect(miss).toBeNull();
+  });
+
+  it("does not serve a semantic hit to a different model in global scope", async () => {
+    setResponseCacheOverride({
+      semanticEnabled: true,
+      semanticThreshold: 0.7,
+      cacheScope: "global",
+    });
+
+    const origBody = {
+      model: "gpt-4o",
+      system: "You are a helpful assistant.",
+      messages: [{ role: "user", content: "Explain how response cache works in 9Router proxy" }],
+    };
+    const origKey = buildResponseCacheKey({ provider: "openai", model: "gpt-4o", sourceFormat: "openai", body: origBody });
+    const promptText = extractPromptText(origBody);
+    recordCachedResponse(origKey, {
+      body: { id: "sem-2", choices: [{ message: { role: "assistant", content: "Semantic cached reply" } }] },
+      provider: "openai",
+      model: "gpt-4o",
+      sourceFormat: "openai",
+      promptText,
+      systemHash: extractSystemHash(origBody),
+      embedding: computeTextEmbedding(promptText),
+    });
+
+    const otherModelBody = {
+      model: "claude-sonnet-4-6",
+      system: "You are a helpful assistant.",
+      messages: [{ role: "user", content: "Please explain how response cache works in 9Router proxy?" }],
+    };
+    const hit = await getCachedResponseAsync("key-other-model", {
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      sourceFormat: "openai",
+      body: otherModelBody,
+      systemHash: extractSystemHash(otherModelBody),
+    });
+    expect(hit).toBeNull();
   });
 
   it("fails open cleanly in Redis L2 store adapter when Redis is unreachable", async () => {

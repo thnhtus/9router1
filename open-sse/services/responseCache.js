@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { getResponseCachePolicy } from "../config/responseCacheConfig.js";
+import { getResponseCachePolicy, cacheKeyVersion } from "../config/responseCacheConfig.js";
 import { FORMATS } from "../translator/formats.js";
 
 const STATE_KEY = "__9routerResponseCacheState";
@@ -300,7 +300,22 @@ export function resolveCacheIdentity(credentials) {
   return "anon";
 }
 
-export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body, endpoint = "" }) {
+function buildKeyEnvelope({ scope, provider, model, sourceFormat, identity, body, sessionId, ignoreFields, maskPatterns }) {
+  const isCrossProvider = scope === "cross-provider" || scope === "global";
+  const isGlobal = scope === "global";
+  const envelope = {
+    v: cacheKeyVersion(scope),
+    provider: isCrossProvider ? "" : (provider || ""),
+    model: isGlobal ? "" : (model || ""),
+    sourceFormat: sourceFormat || "",
+    identity,
+    body: normalizeBody(body, ignoreFields, { stripModel: isGlobal, maskPatterns }),
+  };
+  if (sessionId) envelope.session = String(sessionId);
+  return envelope;
+}
+
+export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body, endpoint = "", sessionId = "" }) {
   try {
     const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
     if (!policy.enabled) return null;
@@ -308,16 +323,17 @@ export function buildResponseCacheKey({ provider, model, sourceFormat, credentia
     const isSharedIdentity = scope === "per-model" || scope === "cross-provider" || scope === "global";
     const identity = isSharedIdentity ? "shared" : resolveCacheIdentity(credentials);
     if (!identity) return null;
-    const isCrossProvider = scope === "cross-provider" || scope === "global";
-    const isGlobal = scope === "global";
-    const envelope = {
-      v: 2,
-      provider: isCrossProvider ? "" : (provider || ""),
-      model: isGlobal ? "" : (model || ""),
-      sourceFormat: sourceFormat || "",
+    const envelope = buildKeyEnvelope({
+      scope,
+      provider,
+      model,
+      sourceFormat,
       identity,
-      body: normalizeBody(body, policy.ignoreFields, { stripModel: isGlobal, maskPatterns: policy.maskPatterns }),
-    };
+      body,
+      sessionId,
+      ignoreFields: policy.ignoreFields,
+      maskPatterns: policy.maskPatterns,
+    });
     const json = safeJson(envelope);
     if (!json) return null;
     return crypto.createHash("sha256").update(json).digest("hex");
@@ -506,14 +522,15 @@ function isSemanticEligible(body, policy) {
 function matchesSemanticScope(entry, ctx, policy) {
   if (!entry || !ctx) return false;
   if ((entry.sourceFormat || "") !== (ctx.sourceFormat || "")) return false;
-  if ((entry.systemHash || "") !== (ctx.systemHash || "")) return false;
-  const scope = policy.cacheScope || "per-identity";
-  if (scope === "global") return true;
+  // A semantic hit must never cross the system prompt, the model or the caller
+  // identity; only the provider may be relaxed by broader scopes.
+  if (!entry.systemHash || !ctx.systemHash || entry.systemHash !== ctx.systemHash) return false;
   if ((entry.model || "") !== (ctx.model || "")) return false;
-  if (scope === "cross-provider") return true;
+  if ((entry.tenantId || "anon") !== (ctx.tenantId || "anon")) return false;
+  const scope = policy.cacheScope || "per-identity";
+  if (scope === "global" || scope === "cross-provider") return true;
   if ((entry.provider || "") !== (ctx.provider || "")) return false;
-  if (scope === "per-model") return true;
-  return (entry.tenantId || "anon") === (ctx.tenantId || "anon");
+  return true;
 }
 
 function lookupL1(key, { countMiss = true, policy = null } = {}) {
@@ -625,6 +642,9 @@ export async function getCachedResponseAsync(key, semanticCtx = null) {
           if (!best && policy.l2Enabled && l2Store?.listSemanticCandidates) {
             const candidates = await l2Store.listSemanticCandidates({
               sourceFormat: semanticCtx.sourceFormat || "",
+              model: semanticCtx.model || "",
+              systemHash: ctxWithSystem.systemHash || "",
+              tenantId: semanticCtx.tenantId || "anon",
               limit: 100,
             });
             for (const c of candidates || []) {
@@ -918,6 +938,7 @@ export function getResponseCacheStats() {
     compressL2: policy.compressL2,
     allowToolRequests: policy.allowToolRequests,
     autoPromptCache: policy.autoPromptCache,
+    promptCacheProviderOverrides: policy.promptCacheProviderOverrides || {},
     maskPatterns: policy.maskPatterns,
     routeRules: policy.routeRules,
     semanticEnabled: policy.semanticEnabled,
@@ -1090,11 +1111,14 @@ export async function clearResponseCacheAsync() {
 
 function cacheObservabilityHeaders(cached) {
   const ageSec = Math.max(0, Math.floor((now() - (cached?.createdAt || now())) / 1000));
-  return {
+  const headers = {
     "x-9router-cache": "hit",
     "x-9router-cache-layer": cached?.layer || "l1",
     "x-9router-cache-age": String(ageSec),
   };
+  if (cached?.model) headers["x-9router-cache-model"] = String(cached.model);
+  if (cached?.provider) headers["x-9router-cache-provider"] = String(cached.provider);
+  return headers;
 }
 
 export function buildCachedJsonResponse(cached) {

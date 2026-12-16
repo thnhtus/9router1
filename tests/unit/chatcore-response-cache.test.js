@@ -86,6 +86,17 @@ vi.mock("../../open-sse/rtk/headroom.js", () => ({
 
 vi.mock("../../open-sse/providers/capabilities.js", () => ({
   getCapabilitiesForModel: vi.fn(() => ({})),
+  // Mirrors the real registry: openai is a cache-key provider, everything else unknown.
+  getCacheCapability: vi.fn((provider) => provider === "openai"
+    ? {
+        support: "yes", mode: "auto", marker: "cache-key",
+        markerLimit: null, markerTargets: [], ttl: null,
+        usage: { cached: ["cached_tokens"], creation: [], inputInclusive: true },
+      }
+    : {
+        support: "unknown", mode: "passthrough", marker: "none",
+        markerLimit: null, markerTargets: [], ttl: null, usage: null,
+      }),
 }));
 
 vi.mock("../../open-sse/translator/concerns/modality.js", () => ({
@@ -198,6 +209,53 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("isolates cache entries between sessions but still hits within one session", async () => {
+    const reply = { id: "chatcmpl-s", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "session answer" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" }));
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const withSession = (sid) => {
+      const opts = makeOptions();
+      opts.clientRawRequest = { ...opts.clientRawRequest, headers: { accept: "application/json", "x-session-id": sid } };
+      return opts;
+    };
+
+    const a1 = await handleChatCore(withSession("session-A"));
+    expect(a1.response.headers.get("x-9router-cache")).toBe("miss");
+    const b1 = await handleChatCore(withSession("session-B"));
+    expect(b1.response.headers.get("x-9router-cache")).toBe("miss");
+    expect(executeMock).toHaveBeenCalledTimes(2);
+
+    const a2 = await handleChatCore(withSession("session-A"));
+    expect(a2.response.headers.get("x-9router-cache")).toBe("hit");
+    expect(executeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps sharing identical requests when no session header is sent (no per-connection fallback in the key)", async () => {
+    const reply = { id: "chatcmpl-ns", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "shared answer" }, finish_reason: "stop" }] };
+    executeMock.mockResolvedValue({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" });
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const r1 = await handleChatCore(makeOptions());
+    expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+    const r2 = await handleChatCore(makeOptions());
+    expect(r2.response.headers.get("x-9router-cache")).toBe("hit");
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes the origin model and provider on cache hits", async () => {
+    const reply = { id: "chatcmpl-h", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "origin" }, finish_reason: "stop" }] };
+    executeMock.mockResolvedValue({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" });
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const r1 = await handleChatCore(makeOptions());
+    expect(r1.response.headers.get("x-9router-cache")).toBe("miss");
+    const r2 = await handleChatCore(makeOptions());
+    expect(r2.response.headers.get("x-9router-cache")).toBe("hit");
+    expect(r2.response.headers.get("x-9router-cache-model")).toBe("deepseek-chat");
+    expect(r2.response.headers.get("x-9router-cache-provider")).toBe("deepseek");
+  });
+
   it("bypasses tool requests and tool-call responses without caching", async () => {
     const toolReply = {
       id: "chatcmpl-tool",
@@ -290,6 +348,23 @@ describe("handleChatCore response cache integration", { timeout: 20_000 }, () =>
       clientRawRequest: { endpoint: "/v1/chat/completions", headers: { "cache-control": "no-cache" } },
     });
     expect(rBypass.response.headers.get("x-9router-cache")).toBe("bypass");
+    expect(executeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("never stores a response produced by a bypass request", async () => {
+    const reply = { id: "chatcmpl-bw", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "bypassed" }, finish_reason: "stop" }] };
+    executeMock.mockImplementation(async () => ({ response: makeCompletionResponse(reply), url: "https://api.deepseek.com/chat/completions" }));
+
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const prompt = { messages: [{ role: "user", content: "bypass write probe" }] };
+    const rBypass = await handleChatCore({
+      ...makeOptions({ extraBody: prompt }),
+      clientRawRequest: { endpoint: "/v1/chat/completions", headers: { "x-9router-cache-bypass": "1" } },
+    });
+    expect(rBypass.response.headers.get("x-9router-cache")).toBe("bypass");
+
+    const rFresh = await handleChatCore(makeOptions({ extraBody: prompt }));
+    expect(rFresh.response.headers.get("x-9router-cache")).toBe("miss");
     expect(executeMock).toHaveBeenCalledTimes(2);
   });
 

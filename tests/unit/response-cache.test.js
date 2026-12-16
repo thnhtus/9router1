@@ -93,6 +93,39 @@ describe("responseCache key stability & tenant isolation", () => {
     expect(buildResponseCacheKey({ ...base, body: { ...baseBody, temperature: 0.7 } })).not.toBe(kBase);
   });
 
+  it("isolates keys by session id, omitting the field when absent", () => {
+    const base = { provider: "openai", model: "gpt-4o", sourceFormat: "openai", credentials: { connectionId: "c1" }, body: baseBody };
+    const kNoSession = buildResponseCacheKey(base);
+    expect(buildResponseCacheKey({ ...base, sessionId: "" })).toBe(kNoSession);
+    expect(buildResponseCacheKey({ ...base, sessionId: "session-A" })).not.toBe(kNoSession);
+    expect(buildResponseCacheKey({ ...base, sessionId: "session-A" })).toBe(buildResponseCacheKey({ ...base, sessionId: "session-A" }));
+    expect(buildResponseCacheKey({ ...base, sessionId: "session-A" })).not.toBe(buildResponseCacheKey({ ...base, sessionId: "session-B" }));
+  });
+
+  it("keeps keys distinct across a parameterized session × model × provider × system-prompt grid", () => {
+    const sessions = ["", "s1", "s2", "s3", "s4"];
+    const models = ["gpt-4o", "gpt-4.1", "o3", "claude-sonnet", "gemini-pro"];
+    const providers = ["openai", "anthropic"];
+    const systems = ["sys-A", "sys-B"];
+    let cases = 0;
+    for (const sessionId of sessions) {
+      for (const model of models) {
+        for (const provider of providers) {
+          for (const system of systems) {
+            const body = { model, messages: [{ role: "system", content: system }, { role: "user", content: "grid prompt" }] };
+            const base = { provider, model, sourceFormat: "openai", credentials: { connectionId: "c1" }, body, sessionId };
+            const key = buildResponseCacheKey(base);
+            expect(key).toMatch(/^[a-f0-9]{64}$/);
+            expect(buildResponseCacheKey({ ...base, sessionId: sessionId ? `${sessionId}-other` : "s-other" })).not.toBe(key);
+            expect(buildResponseCacheKey({ ...base, model: `${model}-other` })).not.toBe(key);
+            cases++;
+          }
+        }
+      }
+    }
+    expect(cases).toBeGreaterThanOrEqual(100);
+  });
+
   it("hashes raw secrets instead of leaking them and bypasses when auth requires identity", () => {
     const kRaw = buildResponseCacheKey({
       provider: "openai",
@@ -109,6 +142,19 @@ describe("responseCache key stability & tenant isolation", () => {
       credentials: { requireIdentity: true },
       body: baseBody,
     })).toBeNull();
+  });
+
+  it("versions the key by scope so entries from another scope never hit", () => {
+    const base = { provider: "openai", model: "gpt-4o", sourceFormat: "openai", credentials: { connectionId: "c1" }, body: baseBody };
+    setResponseCacheOverride({ enabled: true, cacheScope: "global" });
+    const kGlobal = buildResponseCacheKey(base);
+    setResponseCacheOverride({ enabled: true, cacheScope: "per-identity" });
+    const kIdentity = buildResponseCacheKey(base);
+    expect(kGlobal).not.toBe(kIdentity);
+    expect(buildResponseCacheKey(base)).toBe(kIdentity);
+    setResponseCacheOverride({ enabled: true, cacheScope: "global" });
+    expect(buildResponseCacheKey(base)).toBe(kGlobal);
+    clearResponseCacheOverride();
   });
 
   it("returns null when cache is disabled or body has circular refs (fail-open)", () => {
@@ -247,6 +293,7 @@ describe("responseCache store, TTL, LRU eviction & stats", () => {
       compressL2: true,
       allowToolRequests: false,
       autoPromptCache: true,
+      promptCacheProviderOverrides: {},
       maskPatterns: [],
       routeRules: [],
       semanticEnabled: false,

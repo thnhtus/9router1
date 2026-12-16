@@ -209,6 +209,12 @@ function assistantTextSessionId(scope, body) {
  * @param {string} [opts.scope] - Provider scope to isolate cache keys across providers
  * @returns {{sessionId: string, ephemeral: boolean}} A session id plus whether it is one-shot
  */
+export function resolveCacheSessionId({ headers, body, scope = "" } = {}) {
+    const client = extractClientSessionId(headers, body, scope);
+    if (client) return client;
+    return assistantTextSessionId(scope, body) || "";
+}
+
 export function resolveSessionIdentity({ headers, body, connectionId, workspaceId, scope = "" } = {}) {
     const client = extractClientSessionId(headers, body, scope);
     if (client) return { sessionId: client, ephemeral: false };

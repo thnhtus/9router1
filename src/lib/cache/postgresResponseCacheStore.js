@@ -147,7 +147,7 @@ export function createPostgresResponseCacheStoreAdapter() {
       }
     },
 
-    async listSemanticCandidates({ sourceFormat = "", limit = 100 } = {}) {
+    async listSemanticCandidates({ sourceFormat = "", model = "", systemHash = "", tenantId = "", limit = 100 } = {}) {
       if (!isPostgresEnabled()) return [];
       try {
         const params = [];
@@ -155,6 +155,18 @@ export function createPostgresResponseCacheStoreAdapter() {
         if (sourceFormat) {
           params.push(String(sourceFormat));
           where += ` AND "sourceFormat" = $${params.length}`;
+        }
+        if (model) {
+          params.push(String(model));
+          where += ` AND "model" = $${params.length}`;
+        }
+        if (systemHash) {
+          params.push(String(systemHash));
+          where += ` AND "systemHash" = $${params.length}`;
+        }
+        if (tenantId) {
+          params.push(String(tenantId));
+          where += ` AND "tenantId" = $${params.length}`;
         }
         params.push(Math.min(200, Math.max(1, Math.trunc(Number(limit) || 100))));
         const sql = `SELECT key, tenantId, provider, model, sourceFormat, "expiresAt", embedding, systemHash FROM "responseCache" WHERE ${where} ORDER BY "lastAccessedAt" DESC LIMIT $${params.length}`;
