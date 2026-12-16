@@ -113,6 +113,40 @@ describe("commandcode-to-openai — finish", () => {
     const last = chunks[chunks.length - 1];
     expect(last.usage).toEqual({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
   });
+
+  // Free models end a turn with content-filter after reasoning only (no text, no tool
+  // call) when max_tokens runs out inside the reasoning budget. Clients abort the whole
+  // run on content_filter (pi: "Provider finish_reason: content_filter"), so a truncated
+  // turn is reported as length instead.
+  it("maps content-filter to length when only reasoning was emitted", () => {
+    const { chunks } = feed([
+      { type: "reasoning-delta", text: "thinking..." },
+      { type: "finish-step", finishReason: "content-filter" },
+      { type: "finish" },
+    ]);
+    const last = chunks[chunks.length - 1];
+    expect(last.choices[0].finish_reason).toBe("length");
+  });
+
+  it("keeps content_filter when answer text was emitted", () => {
+    const { chunks } = feed([
+      { type: "text-delta", text: "partial answer" },
+      { type: "finish-step", finishReason: "content-filter" },
+      { type: "finish" },
+    ]);
+    const last = chunks[chunks.length - 1];
+    expect(last.choices[0].finish_reason).toBe("content_filter");
+  });
+
+  it("keeps content_filter when a tool call was emitted", () => {
+    const { chunks } = feed([
+      { type: "tool-input-start", id: "call_Z", toolName: "Bash" },
+      { type: "finish-step", finishReason: "content-filter" },
+      { type: "finish" },
+    ]);
+    const last = chunks[chunks.length - 1];
+    expect(last.choices[0].finish_reason).toBe("content_filter");
+  });
 });
 
 describe("commandcode-to-openai — error event", () => {
