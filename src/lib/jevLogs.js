@@ -216,14 +216,14 @@ export async function getJevLog(id) {
 export async function listJevDrops(limit = 20) {
   if (isPostgresEnabled()) {
     try {
-      const res = await pgQuery(`SELECT at, failStreak, reason FROM "jevBreakerEvents" WHERE kind = 'drop' ORDER BY id DESC LIMIT $1`, [limit]);
+      const res = await pgQuery(`SELECT at, failStreak, reason FROM "jevBreakerEvents" WHERE kind = 'drop' ORDER BY at DESC, id DESC LIMIT $1`, [limit]);
       if (res?.rows?.length != null) return res.rows;
     } catch {
       // fall through
     }
   }
   const a = await getAdapter();
-  return a.all(`SELECT at, failStreak, reason FROM jevBreakerEvents WHERE kind = 'drop' ORDER BY id DESC LIMIT ?`, [limit]);
+  return a.all(`SELECT at, failStreak, reason FROM jevBreakerEvents WHERE kind = 'drop' ORDER BY at DESC, id DESC LIMIT ?`, [limit]);
 }
 
 /** Combo health transitions (drop, bench, restore) within the last `days` days (newest first). */
@@ -233,7 +233,7 @@ export async function listComboHealthEvents({ days = 30, limit = 100 } = {}) {
   if (isPostgresEnabled()) {
     try {
       const res = await pgQuery(
-        `SELECT at, kind, failStreak, reason, until FROM "jevBreakerEvents" WHERE kind IN ('drop', 'bench', 'restore') AND at >= $1 ORDER BY id DESC LIMIT $2`,
+        `SELECT at, kind, failStreak, reason, until FROM "jevBreakerEvents" WHERE kind IN ('drop', 'bench', 'restore') AND at >= $1 ORDER BY at DESC, id DESC LIMIT $2`,
         [cutoff, lim],
       );
       if (res?.rows?.length != null) return res.rows;
@@ -243,7 +243,7 @@ export async function listComboHealthEvents({ days = 30, limit = 100 } = {}) {
   }
   const a = await getAdapter();
   return a.all(
-    `SELECT at, kind, failStreak, reason, until FROM jevBreakerEvents WHERE kind IN ('drop', 'bench', 'restore') AND at >= ? ORDER BY id DESC LIMIT ?`,
+    `SELECT at, kind, failStreak, reason, until FROM jevBreakerEvents WHERE kind IN ('drop', 'bench', 'restore') AND at >= ? ORDER BY at DESC, id DESC LIMIT ?`,
     [cutoff, lim],
   );
 }

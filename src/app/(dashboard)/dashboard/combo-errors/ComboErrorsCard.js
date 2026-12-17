@@ -3,6 +3,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { Card, Badge, Modal } from "@/shared/components";
 
+function toTs(value) {
+  if (!value) return 0;
+  const n = typeof value === "number" ? value : Date.parse(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Most recent recorded activity for a member (failure or removal). */
+function memberActivityTs(m) {
+  return Math.max(toTs(m?.lastErrorAt), toTs(m?.removedAt));
+}
+
 export default function ComboErrorsCard() {
   const [combos, setCombos] = useState(null);
   const [stats, setStats] = useState(null);
@@ -36,16 +47,17 @@ export default function ComboErrorsCard() {
         .filter(([, st]) => st?.failStreak > 0 || st?.removedAt || st?.blocked || st?.deprecated)
         .map(([model, st]) => ({ combo, model, ...st }))
     )
-      // Sort: removed first, then highest fail-streak first.
+      // Sort: most recent activity first, then highest fail-streak first.
       .sort((a, b) => {
-        if (Boolean(b.removedAt) !== Boolean(a.removedAt)) return Number(b.removedAt) - Number(a.removedAt);
+        const diff = memberActivityTs(b) - memberActivityTs(a);
+        if (diff !== 0) return diff;
         if (b.failStreak !== a.failStreak) return b.failStreak - a.failStreak;
-        return b.model.localeCompare(a.model);
+        return a.model.localeCompare(b.model);
       });
   }, [combos]);
 
-  const drops = stats?.drops || [];
-  const healthEvents = stats?.healthEvents || [];
+  const drops = useMemo(() => [...(stats?.drops || [])].sort((a, b) => toTs(b.at) - toTs(a.at)), [stats]);
+  const healthEvents = useMemo(() => [...(stats?.healthEvents || [])].sort((a, b) => toTs(b.at) - toTs(a.at)), [stats]);
 
   const handleRestore = async (member, e) => {
     e?.stopPropagation?.();
@@ -116,6 +128,7 @@ export default function ComboErrorsCard() {
                       <th className="pb-2 pr-3 font-medium">Model</th>
                       <th className="pb-2 pr-3 font-medium">State</th>
                       <th className="pb-2 pr-3 font-medium">Kind</th>
+                      <th className="pb-2 pr-3 font-medium">Last error</th>
                       <th className="pb-2 pr-3 font-medium">Fail streak</th>
                       <th className="pb-2 pr-3 font-medium">Removed at</th>
                       <th className="pb-2 font-medium">Actions</th>
@@ -148,6 +161,7 @@ export default function ComboErrorsCard() {
                             <span className="text-xs tabular-nums text-text-muted">—</span>
                           )}
                         </td>
+                        <td className="py-2 pr-3 text-xs text-text-muted tabular-nums whitespace-nowrap">{m.lastErrorAt ? new Date(m.lastErrorAt).toLocaleString() : "—"}</td>
                         <td className="py-2 pr-3 tabular-nums text-text-muted whitespace-nowrap">{m.failStreak ?? 0}</td>
                         <td className="py-2 pr-3 text-xs text-text-muted tabular-nums whitespace-nowrap">{m.removedAt ? new Date(m.removedAt).toLocaleString() : "—"}</td>
                         <td className="py-2 whitespace-nowrap">
