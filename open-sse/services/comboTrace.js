@@ -4,6 +4,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendComboTrace, listRecentComboTraces } from "../../src/lib/db/repos/comboTracesRepo.js";
 
 const MAX = 100;
+// Difficulty levels and provenance labels recorded per run (spec 036).
+const LEVELS = ["L1", "L2", "L3", "L4"];
+const LEVEL_SOURCES = ["router", "fast-path", "heuristic"];
+const canonLevel = (v) => (LEVELS.includes(v) ? v : null);
+const canonSource = (v) => (LEVEL_SOURCES.includes(v) ? v : null);
 // Carries the attempt being tried so saveRequestUsage can attach its cost.
 const als = (globalThis.__comboTraceAls ??= new AsyncLocalStorage());
 const store = (globalThis.__comboTraces ??= { seq: 0, runs: [], hydrated: false, hydrating: null });
@@ -19,6 +24,8 @@ function persistTrace(run) {
       attempts: run.attempts,
       startedAt: run.startedAt,
       endedAt: run.endedAt,
+      level: run.level ?? null,
+      levelSource: run.levelSource ?? null,
     }).catch(() => {});
   } catch {
     // ignore
@@ -58,6 +65,8 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     endedAt: null,
     status: "trying",
     cost: null,
+    level: canonLevel(meta?.level),
+    levelSource: canonSource(meta?.levelSource),
     attempts: models.map((model) => ({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null, assignment: null })),
   };
   // Spec 035 T005: optional additive correlation/planner metadata. Stamped onto attempt
@@ -66,6 +75,10 @@ export function startComboTrace(combo, strategy, models, meta = null) {
   // ignore unknown keys. Best-effort and fail-open; never affects routing.
   if (meta) {
     try {
+      // Spec 036: difficulty level + provenance are top-level run fields (not attempt JSON),
+      // so they survive persistence and can be aggregated per level.
+      if (meta.level != null) run.level = canonLevel(meta.level);
+      if (meta.levelSource != null) run.levelSource = canonSource(meta.levelSource);
       if (meta.corr) for (const a of run.attempts) a.corr = String(meta.corr).slice(0, 80);
       if (meta.entry) for (const a of run.attempts) a.entry = String(meta.entry);
       if (Number.isFinite(Number(meta.cycleCount))) for (const a of run.attempts) a.cycleCount = Number(meta.cycleCount);
@@ -150,3 +163,31 @@ export function summarizeAttemptWaste(runs = listComboTraces()) {
   return { requests, failedAttempts, wastedMs };
 }
 export function getCurrentCombo() { const ctx = als.getStore(); return ctx?.run?.combo || null; }
+
+/**
+ * Per-level latency summary over recent runs (spec 036 FR-008).
+ * Pure: elapsed = (endedAt ?? now) - startedAt; runs with no level bucket under "unknown".
+ */
+export function summarizeTraces(runs = listComboTraces(), now = Date.now()) {
+  const empty = () => ({ count: 0, avgMs: null, maxMs: null });
+  const byLevel = { L1: empty(), L2: empty(), L3: empty(), L4: empty(), unknown: empty() };
+  const byComboLevel = {};
+  const add = (bucket, ms) => {
+    bucket.count += 1;
+    bucket.maxMs = bucket.maxMs == null ? ms : Math.max(bucket.maxMs, ms);
+    bucket.totalMs = (bucket.totalMs || 0) + ms;
+    bucket.avgMs = Math.round(bucket.totalMs / bucket.count);
+  };
+  for (const run of runs || []) {
+    if (!run || run.startedAt == null) continue;
+    const ms = Math.max(0, (run.endedAt ?? now) - run.startedAt);
+    const level = LEVELS.includes(run.level) ? run.level : "unknown";
+    add(byLevel[level], ms);
+    const combo = String(run.combo ?? "unknown");
+    byComboLevel[combo] ||= { L1: empty(), L2: empty(), L3: empty(), L4: empty(), unknown: empty() };
+    add(byComboLevel[combo][level], ms);
+  }
+  for (const b of Object.values(byLevel)) delete b.totalMs;
+  for (const perCombo of Object.values(byComboLevel)) for (const b of Object.values(perCombo)) delete b.totalMs;
+  return { byLevel, byComboLevel };
+}

@@ -88,6 +88,19 @@ function getTaskLevel(body) {
   return 3; // L3: moderate feature or multi-step
 }
 
+// --- Spec 036: Difficulty level normalization helpers (pure) ---
+const LEVELS = ["L1", "L2", "L3", "L4"];
+const LEVEL_SOURCES = ["router", "fast-path", "heuristic"];
+export const normalizeLevel = (v) => {
+  if (typeof v === "string" && LEVELS.includes(v)) return v;
+  const n = Number(v);
+  if (Number.isInteger(n) && n >= 1 && n <= 4) return `L${n}`;
+  return "L3"; // safe default
+};
+export const canonicalLevelSource = (v) => (LEVEL_SOURCES.includes(v) ? v : "heuristic");
+// Re-export getTaskLevel for tests / callers
+export { getTaskLevel };
+
 function raceSmartChoice(promise, onLate, waitMs = SMART_WAIT_MS) {
   let timer;
   const timeout = new Promise((res) => { timer = setTimeout(() => res(LATE), waitMs); });
@@ -1010,7 +1023,9 @@ export async function handleComboChat({
         const choice = smartResult?.choice;
         const conf = typeof smartResult?.confidence === "number" ? smartResult.confidence : null;
         // Jev's task level rides on the body (Symbol key: never serialized upstream) so chatCore can gate lossy savers.
-        if (smartResult?.level) body[SMART_SIGNAL] = { level: smartResult.level, levelConfidence: smartResult.levelConfidence ?? null, levelLowProbability: smartResult.levelLowProbability ?? null };
+        // Spec 036: keep provenance on the signal (router answer vs router fast path) so the
+        // trace can say which classifier produced the level. A late answer only updates sticky.
+        if (smartResult?.level) body[SMART_SIGNAL] = { level: smartResult.level, levelConfidence: smartResult.levelConfidence ?? null, levelLowProbability: smartResult.levelLowProbability ?? null, source: smartResult.source === "fast-path" ? "fast-path" : "router" };
         let escalated = false;
         if (oneTurnSet.has(choice) && (conf === null || conf >= oneTurnThreshold)) {
           const allowed = typeof oneTurn?.consume === "function" ? await Promise.resolve(oneTurn.consume(choice)).catch(() => true) : true;
@@ -1158,7 +1173,13 @@ export async function handleComboChat({
   let lastKind = null;
   let requestScopedResult = null;
   const attemptErrors = []; // { model, status, kind, error } per failed attempt
-  const trace = startComboTrace(comboName, comboStrategy, rotatedModels);
+  // Spec 036: record the turn's difficulty + provenance on the run (heuristic seed survives
+  // a missing/slow/failed Jev; only a Jev answer inside the wait window overwrites it).
+  const smartSignal = body?.[SMART_SIGNAL] || null;
+  const trace = startComboTrace(comboName, comboStrategy, rotatedModels, {
+    level: normalizeLevel(smartSignal?.level ?? getTaskLevel(body)),
+    levelSource: canonicalLevelSource(smartSignal?.source ?? "heuristic"),
+  });
 
   // Spec 034 FR-008: bounded parallel probing for large combos. Only the leading
   // probeMaxParallel members are raced; the first 2xx wins and the rest are aborted.
@@ -2495,7 +2516,11 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   }
 
   // One trace attempt per subtask (Fallback Chain card); attempt model follows failover.
-  const trace = startComboTrace(comboName, "orchestrate", subtasks.map((s) => s.worker));
+  // Spec 036: orchestrate classifies locally (no Jev router call), so provenance is heuristic.
+  const trace = startComboTrace(comboName, "orchestrate", subtasks.map((s) => s.worker), {
+    level: normalizeLevel(level),
+    levelSource: "heuristic",
+  });
   const callWorker = (i, s, worker, feedback) => {
     if (s.assignment) trace.assign(i, s.assignment);
     trace.trying(i, worker);
@@ -2733,8 +2758,21 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       log?.warn?.("PLAN-EXECUTE", `Worker ${w} failed (${code}), trying next`, { comboName });
       lastRes = res;
     }
-    return lastRes || new Response(
-      JSON.stringify({ error: { message: "All workers failed" } }),
+    // Never return a bare timeout/error sentinel ({ __timeout }, { __error }) to the route
+    // handler: Next.js rejects non-Response values and turns them into an empty HTTP 500.
+    // Response-like results (ok + numeric status) are already the last worker's response.
+    if (lastRes && !lastRes.__timeout && !lastRes.__error && typeof lastRes.ok === "boolean" && typeof lastRes.status === "number") {
+      return lastRes;
+    }
+    if (lastRes?.__timeout) {
+      const msg = attemptTimeoutMs > 0 ? `Worker timed out after ${attemptTimeoutMs}ms` : "Worker timed out";
+      return new Response(
+        JSON.stringify({ error: { message: msg } }),
+        { status: 504, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ error: { message: lastRes?.__error?.message || "All workers failed" } }),
       { status: 502, headers: { "Content-Type": "application/json" } }
     );
   };
@@ -2766,6 +2804,8 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       corr,
       entry: "reentry-skipped",
       cycleCount,
+      level: normalizeLevel(getTaskLevel(body)),
+      levelSource: "heuristic",
       planner: { model: null, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
     });
     const finalRes = await callWorkers(body, trace, 0);
@@ -2788,6 +2828,8 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       corr,
       entry: "fast-path",
       cycleCount,
+      level: normalizeLevel(getTaskLevel(body)),
+      levelSource: "heuristic",
       planner: { model: null, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
     });
     const finalRes = await callWorkers(body, trace, 0);
@@ -2800,6 +2842,8 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     corr,
     entry: "fresh",
     cycleCount,
+    level: normalizeLevel(getTaskLevel(body)),
+    levelSource: "heuristic",
     planner: { model: planner, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
   });
   trace.trying(0, planner);

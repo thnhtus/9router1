@@ -16,8 +16,9 @@ import m012 from "./012-state-persistence-to-db.js";
 import m013 from "./013-chat-workflow-autoselect.js";
 import m014 from "./014-mcp-call-hourly-source.js";
 import m015 from "./015-agent-memory-entry-key.js";
+import m016 from "./016-combo-trace-level.js";
 
-export const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012, m013, m014, m015].sort((a, b) => a.version - b.version);
+export const MIGRATIONS = [m001, m002, m003, m004, m005, m006, m007, m008, m009, m010, m011, m012, m013, m014, m015, m016].sort((a, b) => a.version - b.version);
 
 export function latestVersion() {
   return MIGRATIONS.length ? MIGRATIONS[MIGRATIONS.length - 1].version : 0;

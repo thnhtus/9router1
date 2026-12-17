@@ -9,10 +9,27 @@ import { Card, Badge } from "@/shared/components";
 const ROW = 46, GAP = 6, WIRE = 36, INITIAL_VISIBLE_SKIPPED = 1, INITIAL_RUNS = 8;
 const TONE = { waiting: "text-muted-foreground/50", trying: "text-primary", failed: "text-red-500", answered: "text-emerald-500", skipped: "text-muted-foreground/40" };
 const LABEL = { waiting: "Waiting", trying: "Trying...", answered: "Answered", skipped: "Not needed" };
+// Spec 036: per-run task difficulty + which classifier produced it.
+const LEVELS = ["L1", "L2", "L3", "L4"];
+const SOURCE_LABEL = { router: "smart router", "fast-path": "router fast-path", heuristic: "local heuristic" };
 
 const fmtMs = (ms) => (ms == null ? "-" : ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
 const fmtCost = (c) => (c == null ? "-" : c === 0 ? "$0" : c < 0.01 ? `$${c.toFixed(4)}` : `$${c.toFixed(3)}`);
 const BAR = { trying: "bg-primary", failed: "bg-red-500", answered: "bg-emerald-500" };
+
+// Task difficulty badge; legacy runs without a level render as "—".
+function LevelBadge({ level, levelSource }) {
+  const known = LEVELS.includes(level);
+  const title = known
+    ? `Task level ${level}${levelSource ? ` · from ${SOURCE_LABEL[levelSource] || levelSource}` : ""}`
+    : "No difficulty level recorded for this run";
+  return (
+    <span title={title}
+      className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] leading-4 ${known ? "border-primary/30 text-primary" : "border-black/10 text-muted-foreground dark:border-white/10"}`}>
+      {known ? level : "—"}
+    </span>
+  );
+}
 
 // Per-model bar: width = that attempt's time as a share of the whole run.
 function ModelBar({ a, ms, elapsed }) {
@@ -88,6 +105,7 @@ function Chain({ run, now }) {
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
           <code className="rounded bg-black/5 px-2 py-0.5 font-mono text-[13px] font-semibold text-foreground dark:bg-white/[0.06]">{run.combo}</code>
+          <LevelBadge level={run.level} levelSource={run.levelSource} />
           <span className="text-muted-foreground tabular-nums">{run.attempts.length} models in chain</span>
         </div>
         <span role="status" className="flex flex-wrap items-center gap-2.5 text-muted-foreground">
@@ -149,6 +167,7 @@ export default function FallbackChainCard() {
   const [data, setData] = useState({ runs: [], now: 0 });
   const [selected, setSelected] = useState(null);
   const [showAllRuns, setShowAllRuns] = useState(false);
+  const [levelFilter, setLevelFilter] = useState("all");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -156,7 +175,7 @@ export default function FallbackChainCard() {
     const load = () => {
       if (document.hidden) return;
       fetch("/api/combos/traces").then((r) => r.json())
-        .then((d) => { if (alive) { setData({ runs: d.runs || [], now: d.now }); setError(""); } })
+        .then((d) => { if (alive) { setData({ runs: d.runs || [], now: d.now, byLevel: d.byLevel || null }); setError(""); } })
         .catch((e) => alive && setError(e.message));
     };
     load();
@@ -164,17 +183,40 @@ export default function FallbackChainCard() {
     return () => { alive = false; clearInterval(t); };
   }, []);
 
-  const run = data.runs.find((r) => r.id === selected) || data.runs[0];
-  const visibleRuns = showAllRuns ? data.runs.slice(0, 20) : data.runs.slice(0, INITIAL_RUNS);
-  const hiddenRunsCount = Math.min(20, data.runs.length) - visibleRuns.length;
+  // Spec 036: filter the run list by difficulty (client-side over the fetched window).
+  const filteredRuns = levelFilter === "all"
+    ? data.runs
+    : data.runs.filter((r) => (LEVELS.includes(r.level) ? r.level : "unknown") === levelFilter);
+  const run = filteredRuns.find((r) => r.id === selected) || filteredRuns[0];
+  const visibleRuns = showAllRuns ? filteredRuns.slice(0, 20) : filteredRuns.slice(0, INITIAL_RUNS);
+  const hiddenRunsCount = Math.min(20, filteredRuns.length) - visibleRuns.length;
+  const levelStats = data.byLevel
+    ? [...LEVELS, "unknown"].map((lv) => ({ level: lv, ...(data.byLevel[lv] || {}) })).filter((s) => s.count)
+    : [];
 
   return (
     <Card padding="sm" title="Combo monitor" subtitle="Live fallback chain for recent combo requests (last 50, kept in memory until restart). Hover a failed model for the error.">
       {error && <p className="text-xs text-red-500">{error}</p>}
       {!run ? (
-        <p className="py-4 text-center text-xs text-muted-foreground">No combo requests yet. Send a request to a combo and it shows up here.</p>
+        <p className="py-4 text-center text-xs text-muted-foreground">
+          {data.runs.length ? `No runs at ${levelFilter === "unknown" ? "an unknown level" : levelFilter} in the recent window.` : "No combo requests yet. Send a request to a combo and it shows up here."}
+        </p>
       ) : (
         <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter runs by task difficulty">
+            {["all", ...LEVELS, "unknown"].map((lv) => (
+              <button key={lv} type="button" onClick={() => { setLevelFilter(lv); setSelected(null); }}
+                aria-pressed={levelFilter === lv}
+                className={`rounded-md border px-2 py-0.5 text-xs transition-colors ${levelFilter === lv ? "border-primary/50 bg-primary/10 text-foreground" : "border-black/10 text-muted-foreground hover:text-foreground dark:border-white/10"}`}>
+                {lv === "all" ? "All levels" : lv === "unknown" ? "—" : lv}
+              </button>
+            ))}
+            {levelStats.length > 0 && (
+              <span className="ml-auto text-xs text-muted-foreground tabular-nums" title="Count · average · worst latency per level">
+                {levelStats.map((s) => `${s.level} ${s.count}× ${fmtMs(s.avgMs)}/${fmtMs(s.maxMs)}`).join(" · ")}
+              </span>
+            )}
+          </div>
           <Chain key={run.id} run={run} now={data.now} />
           {data.runs.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Recent combo runs">

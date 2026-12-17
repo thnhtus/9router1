@@ -117,8 +117,11 @@ const DDL = [
   `CREATE TABLE IF NOT EXISTS "comboTraces" (
     id BIGSERIAL PRIMARY KEY, combo TEXT NOT NULL, strategy TEXT NOT NULL, status TEXT NOT NULL,
     cost DOUBLE PRECISION DEFAULT 0, attempts JSONB NOT NULL DEFAULT '[]',
-    "startedAt" BIGINT NOT NULL, "endedAt" BIGINT
+    "startedAt" BIGINT NOT NULL, "endedAt" BIGINT, level TEXT, "levelSource" TEXT
   )`,
+  // Additive for deployments whose comboTraces predates the difficulty columns.
+  `ALTER TABLE "comboTraces" ADD COLUMN IF NOT EXISTS level TEXT`,
+  `ALTER TABLE "comboTraces" ADD COLUMN IF NOT EXISTS "levelSource" TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_pg_ct_started ON "comboTraces"("startedAt" DESC)`,
   `CREATE TABLE IF NOT EXISTS "jevLogs" (
     id BIGSERIAL PRIMARY KEY, "createdAt" TEXT NOT NULL, "comboName" TEXT, "routerModel" TEXT,

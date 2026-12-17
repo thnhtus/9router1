@@ -212,7 +212,7 @@ async function evaluate({
   // ponytail: greeting/arithmetic-only fast path skips the ~340ms (p50) Jev call; widen TRIVIAL_RE if logs show more cheap repeats.
   if (riskAssessment.risk !== "high" && !(Number(forceMinLevel) >= 2) && models.includes("worker") && isTrivialPrompt(baseState)) {
     trace.fastPath = true;
-    return { choice: "worker", confidence: 0.95, probabilities: { worker: 0.95 }, level: 1, levelConfidence: 0.95, rationale: "fast-path: trivial prompt" };
+    return { choice: "worker", confidence: 0.95, probabilities: { worker: 0.95 }, level: 1, levelConfidence: 0.95, source: "fast-path", rationale: "fast-path: trivial prompt" };
   }
 
   const hints = [];
@@ -345,6 +345,8 @@ async function evaluate({
       });
     } catch {}
 
+    // Spec 036: provenance for the recorded difficulty (router-answered, incl. formula pick).
+    route.source = "router";
     return route;
   } catch (err) {
     log?.warn?.("COMBO", `smart-router: evaluation aborted (${err?.message || String(err)})`);

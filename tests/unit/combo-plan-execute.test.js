@@ -387,6 +387,28 @@ describe("plan-execute combo", () => {
     expect(run?.attempts[0]?.plannerBudgetMs).toBe(20);
   });
 
+  it("returns a Response (504) instead of a bare timeout sentinel when every worker times out", async () => {
+    const handleSingleModel = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 100));
+      return okResponse("too late");
+    });
+
+    const res = await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Run the slow task" }] },
+      models: ["worker", "council"],
+      handleSingleModel,
+      log,
+      comboName: "auto-worker-timeout",
+      attemptTimeoutMs: 15,
+      tuning: { plannerTimeoutMs: 15 },
+    });
+
+    expect(res).toBeInstanceOf(Response);
+    expect(res.status).toBe(504);
+    const json = await res.json();
+    expect(json.error.message).toMatch(/timed out/i);
+  });
+
   it("forwards signal/attemptTimeoutMs/hedgeDelayMs/midStreamRecovery to planner and workers (FR-002 parity)", async () => {
     const calls = [];
     const ac = new AbortController();

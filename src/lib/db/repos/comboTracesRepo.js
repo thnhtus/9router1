@@ -16,6 +16,8 @@ function rowToTrace(row) {
     attempts: typeof row.attempts === "string" ? parseJson(row.attempts, []) : (row.attempts || []),
     startedAt: Number(row.startedAt),
     endedAt: row.endedAt == null ? null : Number(row.endedAt),
+    level: row.level == null ? null : String(row.level),
+    levelSource: row.levelSource ?? row.level_source ?? null,
   };
 }
 
@@ -28,14 +30,16 @@ export async function appendComboTrace(trace) {
     attempts: Array.isArray(trace.attempts) ? trace.attempts : [],
     startedAt: trace.startedAt ?? Date.now(),
     endedAt: trace.endedAt ?? null,
+    level: trace.level ?? null,
+    levelSource: trace.levelSource ?? null,
   };
 
   if (isPostgresEnabled()) {
     try {
       const res = await pgQuery(
-        `INSERT INTO "comboTraces"(combo, strategy, status, cost, attempts, "startedAt", "endedAt")
-         VALUES($1,$2,$3,$4,$5::jsonb,$6,$7) RETURNING *`,
-        [t.combo, t.strategy, t.status, t.cost, stringifyJson(t.attempts), t.startedAt, t.endedAt]
+        `INSERT INTO "comboTraces"(combo, strategy, status, cost, attempts, "startedAt", "endedAt", level, "levelSource")
+         VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9) RETURNING *`,
+        [t.combo, t.strategy, t.status, t.cost, stringifyJson(t.attempts), t.startedAt, t.endedAt, t.level, t.levelSource]
       );
       if (res?.rows) {
         await pgQuery(
@@ -52,6 +56,7 @@ export async function appendComboTrace(trace) {
       await supabaseInsert("comboTraces", [{
         combo: t.combo, strategy: t.strategy, status: t.status, cost: t.cost,
         attempts: t.attempts, startedAt: t.startedAt, endedAt: t.endedAt,
+        level: t.level, levelSource: t.levelSource,
       }], { onConflict: "id", resolution: "ignore-duplicates" });
       return t;
     } catch {
@@ -62,8 +67,8 @@ export async function appendComboTrace(trace) {
   const db = await getAdapter();
   db.transaction(() => {
     db.run(
-      `INSERT INTO comboTraces(combo, strategy, status, cost, attempts, startedAt, endedAt) VALUES(?, ?, ?, ?, ?, ?, ?)`,
-      [t.combo, t.strategy, t.status, t.cost, stringifyJson(t.attempts), t.startedAt, t.endedAt]
+      `INSERT INTO comboTraces(combo, strategy, status, cost, attempts, startedAt, endedAt, level, levelSource) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [t.combo, t.strategy, t.status, t.cost, stringifyJson(t.attempts), t.startedAt, t.endedAt, t.level, t.levelSource]
     );
     db.run(
       `DELETE FROM comboTraces WHERE id NOT IN (SELECT id FROM comboTraces ORDER BY startedAt DESC, id DESC LIMIT ?)`,
