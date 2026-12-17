@@ -133,6 +133,27 @@ describe("inspectAndWrapCommandCodeResponse", () => {
     expect(text).toContain("data: [DONE]");
   });
 
+  it("synthesizes finish_reason when upstream closes without a finish event", async () => {
+    const ndjsonBody = createNdjsonStream([
+      JSON.stringify({ type: "start" }) + "\n",
+      JSON.stringify({ type: "reasoning-delta", text: "pondering" }) + "\n",
+      JSON.stringify({ type: "text-delta", text: "Hello from Laguna" }) + "\n",
+      // Note: no finish event — upstream just closes the connection
+    ]);
+
+    const fakeResponse = new Response(ndjsonBody, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+
+    const result = await inspectAndWrapCommandCodeResponse(fakeResponse, "poolside/laguna-s-2.1-free");
+    expect(result.ok).toBe(true);
+    const text = await result.text();
+    expect(text).toContain("Hello from Laguna");
+    expect(text).toContain('"finish_reason":"stop"');
+    expect(text).toContain("data: [DONE]");
+  });
+
   it("preserves all lines in a multi-line packet when inspecting tool-input-start", async () => {
     const packet = [
       JSON.stringify({ type: "start" }),

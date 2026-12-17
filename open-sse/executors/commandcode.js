@@ -268,12 +268,14 @@ function wrapNdjsonAsOpenAISse(streamBody, model, originalResponse = null) {
   const encoder = new TextEncoder();
   let buffer = "";
   const state = { model };
+  let finishEmitted = false;
 
   const emitChunks = (chunks, controller) => {
     if (!chunks) return;
     const list = Array.isArray(chunks) ? chunks : [chunks];
     for (const c of list) {
       if (c == null) continue;
+      if (c?.choices?.[0]?.finish_reason) finishEmitted = true;
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(c)}\n\n`));
     }
   };
@@ -293,6 +295,18 @@ function wrapNdjsonAsOpenAISse(streamBody, model, originalResponse = null) {
       const trimmed = buffer.trim();
       if (trimmed) {
         emitChunks(commandCodeToOpenAIResponse(trimmed, state), controller);
+      }
+      // Guarantee a finish_reason chunk — if upstream closed without a `finish`
+      // event, pi rejects the stream: "Stream ended without finish_reason".
+      if (!finishEmitted) {
+        const fallbackChunk = {
+          id: state.responseId || `chatcmpl-${Date.now()}`,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: state.model || "commandcode",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        };
+        emitChunks(fallbackChunk, controller);
       }
       controller.enqueue(encoder.encode(SSE_DONE));
     },
