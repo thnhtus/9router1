@@ -49,6 +49,24 @@ describe("continueOnLength", () => {
     expect(r.text).toBe("thirteen, fourteen, fifteen");
   });
 
+  it("stops continuation when the maxAddedMs wall-clock budget is reached", async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let calls = 0;
+    const first = sse([frame({ content: "a" }), frame({}, "length"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(first, {
+      body, models: ["a", "b"], from: 0, maxHops: 10, maxAddedMs: 40,
+      handleSingleModel: async () => {
+        calls++;
+        await sleep(60);
+        return sse([frame({ content: "b" }), frame({}, "length"), "data: [DONE]\n\n"]);
+      },
+    });
+    const r = await collect(out);
+    expect(calls).toBe(1);
+    expect(r.text).toBe("ab");
+    expect(r.finishes).toEqual(["length"]);
+  });
+
   it("stops after maxHops and keeps finish_reason length", async () => {
     let n = 0;
     const leg = () => sse([frame({ content: `p${n++}` }), frame({}, "length"), "data: [DONE]\n\n"]);

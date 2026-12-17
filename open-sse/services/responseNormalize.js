@@ -418,6 +418,34 @@ const WORKSPACE_RANGE_ONELINE_RE =
 const RANGE_SUMMARY_RE =
   /^\s*\/?\s*range\s*:\s*m\d+\s*[–—-]\s*m?\d+\b[\s\S]{0,120}\bsummary\s*:/i;
 
+// Spec 035 FR-007: internal orchestration markers. A 2xx body containing these is an
+// upstream echo of our planner/routing prompt, not an answer. Strong markers never appear
+// in genuine user-facing prose; weak fragments only count alongside plan/brain vocabulary
+// so an ordinary answer that quotes "skipped: none" is not blocked.
+const INTERNAL_ECHO_STRONG = [
+  { class: "execution_plan_wrapper", re: /\[\s*EXECUTION PLAN FROM BRAIN\s*\]/i },
+  { class: "brain_system_prompt", re: /You are the BRAIN\b/i },
+  { class: "planner_system_prompt", re: /You are the PLANNER of a multi-agent team/i },
+];
+const INTERNAL_ECHO_WEAK = [
+  { class: "selection_fragment", re: /\bskipped\s*:\s*none\b/i },
+  { class: "routing_fragment", re: /\badd when\s*:/i },
+];
+
+/**
+ * Marker class when `text` echoes internal planner/routing instructions, otherwise "".
+ * Returns the class name only (never the matched prompt) so traces stay safe.
+ */
+export function detectInternalEchoMarker(text) {
+  if (typeof text !== "string") return "";
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 20000) return "";
+  for (const marker of INTERNAL_ECHO_STRONG) if (marker.re.test(trimmed)) return marker.class;
+  const planContext = /you are the brain|you are the planner|execution plan from brain/i.test(trimmed);
+  if (planContext) for (const marker of INTERNAL_ECHO_WEAK) if (marker.re.test(trimmed)) return marker.class;
+  return "";
+}
+
 /**
  * True when a 2xx reply is echoed harness compaction metadata (`/workspace: ... range: m...`)
  * and/or only `<system-reminder>` blocks rather than an actual answer.
@@ -426,6 +454,8 @@ export function isEchoedContextResponse(text) {
   if (typeof text !== "string") return false;
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 6000) return false;
+  // Internal planner/routing echo (spec 035): never deliver it as an answer.
+  if (detectInternalEchoMarker(trimmed)) return true;
   const hadReminder = REMINDER_OPEN_RE.test(trimmed) || REMINDER_CLOSE_RE.test(trimmed);
   const withoutTags = stripSystemReminders(trimmed.replace(/<\/?final_answer>/gi, "")).trim();
   if (!withoutTags && hadReminder) return true;

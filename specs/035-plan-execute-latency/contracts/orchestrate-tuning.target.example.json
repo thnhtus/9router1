@@ -1,5 +1,5 @@
 {
-  "_note": "TARGET example for feature 035-plan-execute-latency. Only comboStrategies.auto.orchestrateTuning.plannerTimeoutMs is honored by current code (read via chat.js:368/587 -> combo.js:2486). plannerMaxTokens, fastPath, and continuation are the intended config contract implemented by plan.md workstreams WS1-WS3; keys/defaults may be adjusted during implementation. Existing auto config is { \"fallbackStrategy\": \"plan-execute\", \"judgeModel\": \"brain\" }; this object is merged under comboStrategies.auto.",
+  "_note": "Implemented config contract for feature 035-plan-execute-latency. handlePlanExecuteChat reads comboStrategies.auto.orchestrateTuning via chat.js -> tuning -> resolvePlanExecuteOptions(): plannerTimeoutMs, plannerMaxTokens, fastPath.*, continuation.*. Defaults preserve prior behaviour (fastPath.enabled=false, continuation 0=no override). This object is merged under comboStrategies.auto.",
   "comboStrategies": {
     "auto": {
       "fallbackStrategy": "plan-execute",

@@ -69,3 +69,16 @@ Nested `brain` smart combo deepseek member durations in the same window: 5.0 / 1
 
 - Exact outer trigger of the second full plan-execute cycle in the 141 s request (suspected `skipContinue=false` combo-callback re-entry, but not proven without runtime server logs).
 - Whether the free-pool congestion/quota state at measurement time was transient; re-measure during implementation and report before/after on port 20128.
+
+## Follow-up implementation outcome (2026-12-17)
+
+- Planner budget (FR-001) was already delivered; this pass added the opt-in fast path, planner
+  timeout/failure tracing, resilience-arg parity, panel-scoped continuation bounds (`maxAddedMs`, symbol
+  `PANEL_CONTINUATION`), and internal-echo classification (`detectInternalEchoMarker`).
+- The `skipContinue` re-entry hypothesis remains **unproven**: combo members return from `chat.js` before
+  the provider-only `continueOnLength` path, and continuation turns are non-fresh so they skip the
+  planner. Forcing `skipContinue` at the combo callbacks would disable legitimate provider answer
+  continuation. `cycleCount`/`corr` tracing is now in place to locate any real outer retry before a
+  narrow fix (T013/T014 stay open).
+- `continuationHops` is not yet exposed because `lengthContinuation.js` has no combo-trace handle; planner
+  continuation hops are reserved as `plannerContinuationHops` (currently 0).

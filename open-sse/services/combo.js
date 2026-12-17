@@ -5,7 +5,7 @@
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { ERROR_KIND } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
-import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice } from "./responseNormalize.js";
+import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice, detectInternalEchoMarker } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { applyContextLimitPrecheck, learnPromptLimitFromError } from "./contextLimitPrecheck.js";
@@ -32,6 +32,19 @@ import { fireAgentAutomation } from "../../src/lib/agentRunner/automations.js";
 const fairnessKv = makeKv("comboFairness");
 
 const LATE = Symbol("late");
+
+// Spec 035 FR-005: panel-scoped continuation bounds ride on the planner body as a symbol
+// (never serialized upstream). Nested combos read it when wrapping the panel answer.
+export const PANEL_CONTINUATION = Symbol("panelContinuation");
+
+function continuationBounds(body) {
+  const panel = body?.[PANEL_CONTINUATION];
+  if (!panel || typeof panel !== "object") return {};
+  const out = {};
+  if (Number(panel.panelMaxHops) > 0) out.maxHops = Number(panel.panelMaxHops);
+  if (Number(panel.maxAddedMs) > 0) out.maxAddedMs = Number(panel.maxAddedMs);
+  return out;
+}
 
 // Wait at most waitMs for Jev so routing never blocks the request on it.
 // A late answer goes to onLate (to update the session sticky for the next turn).
@@ -576,6 +589,9 @@ export function getComboBench(comboName, now = Date.now()) {
  * (forced lane / session sticky) stays first.
  */
 export function benchOrdered(models, comboName, keepHead = null, now = Date.now(), skipBenched = false) {
+  // Spec 034 FR-002/FR-003: latency-critical turns may drop benched members from the first
+  // pass, but only while at least one healthy member remains — otherwise benched members are
+  // still the fallback (never produce an empty order).
   const s = comboFairness.get(comboName);
   if (!Array.isArray(models) || models.length <= 1 || !s) return models;
   const hard = keepHead && models.includes(keepHead) ? keepHead : null;
@@ -589,6 +605,30 @@ export function benchOrdered(models, comboName, keepHead = null, now = Date.now(
   if (!benched.length) return models;
   if (skipBenched && ok.length) return [...(hard ? [hard] : []), ...ok];
   return [...(hard ? [hard] : []), ...ok, ...benched];
+}
+
+/**
+ * Short-lived member-health view used by ordering, probing, and the dashboard
+ * (spec 034 FR-007). Reads the in-memory fairness cache, which is hydrated from the
+ * persisted fairness KV on first use in a combo turn — no extra storage or timers.
+ * Always returns a plain object so callers can fail open.
+ */
+export function getComboMemberHealth(comboName, model, now = Date.now()) {
+  try {
+    const m = comboFairness.get(comboName)?.members?.get(model);
+    if (!m) return { known: false, benched: false, failStreak: 0, lastSuccessAt: null, lastErrorAt: null, kind: null };
+    return {
+      known: true,
+      benched: (m.benchUntil || 0) > now,
+      benchUntil: m.benchUntil || null,
+      failStreak: m.failStreak || 0,
+      lastSuccessAt: m.lastSuccessAt || null,
+      lastErrorAt: m.lastErrorAt || null,
+      kind: m.lastFailKind || null,
+    };
+  } catch {
+    return { known: false, benched: false, failStreak: 0, lastSuccessAt: null, lastErrorAt: null, kind: null };
+  }
 }
 
 // Serialize drops per combo: read-modify-write of combo.models must not interleave
@@ -870,6 +910,10 @@ export async function handleComboChat({
   attemptTimeoutMs = 0,      // per-attempt timeout (0 = disabled)
   hedgeDelayMs = 0,          // speculative parallel attempt delay (0 = disabled)
   midStreamRecovery = false, // opt-in: continue a dropped prose stream on a backup model
+  skipBenched = false,       // spec 034: skip benched members on the first pass when healthy ones exist
+  maxInFlight = 2,           // spec 034: max concurrent member attempts (leader + hedges)
+  probeThreshold = 0,        // spec 034: combo size at which bounded parallel probing starts (0 = off)
+  probeMaxParallel = 0,      // spec 034: max concurrent probe attempts
 }) {
   // Round-robin spreads load, so cap in-flight requests per member; a full member throws
   // SEMAPHORE_BUSY into the catch below and the loop cascades to the next model.
@@ -1023,9 +1067,22 @@ export async function handleComboChat({
     // failed (e.g. Jev is paused and nothing reorders) keeps leading every turn and burns
     // the first attempt each time. Bench it to the back instead — no Jev needed.
     const before = rotatedModels;
-    rotatedModels = benchOrdered(rotatedModels, comboName, head || jevPick);
+    rotatedModels = benchOrdered(rotatedModels, comboName, head || jevPick, Date.now(), skipBenched);
     if (rotatedModels[0] !== before[0]) {
       log.info("COMBO", `backup health order (no shuffle/Jev): benched members moved back → ${rotatedModels[0]}`);
+    }
+  }
+
+  // Spec 034 FR-002: the fairness path already pushes recently-failed members last; when the
+  // skip-benched option is on and a healthy member remains, drop them from this turn entirely.
+  if (health && skipBenched && rotatedModels.length > 1) {
+    const keepHead = forceModel && models.includes(forceModel) ? forceModel : activeStickyModel;
+    const healthy = rotatedModels.filter((m) => m === keepHead || !getComboMemberHealth(comboName, m).benched);
+    if (healthy.length) {
+      if (healthy.length !== rotatedModels.length) {
+        log.info("COMBO", `skip-benched: ${rotatedModels.length - healthy.length} benched member(s) held as fallback`);
+      }
+      rotatedModels = healthy;
     }
   }
 
@@ -1060,7 +1117,7 @@ export async function handleComboChat({
     seenExtra.add(m);
     rawExtra.push(m);
   }
-  const extra = health && rawExtra.length > 1 ? benchOrdered(rawExtra, comboName) : rawExtra;
+  const extra = health && rawExtra.length > 1 ? benchOrdered(rawExtra, comboName, null, Date.now(), skipBenched) : rawExtra;
   if (extra.length) rotatedModels = [...rotatedModels, ...extra];
 
   // Context-limit pre-check: skip models whose prompt limit is clearly exceeded and
@@ -1087,6 +1144,75 @@ export async function handleComboChat({
   const attemptErrors = []; // { model, status, kind, error } per failed attempt
   const trace = startComboTrace(comboName, comboStrategy, rotatedModels);
 
+  // Spec 034 FR-008: bounded parallel probing for large combos. Only the leading
+  // probeMaxParallel members are raced; the first 2xx wins and the rest are aborted.
+  // The winning response is prefetched into the normal loop, which still peeks/validates
+  // it exactly like a sequential attempt. Losers are our cancellations, not member
+  // failures, so they are never written to member health.
+  let prefetched = null;
+  if (health && probeThreshold > 0 && probeMaxParallel > 1 && rotatedModels.length >= probeThreshold) {
+    const probeCount = Math.min(probeMaxParallel, rotatedModels.length);
+    const indexes = Array.from({ length: probeCount }, (_, k) => k);
+    const controllers = new Map();
+    const probeResults = new Map();
+    const remaining = new Set(indexes);
+    let winner = null;
+    await new Promise((resolve) => {
+      for (const idx of indexes) {
+        const ctrl = new AbortController();
+        controllers.set(idx, ctrl);
+        if (signal) {
+          if (signal.aborted) ctrl.abort(signal.reason);
+          else signal.addEventListener?.("abort", () => ctrl.abort(signal?.reason), { once: true });
+        }
+        trace.trying(idx);
+        let timer = null;
+        if (attemptTimeoutMs > 0) {
+          timer = setTimeout(() => {
+            ctrl.abort(new Error("PROBE_TIMEOUT"));
+            finish({ idx, timeout: true });
+          }, attemptTimeoutMs);
+        }
+        const finish = (outcome) => {
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (!remaining.has(idx)) return;
+          if (outcome.result) probeResults.set(idx, outcome.result);
+          remaining.delete(idx);
+          if (outcome.result?.ok && !winner) winner = outcome;
+          if (winner || remaining.size === 0) resolve();
+        };
+        Promise.resolve()
+          .then(() => trace.run(idx, () => handleSingleModel(body, rotatedModels[idx], ctrl.signal)))
+          .then((result) => finish({ idx, result }))
+          .catch((error) => finish({ idx, error }));
+      }
+    });
+    for (const [idx, ctrl] of controllers) {
+      if (winner && idx === winner.idx) continue;
+      ctrl.abort(new Error("PROBE_LOST"));
+      // A losing probe may have already answered: release its body so the upstream
+      // stream/usage path is not left holding an unread response.
+      try { probeResults.get(idx)?.body?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
+    }
+    if (winner) {
+      // Abort any probe that answered after the winner, so its upstream body is released.
+      for (const idx of indexes) {
+        if (idx === winner.idx) continue;
+        if (trace.note) trace.note(idx, { probe: "cancelled" });
+      }
+      if (trace.note) trace.note(winner.idx, { probe: "won" });
+      prefetched = { index: winner.idx, response: winner.result, used: false };
+      if (winner.idx !== 0) {
+        rotatedModels = [rotatedModels[winner.idx], ...rotatedModels.filter((_, k) => k !== winner.idx)];
+        prefetched.index = 0;
+      }
+      log.info("COMBO", `parallel probe: ${probeCount} candidates, winner ${rotatedModels[0]}; sequential fallback for the rest`);
+    } else {
+      for (const idx of indexes) if (trace.note) trace.note(idx, { probe: "failed" });
+      log.info("COMBO", `parallel probe: ${probeCount} candidates all failed, falling back to sequential probing`);
+    }
+  }
+
   for (let i = 0; i < rotatedModels.length; i++) {
     let modelStr = rotatedModels[i];
     // Client aborted (disconnect/cancel): stop immediately, no failover, no health penalty.
@@ -1102,6 +1228,8 @@ export async function handleComboChat({
     }
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
     trace.trying(i);
+    const prefetchedResult = prefetched && prefetched.index === i && !prefetched.used ? prefetched.response : null;
+    if (prefetchedResult) prefetched.used = true;
 
     const attemptController = new AbortController();
     let attemptTimedOut = false;
@@ -1145,52 +1273,77 @@ export async function handleComboChat({
         else signal.addEventListener?.("abort", () => controller.abort(signal?.reason), { once: true });
       };
 
+      // Spec 034 FR-004/FR-005: bounded hedging. `maxInFlight` caps how many member
+      // attempts may run at once (leader + hedges); extra candidates beyond that wait
+      // for the normal sequential loop. The first successful branch wins and every
+      // outstanding hedge is cancelled.
+      const hedgeFanout = Math.max(0, Math.min(Math.max(1, Number(maxInFlight) || 1) - 1, rotatedModels.length - i - 1));
       let result;
-      if (hedgeDelayMs > 0 && i + 1 < rotatedModels.length) {
-        // Speculative hedge: if the leader is still silent after hedgeDelayMs, start
-        // candidate i+1 in parallel. A fast 2xx wins immediately. A fast failure does NOT
-        // win over a still-running hedge (old race lost to the first 503) — wait for the
-        // other branch or spawn the hedge, whichever comes first.
+      if (prefetchedResult) {
+        result = prefetchedResult;
+      } else if (hedgeDelayMs > 0 && hedgeFanout > 0) {
         const primary = startAttempt(i, attemptController);
-        let hedge = null;
-        let hedgeTimer = null;
-        const startHedge = () => {
-          if (hedge) return hedge;
-          const ctrl = new AbortController();
-          linkClientAbort(ctrl);
-          hedge = startAttempt(i + 1, ctrl);
-          return hedge;
-        };
-        // Wrap both branches as { outcome, attempt, hedged } and race them properly.
+        const attempts = [{ attempt: primary, hedged: false }];
         const isOk = (o) => Boolean(o && !o.error && !o.__timeout && o.result?.ok);
-        const primaryWrapped = primary.promise.then((outcome) => ({ outcome, attempt: primary, hedged: false }));
-        const hedgeWrapped = new Promise((resolve) => {
-          hedgeTimer = setTimeout(() => {
-            const h = startHedge();
-            h.promise.then((outcome) => resolve({ outcome, attempt: h, hedged: true }));
-          }, hedgeDelayMs);
-          primaryWrapped.then(() => { if (!hedge) { if (hedgeTimer) clearTimeout(hedgeTimer); } });
-        });
-        const first = await Promise.race([primaryWrapped, hedgeWrapped]);
-        let winner = first;
-        if (!isOk(first.outcome)) {
-          // First branch failed (or timed out). Wait for the other branch: a healthy
-          // hedge must be allowed to beat a fast 5xx, and a fast 2xx primary must not be
-          // discarded because a hedge was slower.
-          const other = await (first.hedged ? primaryWrapped : hedgeWrapped);
-          if (isOk(other.outcome)) winner = other;
-          else winner = first.hedged ? other : first; // both failed → primary's failure
-        }
+        let hedgeTimer = null;
+        let hedgesStarted = false;
+        let settled = 0;
+        let winner = null;
+        const failures = [];
+        let resolveRace;
+        const race = new Promise((resolve) => { resolveRace = resolve; });
+        const track = (entry) => {
+          entry.attempt.promise.then((outcome) => {
+            settled++;
+            if (isOk(outcome) && !winner) {
+              winner = { outcome, attempt: entry.attempt, hedged: entry.hedged };
+              resolveRace(winner);
+              return;
+            }
+            if (!winner) failures.push({ outcome, attempt: entry.attempt, hedged: entry.hedged });
+            // Do not settle on failures alone while the hedge timer is still pending: a fast
+            // primary failure must still get its hedge chance (pre-rewrite behaviour).
+            if (!winner && hedgesStarted && settled === attempts.length) resolveRace(null);
+          }).catch(() => {
+            if (!winner) {
+              settled++;
+              if (hedgesStarted && settled === attempts.length) resolveRace(null);
+            }
+          });
+        };
+        track(attempts[0]);
+        hedgeTimer = setTimeout(() => {
+          hedgeTimer = null;
+          hedgesStarted = true;
+          for (let k = 1; k <= hedgeFanout; k++) {
+            const ctrl = new AbortController();
+            linkClientAbort(ctrl);
+            const h = startAttempt(i + k, ctrl);
+            const entry = { attempt: h, hedged: true };
+            attempts.push(entry);
+            track(entry);
+          }
+          if (!winner && settled === attempts.length) resolveRace(null);
+        }, hedgeDelayMs);
+        const raced = await race;
         if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-        const loser = winner.attempt === primary ? hedge : primary;
-        if (loser) {
-          loser.controller.abort(new Error("HEDGE_LOST"));
-          loser.promise.then((o) => { try { o?.result?.body?.cancel?.(); } catch { /* ignore */ } }).catch(() => {});
+        if (raced && isOk(raced.outcome)) {
+          winner = raced;
+        } else if (!winner && failures.length) {
+          // All branches failed: prefer the primary's failure (historical behaviour).
+          winner = failures.find((f) => !f.hedged) || failures[failures.length - 1];
         }
+        // Cancel every branch that did not win; cancel its body if it already answered.
+        for (const entry of attempts) {
+          if (winner && entry.attempt === winner.attempt) continue;
+          entry.attempt.controller.abort(new Error("HEDGE_LOST"));
+          entry.attempt.promise.then((o) => { try { o?.result?.body?.cancel?.(); } catch { /* ignore */ } }).catch(() => {});
+        }
+        if (!winner) throw new Error("hedge: all attempts failed");
         if (winner.hedged) {
           i = winner.attempt.index;
           modelStr = rotatedModels[i];
-          log.info("COMBO", `hedge: candidate ${i + 1} won after ${hedgeDelayMs}ms, slower branch aborted`);
+          log.info("COMBO", `hedge: candidate ${i + 1} won after ${hedgeDelayMs}ms, ${attempts.length - 1} slower branch(es) aborted`);
         }
         if (winner.outcome.error) throw winner.outcome.error;
         attemptTimedOut = Boolean(winner.outcome.__timeout);
@@ -1220,6 +1373,8 @@ export async function handleComboChat({
         // Only pass the abort signal when the caller actually configured cancellation
         // (client disconnect, per-attempt timeout, or hedging). Default combos keep the
         // historical two-argument call so existing single-model handlers are untouched.
+        // Legacy combo callback contract: the 3rd argument is the attempt AbortSignal.
+        // chat.js distinguishes it from the boolean isPanel used by panel/worker calls.
         attemptPromise = trace.run(i, () => (wantsSignal
           ? handleSingleModel(body, modelStr, attemptController.signal)
           : handleSingleModel(body, modelStr)));
@@ -1362,6 +1517,7 @@ export async function handleComboChat({
               clearStickyComboSession(comboName, sessionId);
             }
             log.warn("COMBO", `Model ${modelStr} echoed harness context, falling back to next model`, { echo: echoText });
+            trace.note?.(i, { echoBlocked: true, echoMarker: detectInternalEchoMarker(echoText) || "context" });
             lastError = `Echoed harness context: ${echoText}`;
             if (!lastStatus) lastStatus = 502;
             lastKind = ERROR_KIND.TRANSIENT;
@@ -1374,7 +1530,7 @@ export async function handleComboChat({
           if (health) markComboMember(comboName, modelStr, false, false, dropFails);
           trace.answered(i);
           if (comboStrategy === "smart") recordComboAnswer(comboName, sessionId, modelStr);
-          return continueJsonOnLength(result, { body, models: rotatedModels, from: i, handleSingleModel, log });
+          return continueJsonOnLength(result, { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationBounds(body) });
         }
 
         if (peeked.outcome === "notice") {
@@ -1401,6 +1557,7 @@ export async function handleComboChat({
           }
           const echoText = summarizeNotice(peeked.text, 200);
           log.warn("COMBO", `Model ${modelStr} streamed echoed harness context, falling back to next model`, { echo: echoText });
+          trace.note?.(i, { echoBlocked: true, echoMarker: detectInternalEchoMarker(peeked.text) || "context" });
           lastError = `Echoed harness context: ${echoText}`;
           if (!lastStatus) lastStatus = 502;
           lastKind = ERROR_KIND.TRANSIENT;
@@ -1421,7 +1578,7 @@ export async function handleComboChat({
               log.warn("COMBO", `Model ${modelStr} stream dropped mid-way${msg ? ": " + msg : ""}`);
               if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, "mid-stream drop");
             },
-          }), { body, models: rotatedModels, from: i, handleSingleModel, log });
+          }), { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationBounds(body) });
         }
 
         // Empty generation. Fall through to the next candidate unless this is a legitimately
@@ -2034,6 +2191,12 @@ const ORCHESTRATE_DEFAULTS = {
   // chaining across slow planner members). Overridable per combo via
   // comboStrategies[name].orchestrateTuning.plannerMaxTokens (spec 035 FR-001).
   plannerMaxTokens: 2048,
+  // Simple fresh-turn fast path (spec 035 FR-003). Disabled by default so existing
+  // plan-execute combos keep the full planning behaviour until explicitly tuned.
+  fastPath: { enabled: false, maxInputChars: 4000, requireNoTools: true, maxTaskLevel: 2 },
+  // Panel-scoped length-continuation bounds (spec 035 FR-005). 0 = no override, so the
+  // global continuation bounds (COMBO_CONTINUE_MAX_HOPS) stay in effect by default.
+  continuation: { panelMaxHops: 0, maxAddedMs: 0 },
   workerTimeoutMs: 120000,
   reviewRounds: 0,
   maxTokens: 0,
@@ -2439,6 +2602,58 @@ function buildWorkerExecutionPrompt(planText) {
  * @param {Object} [options.tuning] - Optional { plannerTimeoutMs }
  * @returns {Promise<Response>}
  */
+// Spec 035 T004: resolve the plan-execute budget/fast-path/continuation tuning once, with
+// safe defaults that preserve today's behaviour (fast path off, no panel continuation override).
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function resolvePlanExecuteOptions(tuning = {}) {
+  const fp = tuning?.fastPath && typeof tuning.fastPath === "object" ? tuning.fastPath : {};
+  const cont = tuning?.continuation && typeof tuning.continuation === "object" ? tuning.continuation : {};
+  return {
+    plannerTimeoutMs: positiveNumber(tuning?.plannerTimeoutMs, ORCHESTRATE_DEFAULTS.plannerTimeoutMs) || ORCHESTRATE_DEFAULTS.plannerTimeoutMs,
+    plannerMaxTokens: positiveNumber(tuning?.plannerMaxTokens, ORCHESTRATE_DEFAULTS.plannerMaxTokens) || ORCHESTRATE_DEFAULTS.plannerMaxTokens,
+    fastPath: {
+      enabled: fp.enabled === true,
+      maxInputChars: positiveNumber(fp.maxInputChars, ORCHESTRATE_DEFAULTS.fastPath.maxInputChars),
+      requireNoTools: fp.requireNoTools !== false,
+      maxTaskLevel: positiveNumber(fp.maxTaskLevel, ORCHESTRATE_DEFAULTS.fastPath.maxTaskLevel),
+    },
+    continuation: {
+      panelMaxHops: positiveNumber(cont.panelMaxHops, ORCHESTRATE_DEFAULTS.continuation.panelMaxHops),
+      maxAddedMs: positiveNumber(cont.maxAddedMs, ORCHESTRATE_DEFAULTS.continuation.maxAddedMs),
+    },
+  };
+}
+
+// Length of the current user turn's text, used only by the opt-in simple-turn fast path.
+function fastPathInputChars(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.input) ? body.input : [];
+  const last = msgs[msgs.length - 1];
+  const partText = (p) => (typeof p === "string" ? p : typeof p?.text === "string" ? p.text : typeof p?.content === "string" ? p.content : "");
+  const content = last?.content ?? last?.text ?? "";
+  if (typeof content === "string") return content.length;
+  if (Array.isArray(content)) return content.map(partText).join(" ").length;
+  return 0;
+}
+
+// Process-local cycle counter for one correlation tag. Debug/trace only: a duplicate fresh
+// dispatch of the same turn increments it, so a single-cycle violation becomes visible in
+// comboTraces without blocking legitimate client retries (spec 035 FR-004/FR-008).
+const planCycleSeen = new Map();
+const PLAN_CYCLE_TTL_MS = 15000;
+function nextPlanCycleCount(corr, now = Date.now()) {
+  for (const [key, value] of planCycleSeen) {
+    if (now - value.at > PLAN_CYCLE_TTL_MS) planCycleSeen.delete(key);
+  }
+  const prev = planCycleSeen.get(corr);
+  const count = prev ? prev.count + 1 : 1;
+  planCycleSeen.set(corr, { count, at: now });
+  return count;
+}
+
 // Spec 035 T005: stable, non-reversible debug correlation tag for one client turn, so a
 // retried/re-dispatched request shares the same comboTraces tag across cycles. Hash of the
 // first user text + message count only — never raw content; best-effort, fail-open.
@@ -2458,7 +2673,7 @@ function bodyCorrelationTag(body) {
   } catch { return "r?"; }
 }
 
-export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS }) {
+export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
   const members = Array.isArray(models) ? models.filter(Boolean) : [];
   const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
   const planner = explicitPlanner || (members.includes("brain") ? "brain" : members[0]);
@@ -2478,17 +2693,20 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
 
   const callWorkers = async (workerBody, trace = null, traceIdx = 1) => {
     let lastRes = null;
+    const forward = { signal, attemptTimeoutMs, hedgeDelayMs, midStreamRecovery };
     for (const w of workerOrder) {
       if (trace) trace.trying(traceIdx, w);
-      const res = trace
-        ? await trace.run(traceIdx, () => handleSingleModel(workerBody, w, false))
-        : await handleSingleModel(workerBody, w, false);
+      const call = () => handleSingleModel(workerBody, w, false, forward);
+      // Per-attempt timeout parity with handleComboChat/handleOrchestrateChat: a hung
+      // worker falls through to the next worker inside the configured budget.
+      const runCall = () => (attemptTimeoutMs > 0 ? withTimeout(Promise.resolve().then(call), attemptTimeoutMs) : call());
+      const res = trace ? await trace.run(traceIdx, runCall) : await runCall();
       if (res?.ok) {
         markPanel(comboName, w, true, 200, dropFails);
         if (trace) trace.answered(traceIdx, true);
         return res;
       }
-      const code = res?.status ?? 500;
+      const code = res?.__timeout ? 504 : res?.status ?? 500;
       const { text, upstreamStatus } = res ? await errInfo(res) : { text: "", upstreamStatus: null };
       markPanel(comboName, w, false, code, dropFails, text, upstreamStatus);
       if (trace) trace.failed(traceIdx, code, text || undefined);
@@ -2507,9 +2725,8 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     return callWorkers(body);
   }
 
-  const plannerTimeoutMs = Number(tuning?.plannerTimeoutMs) > 0
-    ? Number(tuning.plannerTimeoutMs)
-    : ORCHESTRATE_DEFAULTS.plannerTimeoutMs;
+  const planOpts = resolvePlanExecuteOptions(tuning);
+  const plannerTimeoutMs = planOpts.plannerTimeoutMs;
 
   const { tools, tool_choice, stream_options, ...rest } = body;
   const base = { ...rest, stream: false };
@@ -2517,11 +2734,35 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   else if (Array.isArray(base.input)) base.input = flattenToolHistory(base.input);
 
   const corr = bodyCorrelationTag(body);
-  log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" cycle start corr=${corr} entry=fresh planner=${planner} timeoutMs=${plannerTimeoutMs} workers=${workerOrder.join(">")}`);
+  const cycleCount = nextPlanCycleCount(corr);
+
+  // FR-003 (spec 035): opt-in fast path for short, simple, tool-free fresh turns. Complex
+  // or agentic turns keep full planning; disabled by default so behaviour is unchanged.
+  const fp = planOpts.fastPath;
+  const hasTools = (Array.isArray(body?.tools) && body.tools.length > 0) || body?.tool_choice !== undefined;
+  const fastPath = fp.enabled
+    && (!fp.requireNoTools || !hasTools)
+    && fastPathInputChars(body) <= fp.maxInputChars
+    && getTaskLevel(body) <= fp.maxTaskLevel;
+  if (fastPath) {
+    log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" fast-path corr=${corr} cycle=${cycleCount} → worker=${workerOrder[0]} (skip planning)`);
+    const trace = startComboTrace(comboName, "plan-execute", [workerOrder[0]], {
+      corr,
+      entry: "fast-path",
+      cycleCount,
+      planner: { model: null, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
+    });
+    const finalRes = await callWorkers(body, trace, 0);
+    trace.end(finalRes?.ok ? "answered" : "failed");
+    return finalRes;
+  }
+
+  log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" cycle start corr=${corr} cycle=${cycleCount} entry=fresh planner=${planner} timeoutMs=${plannerTimeoutMs} workers=${workerOrder.join(">")}`);
   const trace = startComboTrace(comboName, "plan-execute", [planner, workerOrder[0]], {
     corr,
     entry: "fresh",
-    planner: { model: planner, timeoutMs: plannerTimeoutMs, maxTokens: ORCHESTRATE_DEFAULTS.plannerMaxTokens },
+    cycleCount,
+    planner: { model: planner, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
   });
   trace.trying(0, planner);
 
@@ -2532,9 +2773,7 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   // planner timeout. Raise a floor only (never lower a larger client budget), and set the token
   // field the request already uses so we do not emit mutually-exclusive max_tokens and
   // max_completion_tokens fields.
-  const plannerBudget = Number(tuning?.plannerMaxTokens) > 0
-    ? Number(tuning.plannerMaxTokens)
-    : ORCHESTRATE_DEFAULTS.plannerMaxTokens;
+  const plannerBudget = planOpts.plannerMaxTokens;
   const plannerTokenOverrides = {};
   if ("max_completion_tokens" in base) {
     plannerTokenOverrides.max_completion_tokens = Math.max(Number(base.max_completion_tokens) || 0, plannerBudget);
@@ -2545,19 +2784,41 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     ...appendUserTurn(base, buildBrainPlanPrompt()),
     ...plannerTokenOverrides,
     [SKIP_RESPONSE_CACHE]: true,
+    [PANEL_CONTINUATION]: planOpts.continuation,
   };
+  const plannerStartedAt = Date.now();
   const planRes = await withTimeout(
-    trace.run(0, () => handleSingleModel(planBody, planner, true)),
+    trace.run(0, () => handleSingleModel(planBody, planner, true, { signal, midStreamRecovery })),
     plannerTimeoutMs
   );
+  const plannerMs = Date.now() - plannerStartedAt;
+  const plannerTruncated = (json) => {
+    try {
+      return json?.choices?.[0]?.finish_reason === "length"
+        || json?.stop_reason === "max_tokens"
+        || (json?.status === "incomplete" && json?.incomplete_details?.reason === "max_output_tokens");
+    } catch { return false; }
+  };
+  const notePlanner = (status, json = null) => {
+    trace.note?.(0, {
+      plannerStatus: status,
+      plannerMs,
+      plannerBudgetMs: plannerTimeoutMs,
+      plannerOutputBudgetTokens: plannerBudget,
+      plannerTruncated: Boolean(json && plannerTruncated(json)),
+      plannerContinuationHops: Number(json?.__continuationHops) || 0,
+    });
+  };
 
   if (planRes?.ok) {
     markPanel(comboName, planner, true, 200, dropFails);
     const json = await planRes.clone().json().catch(() => null);
     planText = (extractPanelText(json) || "").trim();
     if (planText) {
+      notePlanner("ok", json);
       trace.answered(0, true);
     } else {
+      notePlanner("empty", json);
       trace.failed(0, 200, "empty plan");
     }
   } else {
@@ -2566,6 +2827,7 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       ? { text: "", upstreamStatus: null }
       : await errInfo(planRes);
     markPanel(comboName, planner, false, code, dropFails, text, upstreamStatus);
+    notePlanner(planRes?.__timeout ? "timeout" : "error");
     trace.failed(0, code, planRes?.__timeout ? "timeout" : (planRes?.__error?.message || text || undefined));
     log?.warn?.("PLAN-EXECUTE", `Combo "${comboName}" | brain=${planner} failed (${code}), falling back to worker=${workerOrder[0]}`);
   }

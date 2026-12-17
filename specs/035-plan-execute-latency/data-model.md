@@ -11,16 +11,16 @@ Stored under `settings.comboStrategies.<comboName>` (for this feature: `auto`). 
 | Key | Type | Default | Status / source |
 |---|---|---|---|
 | `orchestrateTuning.plannerTimeoutMs` | number (ms) | `60000` (`ORCHESTRATE_DEFAULTS.plannerTimeoutMs`, `combo.js:2031`) | **Existing read path** for plan-execute via `chat.js:368/587` ternary → `tuning` → `combo.js:2486`. Set `auto` to ~12000–15000. |
-| `orchestrateTuning.plannerMaxTokens` | number (output tokens) | proposed safe default ~1024–2048 | **New (code change, FR-001).** Planner currently inherits the client `max_tokens`; this gives the planner panel its own sufficient budget. |
-| `fastPath.enabled` | boolean | `false` until tuned | **New (FR-003).** Skip/tightly-bound planning for simple fresh turns. |
-| `fastPath.maxInputChars` | number | conservative default TBD in implementation | **New.** Short/no-tools turn heuristic; complements existing `isFreshUserTurn` (`combo.js:1815`) and `getTaskLevel` (`combo.js:40`). |
-| `fastPath.requireNoTools` | boolean | `true` | **New.** Only fast-path turns without client tools. |
-| `fastPath.maxTaskLevel` | number (L1–L4) | low level only | **New.** Uses existing heuristic level signal (`SMART_SIGNAL`, `combo.js:948`). |
-| `continuation.panelMaxHops` | number (legs) | proposed `1–2` for planner panels | **New (FR-005).** Answer continuation keeps the global/env default; planner panels are bounded separately. Global env `COMBO_CONTINUE_MAX_HOPS` already exists (`lengthContinuation.js:11`, default `4`). |
-| `continuation.maxAddedMs` | number (ms) | proposed bounded value | **New (FR-005).** Wall-clock cap across continuation legs for a panel/turn. |
-| `echo.blockMarkers` | string[] | built-in conservative markers | **New (FR-007).** Internal wrappers/fragments such as `[EXECUTION PLAN FROM BRAIN]`, `You are the BRAIN`, selection fragments (`skipped: none`, `add when:`). Config/constant sourced; fail-open on filter error. |
+| `orchestrateTuning.plannerMaxTokens` | number (output tokens) | `2048` (`ORCHESTRATE_DEFAULTS.plannerMaxTokens`) | **Implemented (FR-001).** Planner body gets a floor of this budget; the worker keeps the client cap. |
+| `fastPath.enabled` | boolean | `false` | **Implemented (FR-003).** Opt-in; existing plan-execute combos keep full planning. |
+| `fastPath.maxInputChars` | number | `4000` | **Implemented.** Current-user-turn text length limit. |
+| `fastPath.requireNoTools` | boolean | `true` | **Implemented.** Tool-bearing turns always plan. |
+| `fastPath.maxTaskLevel` | number (L1–L4) | `2` | **Implemented.** Uses the existing `getTaskLevel()` heuristic. |
+| `continuation.panelMaxHops` | number (legs) | `0` (no override) | **Implemented (FR-005).** When > 0, nested combos use it for the planner/panel answer via the `PANEL_CONTINUATION` symbol. |
+| `continuation.maxAddedMs` | number (ms) | `0` (no override) | **Implemented (FR-005).** Hard wall-clock cap across continuation legs in `continueOnLength`/`continueJsonOnLength`. |
+| `echo.blockMarkers` | string[] (constant) | built-in conservative markers | **Implemented (FR-007)** as `detectInternalEchoMarker()` in `responseNormalize.js`: strong markers (`[EXECUTION PLAN FROM BRAIN]`, `You are the BRAIN`, `You are the PLANNER…`) plus weak routing fragments only with plan context. |
 
-Target example (illustrative; only `plannerTimeoutMs` is honored by current code — the rest are the target contract implemented by plan.md workstreams): see [`contracts/orchestrate-tuning.target.example.json`](./contracts/orchestrate-tuning.target.example.json).
+Target example (all keys below are now read by `resolvePlanExecuteOptions()`): see [`contracts/orchestrate-tuning.target.example.json`](./contracts/orchestrate-tuning.target.example.json).
 
 ## 2. Request Orchestration Trace (existing JSON, additive optional fields)
 
@@ -29,12 +29,12 @@ Target example (illustrative; only `plannerTimeoutMs` is honored by current code
 - Existing: `id`, `combo`, `strategy` (`plan-execute` / `smart` / …), `startedAt`, `endedAt`, `status` (`answered` / `failed`), `cost`, `attempts[]`.
 - `attempts[]` existing: `{ model, status, code, reason, ms, cost, tokens:{in,out}, assignment, at, kind }`.
 - Additive optional fields for FR-004/FR-008/SC-002 (all inside existing JSON, no migration):
-  - `cycleCount` (number) — full plan-execute cycles for one client turn/correlation id; target ≤ 1 unless explicit client retry.
-  - `planner: { model, status, budgetMs, ms, outputBudgetTokens, truncated, continuationHops }`.
-  - `continuationHops` (number), `continuationLegs[]` (model + ms + reason).
-  - `workerFallbacks[]` (already derivable from attempts; kept consistent).
-  - `echoBlocked` (boolean) + `echoMarker` (matched marker class only, never the full internal prompt/secret).
-  - `correlationId` / client nonce (the unique request marker already used in messages; do not store API keys).
+  - `cycleCount` (number) — process-local plan-execute cycles for one correlation tag (15 s TTL); **implemented** as a debug/verification signal, not a hard block (explicit retries are legitimate).
+  - `entry` (`fresh` | `fast-path`) and `corr` — **implemented**.
+  - planner outcome fields: `plannerStatus`, `plannerMs`, `plannerBudgetMs`, `plannerOutputBudgetTokens`, `plannerTruncated` — **implemented**; `plannerContinuationHops` is reserved (always 0 until the stream wrapper exposes hops).
+  - `echoBlocked` (boolean) + `echoMarker` (matched class only) — **implemented** on combo echo failover.
+  - `probe` (`won` | `cancelled` | `failed`) — **implemented** for spec 034 parallel probing.
+  - `continuationHops` / `continuationLegs[]` — still open (no trace handle inside the stream wrapper).
 
 `requestDetails.data` remains the per-upstream-call JSON (`provider`, `model`, `status`, `latency`, `tokens`, `request.messages`, error). Continuation legs are identifiable by the appended assistant partial + `CONTINUE_PROMPT` user turn. No schema change; new keys are optional and older rows simply lack them.
 
