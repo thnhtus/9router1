@@ -233,6 +233,8 @@ const bailReason = (hasTools, maxHops) => (hasTools ? "cut-off tool call" : `hop
 
 export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   if (!response?.body || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  // Client cap set: do not continue past the requested max_tokens / max_completion_tokens.
+  if (Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0) > 0) return response;
   const startedAt = Date.now();
   const enc = new TextEncoder();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
@@ -606,6 +608,8 @@ function mergeJsonResult(first, last, fmt, text, usage) {
 export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   const ct = response?.headers?.get?.("content-type") || "";
   if (!ct.includes("application/json") || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  // Client cap set: do not continue past the requested max_tokens / max_completion_tokens.
+  if (Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0) > 0) return response;
   const startedAt = Date.now();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
   const first = await response.clone().json().catch(() => null);

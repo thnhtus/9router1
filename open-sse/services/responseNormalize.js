@@ -426,6 +426,9 @@ const INTERNAL_ECHO_STRONG = [
   { class: "execution_plan_wrapper", re: /\[\s*EXECUTION PLAN FROM BRAIN\s*\]/i },
   { class: "brain_system_prompt", re: /You are the BRAIN\b/i },
   { class: "planner_system_prompt", re: /You are the PLANNER of a multi-agent team/i },
+  // Plain-text tool/plan wrapper emitted by models (observed live 2026-12-17: a
+  // worker answered with an "[explore tool call]" block instead of an answer).
+  { class: "explore_tool_call", re: /\[\s*explore tool call\s*\]/i },
 ];
 const INTERNAL_ECHO_WEAK = [
   { class: "selection_fragment", re: /\bskipped\s*:\s*none\b/i },

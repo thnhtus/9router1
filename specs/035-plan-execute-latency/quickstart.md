@@ -155,3 +155,15 @@ this feature's code scope). Global continuation hops remain `COMBO_CONTINUE_MAX_
   worker fail-open observed); auto simple ×3 with fast-path = 13.63/9.31/19.86 s (median 13.63 s,
   `entry=fast-path`); worker = 0.79 s with parallel probe (`probe: won` + `probe: cancelled`); zero
   internal echo markers in client responses.
+
+## 6. Smoke-test follow-up fixes (2026-12-17)
+
+- **Internal wrapper leak**: added strong marker `explore_tool_call` (`/\[\s*explore tool call\s*\]/i`)
+  to `detectInternalEchoMarker`; a response containing that block is treated as an echo and failed over.
+- **Client output cap**: `continueOnLength` / `continueJsonOnLength` now return the truncated response
+  unchanged when the request sets `max_tokens` or `max_completion_tokens`, so multi-leg continuation
+  can no longer exceed the client's requested cap (observed live: cap=20 returned 56 tokens).
+- Rebuilt standalone and restarted port 20128; targeted suite 184 tests pass, eslint clean.
+  Live retests: explain-bullets request answered with real bullets after rebuild; `max_tokens=20`
+  retest returned `finish_reason=length` with `completion_tokens=20` and no continuation beyond 20
+  (content empty because all 20 tokens were reasoning).

@@ -176,6 +176,18 @@ describe("usage + other formats", () => {
     expect(r).toContain("response.completed");
   });
 
+  it("does not continue when client set max_tokens", async () => {
+    let called = 0;
+    const first = sse([frame({ content: "a" }), frame({}, "length")]);
+    const out = continueOnLength(first, {
+      body: { ...body, max_tokens: 20 }, models: ["a", "b"], from: 0, maxHops: 4,
+      handleSingleModel: async () => { called++; return sse([frame({ content: "b" }), frame({}, "stop")]); },
+    });
+    const r = await collect(out);
+    expect(called).toBe(0);
+    expect(r.text).toBe("a");
+  });
+
   it("joins non-stream OpenAI JSON legs and sums usage", async () => {
     const first = json({ choices: [{ message: { role: "assistant", content: "Hello " }, finish_reason: "length" }], usage: { prompt_tokens: 2, completion_tokens: 4 } });
     const out = await continueJsonOnLength(first, { body: { messages: body.messages }, models: ["a", "b"], from: 0, handleSingleModel: async () => json({ choices: [{ message: { content: "world" }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } }) });
@@ -183,6 +195,17 @@ describe("usage + other formats", () => {
     expect(j.choices[0].message.content).toBe("Hello world");
     expect(j.choices[0].finish_reason).toBe("stop");
     expect(j.usage).toEqual({ prompt_tokens: 5, completion_tokens: 6 });
+  });
+
+  it("does not continue JSON when client set max_tokens", async () => {
+    let called = 0;
+    const first = json({ choices: [{ message: { content: "Hello" }, finish_reason: "length" }], usage: { prompt_tokens: 2, completion_tokens: 4 } });
+    const out = await continueJsonOnLength(first, {
+      body: { messages: body.messages, max_tokens: 20 }, models: ["a", "b"], from: 0,
+      handleSingleModel: async () => { called++; return json({ choices: [{ message: { content: " world" }, finish_reason: "stop" }] }); },
+    });
+    expect(called).toBe(0);
+    expect(out).toBe(first);
   });
 
   it("passes complete non-stream JSON through untouched", async () => {
