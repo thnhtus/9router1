@@ -514,7 +514,7 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
   if (failed) { m.errSeq = s.seq; m.fail = (m.fail || 0) + 1; if (errKind) m.lastFailKind = errKind; }
   // A success is evidence, not proof: decrement the removal counter instead of resetting it,
   // so a member that mostly fails (6353 fails / 131 ok) cannot clear its streak with one answer.
-  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; delete m.deprecated; m.ok = (m.ok || 0) + 1; m.failStreak = Math.max(0, (m.failStreak || 0) - 1); delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; }
+  else { delete m.errSeq; delete m.removedAt; delete m.lastDeadKind; delete m.lastFailKind; delete m.deprecated; m.ok = (m.ok || 0) + 1; m.failStreak = Math.max(0, (m.failStreak || 0) - 1); delete m.lastError; delete m.lastErrorAt; delete m.benchUntil; m.benchFails = 0; m.lastSuccessAt = new Date().toISOString(); }
   if (errText) {
     m.lastError = String(errText).slice(0, 500);
     m.lastErrorAt = new Date().toISOString();
@@ -555,6 +555,13 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
 }
 
 /** Members currently benched (recently failed), with the remaining window in ms. */
+/** Whether a member is currently benched. */
+export function isMemberBenched(comboName, model, now = Date.now()) {
+  const s = comboFairness.get(comboName);
+  if (!s) return false;
+  return (s.members.get(model)?.benchUntil || 0) > now;
+}
+
 export function getComboBench(comboName, now = Date.now()) {
   const s = comboFairness.get(comboName);
   const out = {};
@@ -568,7 +575,7 @@ export function getComboBench(comboName, now = Date.now()) {
  * when every healthy member fails). Healthy members keep the incoming order; `keepHead`
  * (forced lane / session sticky) stays first.
  */
-export function benchOrdered(models, comboName, keepHead = null, now = Date.now()) {
+export function benchOrdered(models, comboName, keepHead = null, now = Date.now(), skipBenched = false) {
   const s = comboFairness.get(comboName);
   if (!Array.isArray(models) || models.length <= 1 || !s) return models;
   const hard = keepHead && models.includes(keepHead) ? keepHead : null;
@@ -580,6 +587,7 @@ export function benchOrdered(models, comboName, keepHead = null, now = Date.now(
     else ok.push(m);
   }
   if (!benched.length) return models;
+  if (skipBenched && ok.length) return [...(hard ? [hard] : []), ...ok];
   return [...(hard ? [hard] : []), ...ok, ...benched];
 }
 
@@ -2021,6 +2029,11 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 const ORCHESTRATE_DEFAULTS = {
   maxSubtasks: 6,
   plannerTimeoutMs: 60000,
+  // Dedicated OUTPUT token budget for the internal planner/panel call. The planner must not
+  // inherit a tiny client answer cap (which truncates plans and triggers length-continuation
+  // chaining across slow planner members). Overridable per combo via
+  // comboStrategies[name].orchestrateTuning.plannerMaxTokens (spec 035 FR-001).
+  plannerMaxTokens: 2048,
   workerTimeoutMs: 120000,
   reviewRounds: 0,
   maxTokens: 0,
@@ -2426,6 +2439,25 @@ function buildWorkerExecutionPrompt(planText) {
  * @param {Object} [options.tuning] - Optional { plannerTimeoutMs }
  * @returns {Promise<Response>}
  */
+// Spec 035 T005: stable, non-reversible debug correlation tag for one client turn, so a
+// retried/re-dispatched request shares the same comboTraces tag across cycles. Hash of the
+// first user text + message count only — never raw content; best-effort, fail-open.
+function bodyCorrelationTag(body) {
+  try {
+    const msgs = Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.input) ? body.input : [];
+    const first = msgs.find((m) => m && (m.role === "user" || m.type === "message")) || msgs[0];
+    let text = "";
+    const c = first?.content ?? first?.text;
+    if (typeof c === "string") text = c;
+    else if (Array.isArray(c)) text = c.map((p) => (typeof p?.text === "string" ? p.text : "")).join(" ");
+    else if (c && typeof c === "object") text = JSON.stringify(c);
+    text = String(text || "").slice(0, 500);
+    let h = 0;
+    for (let i = 0; i < text.length; i++) { h = ((h << 5) - h + text.charCodeAt(i)) | 0; }
+    return "r" + (h >>> 0).toString(36) + ":" + msgs.length;
+  } catch { return "r?"; }
+}
+
 export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS }) {
   const members = Array.isArray(models) ? models.filter(Boolean) : [];
   const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
@@ -2484,11 +2516,36 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   if (Array.isArray(base.messages)) base.messages = flattenToolHistory(base.messages);
   else if (Array.isArray(base.input)) base.input = flattenToolHistory(base.input);
 
-  const trace = startComboTrace(comboName, "plan-execute", [planner, workerOrder[0]]);
+  const corr = bodyCorrelationTag(body);
+  log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" cycle start corr=${corr} entry=fresh planner=${planner} timeoutMs=${plannerTimeoutMs} workers=${workerOrder.join(">")}`);
+  const trace = startComboTrace(comboName, "plan-execute", [planner, workerOrder[0]], {
+    corr,
+    entry: "fresh",
+    planner: { model: planner, timeoutMs: plannerTimeoutMs, maxTokens: ORCHESTRATE_DEFAULTS.plannerMaxTokens },
+  });
   trace.trying(0, planner);
 
   let planText = "";
-  const planBody = { ...appendUserTurn(base, buildBrainPlanPrompt()), [SKIP_RESPONSE_CACHE]: true };
+  // FR-001 (spec 035): give the internal planner its own output budget and never let a tiny
+  // client answer cap (e.g. max_tokens=60/400) truncate the plan — a truncated planner response
+  // drives length-continuation legs across slow planner members and can consume the whole
+  // planner timeout. Raise a floor only (never lower a larger client budget), and set the token
+  // field the request already uses so we do not emit mutually-exclusive max_tokens and
+  // max_completion_tokens fields.
+  const plannerBudget = Number(tuning?.plannerMaxTokens) > 0
+    ? Number(tuning.plannerMaxTokens)
+    : ORCHESTRATE_DEFAULTS.plannerMaxTokens;
+  const plannerTokenOverrides = {};
+  if ("max_completion_tokens" in base) {
+    plannerTokenOverrides.max_completion_tokens = Math.max(Number(base.max_completion_tokens) || 0, plannerBudget);
+  } else {
+    plannerTokenOverrides.max_tokens = Math.max(Number(base.max_tokens) || 0, plannerBudget);
+  }
+  const planBody = {
+    ...appendUserTurn(base, buildBrainPlanPrompt()),
+    ...plannerTokenOverrides,
+    [SKIP_RESPONSE_CACHE]: true,
+  };
   const planRes = await withTimeout(
     trace.run(0, () => handleSingleModel(planBody, planner, true)),
     plannerTimeoutMs

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { handlePlanExecuteChat } from "../../open-sse/services/combo.js";
+import { listComboTraces } from "../../open-sse/services/comboTrace.js";
 import { SKIP_RESPONSE_CACHE, shouldBypassResponseCache } from "../../open-sse/services/responseCache.js";
 
 const log = { info: () => {}, warn: () => {}, debug: () => {} };
@@ -175,5 +176,78 @@ describe("plan-execute combo", () => {
       bypass: true,
       reason: "internal_bypass",
     });
+  });
+
+  it("gives the planner its own output budget, flooring a small client max_tokens without changing the worker body", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model, isPanel) => {
+      calls.push({ model, isPanel, max_tokens: body.max_tokens, max_completion_tokens: body.max_completion_tokens });
+      if (model === "brain") return okResponse("Plan: one concise step");
+      return okResponse("worker answer");
+    });
+
+    const res = await handlePlanExecuteChat({
+      body: { model: "auto", stream: false, max_tokens: 60, messages: [{ role: "user", content: "Reply with one short sentence. Ref nonce-x" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls.map((c) => c.model)).toEqual(["brain", "worker"]);
+    // Planner (brain, panel) gets the dedicated floor, not the client's 60-token answer cap.
+    expect(calls[0].isPanel).toBe(true);
+    expect(calls[0].max_tokens).toBeGreaterThanOrEqual(2048);
+    expect(calls[0].max_completion_tokens).toBeUndefined();
+    // Worker execution leg preserves the client-requested answer cap.
+    expect(calls[1].isPanel).toBe(false);
+    expect(calls[1].max_tokens).toBe(60);
+  });
+
+  it("floors max_completion_tokens when the client uses that field without adding max_tokens", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push({ model, max_tokens: body.max_tokens, max_completion_tokens: body.max_completion_tokens });
+      if (model === "brain") return okResponse("Plan: step");
+      return okResponse("done");
+    });
+
+    await handlePlanExecuteChat({
+      body: { stream: false, max_completion_tokens: 40, messages: [{ role: "user", content: "Hi" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto",
+    });
+
+    const brain = calls.find((c) => c.model === "brain");
+    expect(brain.max_completion_tokens).toBeGreaterThanOrEqual(2048);
+    expect(brain.max_tokens).toBeUndefined();
+  });
+
+  it("records a stable correlation tag and planner budget on the plan-execute trace (T005)", async () => {
+    const handleSingleModel = vi.fn(async (body, model) => {
+      if (model === "brain") return okResponse("Plan: one step");
+      return okResponse("worker done");
+    });
+    const comboName = "auto-corr-035";
+    const res = await handlePlanExecuteChat({
+      body: { stream: false, max_tokens: 60, messages: [{ role: "user", content: "corr nonce abc123 please answer" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName,
+    });
+    expect(res.ok).toBe(true);
+    const run = listComboTraces().find((r) => r.combo === comboName);
+    expect(run).toBeTruthy();
+    expect(typeof run.attempts[0].corr).toBe("string");
+    expect(run.attempts[0].corr.length).toBeGreaterThan(0);
+    for (const a of run.attempts) expect(a.corr).toBe(run.attempts[0].corr);
+    expect(run.attempts[0].entry).toBe("fresh");
+    expect(run.attempts[0].plannerModel).toBe("brain");
+    expect(run.attempts[0].plannerBudgetMs).toBe(60000);
+    expect(run.attempts[0].plannerMaxTokens).toBe(2048);
   });
 });

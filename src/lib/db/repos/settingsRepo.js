@@ -16,6 +16,13 @@ const DEFAULT_SETTINGS = {
   quotaVisibility: {},
   comboStrategy: "fallback",
   comboStickyRoundRobinLimit: 1,
+  comboFailoverFastFailMs: 8000,
+  comboFailoverSkipBenched: true,
+  comboFailoverDeadThreshold: 3,
+  comboFailoverHedgeDelayMs: 1500,
+  comboFailoverMaxInFlight: 2,
+  comboFailoverProbeThreshold: 20,
+  comboFailoverProbeMaxParallel: 4,
   comboStrategies: {},
   capacityAdapter: {
     vision: { enabled: true, roundRobin: false, models: [] },
