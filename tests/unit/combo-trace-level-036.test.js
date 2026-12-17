@@ -77,6 +77,22 @@ describe("combo trace level (036)", () => {
     expect(byComboLevel.a.L1.count).toBe(1);
     expect(byComboLevel.a.L4.count).toBe(1);
   });
+
+  it("summarizeTraces tolerates legacy ISO timestamps and malformed rows", async () => {
+    const { summarizeTraces } = await import("../../open-sse/services/comboTrace.js");
+    const now = Date.parse("2026-12-17T00:00:10.000Z");
+    const runs = [
+      { combo: "a", level: "L2", startedAt: "2026-12-17T00:00:00.000Z", endedAt: "2026-12-17T00:00:04.000Z" },
+      { combo: "a", level: null, startedAt: null, endedAt: null },
+    ];
+    const { byLevel } = summarizeTraces(runs, now);
+    expect(byLevel.L2.count).toBe(1);
+    expect(byLevel.L2.avgMs).toBe(4000);
+    expect(byLevel.L2.maxMs).toBe(4000);
+    expect(byLevel.unknown.count).toBe(1);
+    expect(byLevel.unknown.avgMs).toBeNull();
+    expect(summarizeTraces([], now).byLevel.L1).toEqual({ count: 0, avgMs: null, maxMs: null });
+  });
 });
 
 describe("combo trace provenance with Jev (036 US2)", () => {

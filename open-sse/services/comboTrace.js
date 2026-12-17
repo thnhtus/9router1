@@ -172,22 +172,33 @@ export function summarizeTraces(runs = listComboTraces(), now = Date.now()) {
   const empty = () => ({ count: 0, avgMs: null, maxMs: null });
   const byLevel = { L1: empty(), L2: empty(), L3: empty(), L4: empty(), unknown: empty() };
   const byComboLevel = {};
+  // Legacy rows may store ISO timestamps instead of epoch ms; coerce both, never NaN.
+  const toMs = (v) => {
+    if (v == null || v === "") return NaN;
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+    const d = Date.parse(String(v));
+    return Number.isFinite(d) ? d : NaN;
+  };
   const add = (bucket, ms) => {
     bucket.count += 1;
+    if (!Number.isFinite(ms)) return; // malformed timestamps: count the run, skip latency
     bucket.maxMs = bucket.maxMs == null ? ms : Math.max(bucket.maxMs, ms);
     bucket.totalMs = (bucket.totalMs || 0) + ms;
-    bucket.avgMs = Math.round(bucket.totalMs / bucket.count);
+    bucket.avgMs = Math.round(bucket.totalMs / (bucket._n = (bucket._n || 0) + 1));
   };
   for (const run of runs || []) {
-    if (!run || run.startedAt == null) continue;
-    const ms = Math.max(0, (run.endedAt ?? now) - run.startedAt);
+    if (!run) continue;
+    const start = toMs(run.startedAt);
+    const end = run.endedAt == null ? now : toMs(run.endedAt);
+    const ms = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : NaN;
     const level = LEVELS.includes(run.level) ? run.level : "unknown";
     add(byLevel[level], ms);
     const combo = String(run.combo ?? "unknown");
     byComboLevel[combo] ||= { L1: empty(), L2: empty(), L3: empty(), L4: empty(), unknown: empty() };
     add(byComboLevel[combo][level], ms);
   }
-  for (const b of Object.values(byLevel)) delete b.totalMs;
-  for (const perCombo of Object.values(byComboLevel)) for (const b of Object.values(perCombo)) delete b.totalMs;
+  for (const b of Object.values(byLevel)) { delete b.totalMs; delete b._n; }
+  for (const perCombo of Object.values(byComboLevel)) for (const b of Object.values(perCombo)) { delete b.totalMs; delete b._n; }
   return { byLevel, byComboLevel };
 }
