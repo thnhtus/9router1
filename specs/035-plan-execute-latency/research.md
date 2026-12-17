@@ -82,3 +82,11 @@ Nested `brain` smart combo deepseek member durations in the same window: 5.0 / 1
   narrow fix (T013/T014 stay open).
 - `continuationHops` is not yet exposed because `lengthContinuation.js` has no combo-trace handle; planner
   continuation hops are reserved as `plannerContinuationHops` (currently 0).
+
+## Final pass outcome (2026-12-17 evening)
+
+T005 is now complete (`onHops` → `continuationHops`, `plannerContinuationHops`). T013/T014 were resolved
+without the unsafe `skipContinue` threading: a WeakSet of executed request bodies skips planning only on
+a same-object re-dispatch (`entry=reentry-skipped`), while client retries with a new body plan normally.
+Config lever applied via settings API and live-verified after rebuilding/restarting the existing server
+(port 20128) — see quickstart.md §5.

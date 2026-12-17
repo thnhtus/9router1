@@ -231,7 +231,7 @@ const hasContinuationInput = (body) => Array.isArray(body?.messages) || body?.in
 // Why a length stop is passed through to the client instead of continued (logged so the cause is visible).
 const bailReason = (hasTools, maxHops) => (hasTools ? "cut-off tool call" : `hop limit ${maxHops} reached`);
 
-export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
+export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   if (!response?.body || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
   const startedAt = Date.now();
   const enc = new TextEncoder();
@@ -467,6 +467,7 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
       return false;
     }
     hops++;
+    try { onHops?.(hops, cutReason); } catch { /* tracing must never break the stream */ }
     const contBody = buildContBody(body, text, undefined, cutReason);
     const maxAttempts = models.length > 1 ? models.length - 1 : 1;
     let res = null;
@@ -602,7 +603,7 @@ function mergeJsonResult(first, last, fmt, text, usage) {
 }
 
 // Non-stream counterpart (OpenAI chat, Claude, Responses JSON). Loops over legs and merges.
-export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
+export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   const ct = response?.headers?.get?.("content-type") || "";
   if (!ct.includes("application/json") || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
   const startedAt = Date.now();
@@ -628,6 +629,7 @@ export async function continueJsonOnLength(response, { body, models, from, handl
       break;
     }
     hops++;
+    try { onHops?.(hops, leg.cutReason || "length"); } catch { /* tracing must never break the loop */ }
     const reason = leg.cutReason || "length";
     const contBody = buildContBody(body, text, false, reason);
     const maxAttempts = models.length > 1 ? models.length - 1 : 1;

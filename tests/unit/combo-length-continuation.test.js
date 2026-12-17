@@ -49,6 +49,19 @@ describe("continueOnLength", () => {
     expect(r.text).toBe("thirteen, fourteen, fifteen");
   });
 
+  it("reports each continuation hop through onHops", async () => {
+    const hops = [];
+    let n = 0;
+    const leg = () => sse([frame({ content: `p${n++}` }), frame({}, "length"), "data: [DONE]\n\n"]);
+    const out = continueOnLength(leg(), {
+      body, models: ["a", "b"], from: 0, maxHops: 2,
+      onHops: (h, reason) => hops.push([h, reason]),
+      handleSingleModel: async () => leg(),
+    });
+    await collect(out);
+    expect(hops).toEqual([[1, "length"], [2, "length"]]);
+  });
+
   it("stops continuation when the maxAddedMs wall-clock budget is reached", async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     let calls = 0;

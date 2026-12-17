@@ -268,8 +268,52 @@ describe("plan-execute combo", () => {
     });
 
     expect(calls[0].model).toBe("brain");
-    expect(calls[0].bounds).toEqual({ panelMaxHops: 1, maxAddedMs: 9000 });
+    expect(calls[0].bounds).toMatchObject({ panelMaxHops: 1, maxAddedMs: 9000 });
+    expect(typeof calls[0].bounds.onHops).toBe("function");
     expect(calls[1].bounds).toBeUndefined();
+  });
+
+  it("skips planning on a same-request re-entry but plans a fresh retry body (FR-004)", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      return okResponse(model === "brain" ? "Plan: step" : "done");
+    });
+    const body = { messages: [{ role: "user", content: "Do the thing" }] };
+
+    await handlePlanExecuteChat({ body, models: ["worker", "brain"], handleSingleModel, log, comboName: "auto-reentry" });
+    await handlePlanExecuteChat({ body, models: ["worker", "brain"], handleSingleModel, log, comboName: "auto-reentry" });
+    expect(calls).toEqual(["brain", "worker", "worker"]);
+    const run = listComboTraces().find((r) => r.combo === "auto-reentry");
+    expect(run?.attempts[0]?.entry).toBe("reentry-skipped");
+
+    // Explicit client retry: a new body object is a legitimate new planning cycle.
+    calls.length = 0;
+    await handlePlanExecuteChat({ body: { ...body }, models: ["worker", "brain"], handleSingleModel, log, comboName: "auto-reentry-retry" });
+    expect(calls).toEqual(["brain", "worker"]);
+  });
+
+  it("records planner continuation hops through the panel callback (FR-008)", async () => {
+    let capturedBounds = null;
+    const handleSingleModel = vi.fn(async (body, model) => {
+      if (model === "brain") capturedBounds = body[PANEL_CONTINUATION];
+      return okResponse(model === "brain" ? "Plan: step" : "done");
+    });
+
+    await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Explain the pipe" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-hops",
+      tuning: { continuation: { panelMaxHops: 1, maxAddedMs: 9000 } },
+    });
+
+    expect(typeof capturedBounds.onHops).toBe("function");
+    capturedBounds.onHops(1, "length");
+    const run = listComboTraces().find((r) => r.combo === "auto-hops");
+    expect(run?.attempts[0]?.plannerContinuationHops).toBe(1);
+    expect(run?.attempts[0]?.continuationHops).toBe(1);
   });
 
   it("fast-paths a short simple tool-free turn when tuning enables it (FR-003)", async () => {

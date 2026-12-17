@@ -137,3 +137,21 @@ this feature's code scope). Global continuation hops remain `COMBO_CONTINUE_MAX_
   server/port was started. Re-measure after a server restart with a healthy provider.
 - `cycleCount` is trace-only (15 s TTL). It surfaces duplicate fresh dispatches but deliberately does not
   block them, because an explicit client retry is indistinguishable from an internal re-dispatch.
+
+## 5. Final pass (2026-12-17 evening)
+
+- `onHops` callback added to `continueOnLength`/`continueJsonOnLength`; combo trace attempts now carry
+  `continuationHops` + `continuationReason`, and plan-execute records `plannerContinuationHops`.
+- Same-request re-entry: `planExecutedBodies` WeakSet skips planning on a re-dispatch of the SAME body
+  object (`entry=reentry-skipped`), while a cloned/new retry body still plans. `skipContinue` was not
+  threaded through provider callbacks (unsafe for legitimate answer continuation).
+- Applied tuning on the live instance (`PATCH /api/settings`, backup in `/tmp/settings-backup-035-*.json`):
+  `plannerTimeoutMs=15000`, `plannerMaxTokens=2048`,
+  `fastPath={enabled:true,maxInputChars:4000,requireNoTools:true,maxTaskLevel:2}`,
+  `continuation={panelMaxHops:1,maxAddedMs:20000}` for `comboStrategies.auto`.
+- Rebuilt `.next/standalone` and restarted the existing server on port 20128.
+- Live evidence (unique nonces): auto complex ×3 = 13.55/23.90/30.77 s (median 23.9 s, planner 5.3-13.8 s,
+  `cycleCount=1`, `plannerStatus=ok`, `plannerTruncated=false`, `entry=fresh`; planner timeout 15 s →
+  worker fail-open observed); auto simple ×3 with fast-path = 13.63/9.31/19.86 s (median 13.63 s,
+  `entry=fast-path`); worker = 0.79 s with parallel probe (`probe: won` + `probe: cancelled`); zero
+  internal echo markers in client responses.

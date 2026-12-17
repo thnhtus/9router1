@@ -30,11 +30,11 @@ Target example (all keys below are now read by `resolvePlanExecuteOptions()`): s
 - `attempts[]` existing: `{ model, status, code, reason, ms, cost, tokens:{in,out}, assignment, at, kind }`.
 - Additive optional fields for FR-004/FR-008/SC-002 (all inside existing JSON, no migration):
   - `cycleCount` (number) — process-local plan-execute cycles for one correlation tag (15 s TTL); **implemented** as a debug/verification signal, not a hard block (explicit retries are legitimate).
-  - `entry` (`fresh` | `fast-path`) and `corr` — **implemented**.
-  - planner outcome fields: `plannerStatus`, `plannerMs`, `plannerBudgetMs`, `plannerOutputBudgetTokens`, `plannerTruncated` — **implemented**; `plannerContinuationHops` is reserved (always 0 until the stream wrapper exposes hops).
+  - `entry` (`fresh` | `fast-path` | `reentry-skipped`) and `corr` — **implemented**.
+  - planner outcome fields: `plannerStatus`, `plannerMs`, `plannerBudgetMs`, `plannerOutputBudgetTokens`, `plannerTruncated`, `plannerContinuationHops` — **implemented**.
   - `echoBlocked` (boolean) + `echoMarker` (matched class only) — **implemented** on combo echo failover.
   - `probe` (`won` | `cancelled` | `failed`) — **implemented** for spec 034 parallel probing.
-  - `continuationHops` / `continuationLegs[]` — still open (no trace handle inside the stream wrapper).
+  - `continuationHops` / `continuationReason` — **implemented** via `onHops` callback from `continueOnLength`/`continueJsonOnLength` into the combo trace attempt; `continuationLegs[]` remains derivable from usage/requestDetails. Same-request re-entry is guarded with a `WeakSet` of executed body objects (`entry=reentry-skipped`); explicit retries with a new body start a new cycle.
 
 `requestDetails.data` remains the per-upstream-call JSON (`provider`, `model`, `status`, `latency`, `tokens`, `request.messages`, error). Continuation legs are identifiable by the appended assistant partial + `CONTINUE_PROMPT` user turn. No schema change; new keys are optional and older rows simply lack them.
 
