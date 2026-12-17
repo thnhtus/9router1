@@ -48,7 +48,7 @@ async function hydrate() {
   return store.hydrating;
 }
 
-export function startComboTrace(combo, strategy, models) {
+export function startComboTrace(combo, strategy, models, meta = null) {
   hydrate().catch(() => {});
   const run = {
     id: ++store.seq,
@@ -60,6 +60,23 @@ export function startComboTrace(combo, strategy, models) {
     cost: null,
     attempts: models.map((model) => ({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null, assignment: null })),
   };
+  // Spec 035 T005: optional additive correlation/planner metadata. Stamped onto attempt
+  // objects so it survives the fixed-column comboTraces persistence via the schemaless
+  // attempts JSON (appendComboTrace stringifies the whole array); existing dashboard readers
+  // ignore unknown keys. Best-effort and fail-open; never affects routing.
+  if (meta) {
+    try {
+      if (meta.corr) for (const a of run.attempts) a.corr = String(meta.corr).slice(0, 80);
+      if (meta.entry) for (const a of run.attempts) a.entry = String(meta.entry);
+      if (meta.planner && run.attempts[0]) {
+        Object.assign(run.attempts[0], {
+          plannerModel: meta.planner.model ?? null,
+          plannerBudgetMs: meta.planner.timeoutMs ?? null,
+          plannerMaxTokens: meta.planner.maxTokens ?? null,
+        });
+      }
+    } catch { /* tracing must never break the hot path */ }
+  }
   store.runs.unshift(run);
   if (store.runs.length > MAX) store.runs.length = MAX;
 
