@@ -57,25 +57,27 @@ async function turn({ combo, comboStrategy = "fallback", smartPolicy = "smart", 
 }
 
 describe("combo backup ordering without Jev", () => {
-  it("benches a repeat 5xx member (shuffle OFF) so it stops leading", async () => {
+  it("demotes a failed 5xx member to the back immediately (shuffle OFF)", async () => {
     const repo = await import("@/lib/db/repos/combosRepo.js");
-    const { getComboBench, COMBO_BENCH_MIN_FAILS } = await import("../../open-sse/services/combo.js");
+    const { getComboBench, COMBO_BENCH_MIN_FAILS, markComboMember } = await import("../../open-sse/services/combo.js");
+    const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
     await repo.createCombo({ name: "benchCombo", models: ["p1/bad", "p2/good"] });
 
     const behavior = (m) => (m === "p1/bad" ? errJson(500, "boom") : okJson());
 
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
-    expect(getComboBench("benchCombo")).toEqual({}); // one blip never benches
+    expect(getComboBench("benchCombo")).toEqual({}); // one blip never benches/skips
 
-    expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
-    expect(getComboBench("benchCombo")["p1/bad"]).toBeGreaterThan(0); // 2 fails (COMBO_BENCH_MIN_FAILS)
-
-    // Third turn: benched member moved to the back → good member answers first, one attempt.
+    // Second turn: the failed member is at the back immediately, so good answers first.
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p2/good"]);
+    expect(getComboBench("benchCombo")).toEqual({});
+    // A second failure still benches (skip-benched can hold it as fallback).
+    markComboMember("benchCombo", "p1/bad", true, false, 5, ERROR_KIND.TRANSIENT, "boom");
+    expect(getComboBench("benchCombo")["p1/bad"]).toBeGreaterThan(0);
     expect(COMBO_BENCH_MIN_FAILS).toBe(2);
   });
 
-  it("benches a repeat 429/quota member (shuffle OFF) so it stops leading", async () => {
+  it("demotes a failed 429/quota member to the back immediately (shuffle OFF)", async () => {
     const repo = await import("@/lib/db/repos/combosRepo.js");
     const { getComboBench, benchMsFor } = await import("../../open-sse/services/combo.js");
     const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
@@ -88,13 +90,12 @@ describe("combo backup ordering without Jev", () => {
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
     expect(getComboBench("benchCombo")).toEqual({}); // one blip never benches
 
-    expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
-    expect(getComboBench("benchCombo")["p1/bad"]).toBeGreaterThan(0);
-
+    // Failed member moved to the back on the very next turn.
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p2/good"]);
+    expect(getComboBench("benchCombo")).toEqual({});
   });
 
-  it("benches a member that THROWS (transport fault) so it stops leading", async () => {
+  it("demotes a member that THROWS (transport fault) to the back immediately", async () => {
     const repo = await import("@/lib/db/repos/combosRepo.js");
     const { getComboBench } = await import("../../open-sse/services/combo.js");
     await repo.createCombo({ name: "benchCombo", models: ["p1/bad", "p2/good"] });
@@ -105,9 +106,8 @@ describe("combo backup ordering without Jev", () => {
     };
 
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
-    expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p1/bad", "p2/good"]);
-    expect(getComboBench("benchCombo")["p1/bad"]).toBeGreaterThan(0);
-
+    expect(getComboBench("benchCombo")).toEqual({});
+    // Thrown member is demoted immediately — next turn good answers first.
     expect(await turn({ combo: ["p1/bad", "p2/good"], behavior })).toEqual(["p2/good"]);
   });
 
@@ -262,5 +262,31 @@ describe("combo backup ordering without Jev", () => {
     expect(events.some((e) => e.kind === "bench" && e.reason === "restoreCombo: p1/a (quota)")).toBe(true);
     expect(events.some((e) => e.kind === "restore" && e.reason === "restoreCombo: p1/a")).toBe(true);
     expect(events.some((e) => (e.reason || "").includes("(old)"))).toBe(false);
+  });
+});
+
+describe("immediate demotion after a single failure (all combo strategies)", () => {
+  it("demoteFailedToBack moves a failed member last and a later success restores order", async () => {
+    const { markComboMember, demoteFailedToBack } = await import("../../open-sse/services/combo.js");
+    const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
+    const c = `demote-${Math.random()}`;
+    markComboMember(c, "p/bad", true, false, 5, ERROR_KIND.TRANSIENT, "500 boom");
+    expect(demoteFailedToBack(["p/bad", "p/good", "p/other"], c)).toEqual(["p/good", "p/other", "p/bad"]);
+    // Forced lane pin (keepHead) stays first.
+    expect(demoteFailedToBack(["p/bad", "p/good"], c, "p/bad")).toEqual(["p/bad", "p/good"]);
+    // A success clears the failure mark → original order allowed again.
+    markComboMember(c, "p/bad", false, false, 5);
+    expect(demoteFailedToBack(["p/bad", "p/good"], c)).toEqual(["p/bad", "p/good"]);
+  });
+
+  it("round-robin combo puts a failed member at the bottom of the next turn order", async () => {
+    const repo = await import("@/lib/db/repos/combosRepo.js");
+    const { markComboMember, demoteFailedToBack, getRotatedModels } = await import("../../open-sse/services/combo.js");
+    const { ERROR_KIND } = await import("../../open-sse/config/errorConfig.js");
+    const c = `rr-demote-${Math.random()}`;
+    await repo.createCombo({ name: c, models: ["p/bad", "p/good"] });
+    const rotated = getRotatedModels(["p/bad", "p/good"], c, "round-robin", 10);
+    markComboMember(c, "p/bad", true, false, 5, ERROR_KIND.TRANSIENT, "timeout");
+    expect(demoteFailedToBack(rotated, c)).toEqual(["p/good", "p/bad"]);
   });
 });

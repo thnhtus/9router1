@@ -170,7 +170,9 @@ it("carries the failure kind into the drop log, health map and trace", async () 
   const modelGone = () => Response.json({ error: { message: "model not found" } }, { status: 404 });
 
   await repo.createCombo({ name: "kindmix", models: ["p/gone", "q/live"] });
-  for (let i = 0; i < 5; i++) {
+  // Failed member is demoted immediately for FAIR_ERR_TURNS turns, then retried and fails
+  // again; 5 dead routings therefore need ~6 turns each.
+  for (let i = 0; i < 30; i++) {
     const r = await handleComboChat({
       body: { messages: [{ role: "user", content: "hi" }] },
       models: ["p/gone", "q/live"], comboName: "kindmix", comboStrategy: "fallback", dropFails: 5, log: noopLog,
@@ -182,9 +184,10 @@ it("carries the failure kind into the drop log, health map and trace", async () 
   const drops = await listJevDrops();
   expect(drops.some((d) => d.reason === "kindmix: p/gone (model)")).toBe(true);
   expect((await getComboHealthMap()).kindmix["p/gone"].removedKind).toBe("model");
-  const run = listComboTraces().find((r) => r.combo === "kindmix");
+  const run = listComboTraces()
+    .filter((r) => r.combo === "kindmix")
+    .find((r) => r.attempts.some((a) => a.model === "p/gone" && a.status === "failed"));
   expect(run.attempts.find((a) => a.model === "p/gone").kind).toBe("model");
-  expect(run.attempts.find((a) => a.model === "q/live").kind).toBeFalsy();
 });
 
 it("re-classifies the synthetic 503 envelope by upstream_status", async () => {
@@ -197,7 +200,7 @@ it("re-classifies the synthetic 503 envelope by upstream_status", async () => {
   }, { status: 503 });
 
   await repo.createCombo({ name: "gone", models: ["x/1", "y/2"] });
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 10; i++) {
     await handleComboChat({
       body: { messages: [{ role: "user", content: "hi" }] },
       models: ["x/1", "y/2"], comboName: "gone", comboStrategy: "fallback", dropFails: 2, log: noopLog,

@@ -437,3 +437,29 @@ describe("plan-execute combo", () => {
     expect(planner.opts.signal).toBe(ac.signal);
   });
 });
+
+describe("plan-execute worker demotion after a timeout", () => {
+  it("moves a timed-out worker to the bottom of the order next turn", async () => {
+    const calls = [];
+    const comboName = `auto-demote-${Math.random()}`;
+    const handleSingleModel = vi.fn(async (body, model, isPanel) => {
+      calls.push({ model, isPanel });
+      if (isPanel && model === "brain") return okResponse(""); // skip planning
+      if (model === "worker") return new Promise((r) => setTimeout(() => r(okResponse("late")), 80));
+      return okResponse("council done");
+    });
+    const body = { messages: [{ role: "user", content: "Do a multi-step task" }] };
+    // Turn 1: worker times out, council answers.
+    const r1 = await handlePlanExecuteChat({ body, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, attemptTimeoutMs: 15 });
+    expect(r1.ok).toBe(true);
+    const workerCallsTurn1 = calls.filter((c) => c.model === "worker").length;
+    expect(workerCallsTurn1).toBe(1);
+    expect(calls.at(-1).model).toBe("council");
+    // Turn 2 (new body object): worker was demoted to the bottom, so council runs first
+    // (and answers, so worker is never attempted on this turn).
+    calls.length = 0;
+    const r2 = await handlePlanExecuteChat({ body: { ...body }, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, attemptTimeoutMs: 15 });
+    expect(r2.ok).toBe(true);
+    expect(calls.filter((c) => !c.isPanel).map((c) => c.model)).toEqual(["council"]);
+  });
+});

@@ -750,6 +750,31 @@ export function fairnessOrdered(models, comboName, keepHead = null, softHead = n
 }
 
 /**
+ * Move members that failed recently to the back of the order immediately (first failure,
+ * all combo strategies). A member stays at the back until it answers successfully again
+ * (markComboMember success clears errSeq). `keepHead` (forced lane pin) is never moved.
+ */
+export function demoteFailedToBack(models, comboName, keepHead = null, now = Date.now()) {
+  if (!Array.isArray(models) || models.length <= 1) return models;
+  const s = comboFairness.get(comboName);
+  if (!s) return models;
+  const hard = keepHead && models.includes(keepHead) ? keepHead : null;
+  const ok = [], failed = [];
+  for (const m of models) {
+    if (m === hard) continue;
+    const st = s.members.get(m);
+    const recentlyFailed = Boolean(st) && (
+      (st.benchUntil || 0) > now ||
+      (st.errSeq != null && s.seq - st.errSeq <= FAIR_ERR_TURNS)
+    );
+    if (recentlyFailed) failed.push(m);
+    else ok.push(m);
+  }
+  if (!failed.length) return models;
+  return [...(hard ? [hard] : []), ...ok, ...failed];
+}
+
+/**
  * Cap how many turns in a row one model answers (per session, or per combo without one):
  * once the last answerer has HEAD_STREAK_MAX consecutive answers, reshuffle the whole order
  * and send that model to the end. Returns the order unchanged otherwise.
@@ -1090,6 +1115,9 @@ export async function handleComboChat({
   // forced/sticky model stays first so lane overrides and prompt cache hold.
   // Per-turn: Jev's pick becomes the soft head (stays first unless stale exploration).
   if (health) await hydrateComboFairness(comboName); // failStreak must survive restarts
+  // Non-fair combos also advance the per-combo turn counter so a recent failure expires
+  // after FAIR_ERR_TURNS turns instead of keeping the member at the bottom forever.
+  if (health && !fair) fairnessState(comboName).seq += 1;
   const head = forceModel && models.includes(forceModel) ? forceModel : activeStickyModel;
   if (fair) {
     rotatedModels = fairnessOrdered(rotatedModels, comboName, head, jevPick);
@@ -1101,6 +1129,18 @@ export async function handleComboChat({
     rotatedModels = benchOrdered(rotatedModels, comboName, head || jevPick, Date.now(), skipBenched);
     if (rotatedModels[0] !== before[0]) {
       log.info("COMBO", `backup health order (no shuffle/Jev): benched members moved back → ${rotatedModels[0]}`);
+    }
+  }
+
+  // Immediate demotion (all strategies): a member that failed on the previous turn drops
+  // to the bottom of the order on the very next turn (first failure, not after 2 fails).
+  // It stays in the combo as the last fallback — not skipped, not removed.
+  if (health) {
+    const pinned = forceModel && models.includes(forceModel) ? forceModel : null;
+    const beforeDemote = rotatedModels[0];
+    rotatedModels = demoteFailedToBack(rotatedModels, comboName, pinned, Date.now());
+    if (rotatedModels[0] !== beforeDemote) {
+      log.info("COMBO", `failed member moved to back → ${rotatedModels[0]}`);
     }
   }
 
@@ -2739,7 +2779,11 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   const callWorkers = async (workerBody, trace = null, traceIdx = 1) => {
     let lastRes = null;
     const forward = { signal, attemptTimeoutMs, hedgeDelayMs, midStreamRecovery };
-    for (const w of workerOrder) {
+    // Same immediate demotion as handleComboChat: a worker that failed on the previous turn
+    // goes to the bottom of the order (first failure). Forced order is otherwise preserved.
+    if (comboName) await hydrateComboFairness(comboName);
+    const orderedWorkers = comboName ? demoteFailedToBack(workerOrder, comboName, null, Date.now()) : workerOrder;
+    for (const w of orderedWorkers) {
       if (trace) trace.trying(traceIdx, w);
       const call = () => handleSingleModel(workerBody, w, false, forward);
       // Per-attempt timeout parity with handleComboChat/handleOrchestrateChat: a hung

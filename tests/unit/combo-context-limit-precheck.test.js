@@ -9,7 +9,7 @@ import {
   applyContextLimitPrecheck,
 } from "../../open-sse/services/contextLimitPrecheck.js";
 import { expandCatalog } from "../../open-sse/services/copilotModels.js";
-import { handleComboChat } from "../../open-sse/services/combo.js";
+import { handleComboChat, purgeComboHealth } from "../../open-sse/services/combo.js";
 
 function makeLargeBody(systemChars = 124000, toolCount = 63) {
   const tools = Array.from({ length: toolCount }, (_, i) => ({
@@ -129,6 +129,8 @@ describe("combo context limit pre-check", () => {
   });
 
   it("handleComboChat skips gh/gpt-3.5-turbo-0613 for 38K prompt and learns limit from 400 for uncatalogued models", async () => {
+    await purgeComboHealth("worker-test");
+    await purgeComboHealth("worker-test-learn");
     const tried = [];
     const log = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
