@@ -400,13 +400,54 @@ describe("plan-execute combo", () => {
       log,
       comboName: "auto-worker-timeout",
       attemptTimeoutMs: 15,
-      tuning: { plannerTimeoutMs: 15 },
+      tuning: { plannerTimeoutMs: 15, workerTimeoutMs: 15 },
     });
 
     expect(res).toBeInstanceOf(Response);
     expect(res.status).toBe(504);
     const json = await res.json();
     expect(json.error.message).toMatch(/timed out/i);
+  });
+
+  it("bounds the worker stage by tuning.workerTimeoutMs, not the per-attempt attemptTimeoutMs", async () => {
+    // Regression: a nested worker combo (auto → worker → members) was aborted after the
+    // 8s fast-fail attempt window and surfaced as 504 "Worker timed out after 8000ms".
+    const slowWorker = vi.fn(async (body, model) => {
+      if (model === "brain") return okResponse("Plan: step");
+      await new Promise((r) => setTimeout(r, 80));
+      return okResponse("worker done");
+    });
+    const reqBody = { messages: [{ role: "user", content: "Do a multi-step task" }] };
+
+    // Worker takes longer than attemptTimeoutMs but fits the worker budget → succeeds.
+    const ok = await handlePlanExecuteChat({
+      body: reqBody,
+      models: ["worker", "brain"],
+      handleSingleModel: slowWorker,
+      log,
+      comboName: "auto-worker-budget-ok",
+      attemptTimeoutMs: 15,
+      tuning: { plannerTimeoutMs: 1000, workerTimeoutMs: 2000 },
+    });
+    expect(ok.ok).toBe(true);
+    expect((await ok.json()).choices[0].message.content).toBe("worker done");
+
+    // Worker budget itself is enforced (and reported with its own value).
+    const late = await handlePlanExecuteChat({
+      body: { ...reqBody },
+      models: ["worker", "brain"],
+      handleSingleModel: vi.fn(async (body, model) => {
+        if (model === "brain") return okResponse("Plan: step");
+        await new Promise((r) => setTimeout(r, 100));
+        return okResponse("too late");
+      }),
+      log,
+      comboName: "auto-worker-budget-late",
+      attemptTimeoutMs: 5000,
+      tuning: { plannerTimeoutMs: 1000, workerTimeoutMs: 20 },
+    });
+    expect(late.status).toBe(504);
+    expect((await late.json()).error.message).toContain("Worker timed out after 20ms");
   });
 
   it("forwards signal/attemptTimeoutMs/hedgeDelayMs/midStreamRecovery to planner and workers (FR-002 parity)", async () => {
@@ -450,7 +491,7 @@ describe("plan-execute worker demotion after a timeout", () => {
     });
     const body = { messages: [{ role: "user", content: "Do a multi-step task" }] };
     // Turn 1: worker times out, council answers.
-    const r1 = await handlePlanExecuteChat({ body, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, attemptTimeoutMs: 15 });
+    const r1 = await handlePlanExecuteChat({ body, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, tuning: { workerTimeoutMs: 15 } });
     expect(r1.ok).toBe(true);
     const workerCallsTurn1 = calls.filter((c) => c.model === "worker").length;
     expect(workerCallsTurn1).toBe(1);
@@ -458,7 +499,7 @@ describe("plan-execute worker demotion after a timeout", () => {
     // Turn 2 (new body object): worker was demoted to the bottom, so council runs first
     // (and answers, so worker is never attempted on this turn).
     calls.length = 0;
-    const r2 = await handlePlanExecuteChat({ body: { ...body }, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, attemptTimeoutMs: 15 });
+    const r2 = await handlePlanExecuteChat({ body: { ...body }, models: ["worker", "council", "brain"], handleSingleModel, log, comboName, tuning: { workerTimeoutMs: 15 } });
     expect(r2.ok).toBe(true);
     expect(calls.filter((c) => !c.isPanel).map((c) => c.model)).toEqual(["council"]);
   });

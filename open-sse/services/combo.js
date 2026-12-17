@@ -2696,6 +2696,12 @@ function resolvePlanExecuteOptions(tuning = {}) {
   return {
     plannerTimeoutMs: positiveNumber(tuning?.plannerTimeoutMs, ORCHESTRATE_DEFAULTS.plannerTimeoutMs) || ORCHESTRATE_DEFAULTS.plannerTimeoutMs,
     plannerMaxTokens: positiveNumber(tuning?.plannerMaxTokens, ORCHESTRATE_DEFAULTS.plannerMaxTokens) || ORCHESTRATE_DEFAULTS.plannerMaxTokens,
+    // Aggregate budget for one worker dispatch. A worker member can itself be a nested
+    // combo (e.g. auto → worker → many members), so this must NOT be the per-attempt
+    // fast-fail timeout: using attemptTimeoutMs here aborted a healthy worker chain
+    // after a single attempt window (504 "Worker timed out after <fastFail>ms").
+    // Mirrors handleOrchestrateChat's cfg.workerTimeoutMs and the Combos UI field.
+    workerTimeoutMs: positiveNumber(tuning?.workerTimeoutMs, ORCHESTRATE_DEFAULTS.workerTimeoutMs) || ORCHESTRATE_DEFAULTS.workerTimeoutMs,
     fastPath: {
       enabled: fp.enabled === true,
       maxInputChars: positiveNumber(fp.maxInputChars, ORCHESTRATE_DEFAULTS.fastPath.maxInputChars),
@@ -2769,6 +2775,9 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     );
   }
 
+  const planOpts = resolvePlanExecuteOptions(tuning);
+  const workerTimeoutMs = planOpts.workerTimeoutMs;
+
   const nonPlanner = members.filter((m) => m !== planner);
   const workers = nonPlanner.length > 0 ? nonPlanner : [planner];
   // Prefer the "worker" member first when present so combos like ["worker", "council", "brain"] route to worker.
@@ -2786,9 +2795,10 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     for (const w of orderedWorkers) {
       if (trace) trace.trying(traceIdx, w);
       const call = () => handleSingleModel(workerBody, w, false, forward);
-      // Per-attempt timeout parity with handleComboChat/handleOrchestrateChat: a hung
-      // worker falls through to the next worker inside the configured budget.
-      const runCall = () => (attemptTimeoutMs > 0 ? withTimeout(Promise.resolve().then(call), attemptTimeoutMs) : call());
+      // A hung worker still falls through to the next worker, but inside the worker
+      // budget (tuning.workerTimeoutMs, default 120s) rather than the per-attempt
+      // fast-fail timeout — per-attempt limits belong to each nested combo member.
+      const runCall = () => (workerTimeoutMs > 0 ? withTimeout(Promise.resolve().then(call), workerTimeoutMs) : call());
       const res = trace ? await trace.run(traceIdx, runCall) : await runCall();
       if (res?.ok) {
         markPanel(comboName, w, true, 200, dropFails);
@@ -2809,7 +2819,7 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       return lastRes;
     }
     if (lastRes?.__timeout) {
-      const msg = attemptTimeoutMs > 0 ? `Worker timed out after ${attemptTimeoutMs}ms` : "Worker timed out";
+      const msg = workerTimeoutMs > 0 ? `Worker timed out after ${workerTimeoutMs}ms` : "Worker timed out";
       return new Response(
         JSON.stringify({ error: { message: msg } }),
         { status: 504, headers: { "Content-Type": "application/json" } }
@@ -2827,7 +2837,6 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     return callWorkers(body);
   }
 
-  const planOpts = resolvePlanExecuteOptions(tuning);
   const plannerTimeoutMs = planOpts.plannerTimeoutMs;
 
   const { tools, tool_choice, stream_options, ...rest } = body;
