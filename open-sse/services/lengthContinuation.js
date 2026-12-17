@@ -231,8 +231,9 @@ const hasContinuationInput = (body) => Array.isArray(body?.messages) || body?.in
 // Why a length stop is passed through to the client instead of continued (logged so the cause is visible).
 const bailReason = (hasTools, maxHops) => (hasTools ? "cut-off tool call" : `hop limit ${maxHops} reached`);
 
-export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS }) {
+export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
   if (!response?.body || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  const startedAt = Date.now();
   const enc = new TextEncoder();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
   let reader = response.body.getReader();
@@ -459,6 +460,12 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
   };
 
   const nextLeg = async () => {
+    // Spec 035 FR-005: hard wall-clock bound across all continuation legs. 0 = unlimited
+    // (existing behaviour); the panel/plan-execute path opts into a bound.
+    if (maxAddedMs > 0 && Date.now() - startedAt >= maxAddedMs) {
+      log?.warn?.("COMBO", `continuation time budget ${maxAddedMs}ms reached, ending with ${cutReason}`);
+      return false;
+    }
     hops++;
     const contBody = buildContBody(body, text, undefined, cutReason);
     const maxAttempts = models.length > 1 ? models.length - 1 : 1;
@@ -595,9 +602,10 @@ function mergeJsonResult(first, last, fmt, text, usage) {
 }
 
 // Non-stream counterpart (OpenAI chat, Claude, Responses JSON). Loops over legs and merges.
-export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS }) {
+export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
   const ct = response?.headers?.get?.("content-type") || "";
   if (!ct.includes("application/json") || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  const startedAt = Date.now();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
   const first = await response.clone().json().catch(() => null);
   const firstLeg = inspectJsonLeg(first, requestHasTools);
@@ -615,6 +623,10 @@ export async function continueJsonOnLength(response, { body, models, from, handl
     usage = addUsage(usage, leg.usage);
     if (leg.cutReason === "leaked_tool_call") hadLeakedToolCall = true;
     if (!leg.truncated || hops >= maxHops) break;
+    if (maxAddedMs > 0 && Date.now() - startedAt >= maxAddedMs) {
+      log?.warn?.("COMBO", `continuation time budget ${maxAddedMs}ms reached, ending with ${leg.cutReason || "length"}`);
+      break;
+    }
     hops++;
     const reason = leg.cutReason || "length";
     const contBody = buildContBody(body, text, false, reason);

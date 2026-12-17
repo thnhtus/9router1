@@ -68,6 +68,8 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     try {
       if (meta.corr) for (const a of run.attempts) a.corr = String(meta.corr).slice(0, 80);
       if (meta.entry) for (const a of run.attempts) a.entry = String(meta.entry);
+      if (Number.isFinite(Number(meta.cycleCount))) for (const a of run.attempts) a.cycleCount = Number(meta.cycleCount);
+      if (Number.isFinite(Number(meta.continuationHops))) for (const a of run.attempts) a.continuationHops = Number(meta.continuationHops);
       if (meta.planner && run.attempts[0]) {
         Object.assign(run.attempts[0], {
           plannerModel: meta.planner.model ?? null,
@@ -97,6 +99,13 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     assign(i, record) { if (record) Object.assign(run.attempts[i], { assignment: record }); },
     failed(i, code, reason, errKind = null) {
       Object.assign(run.attempts[i], { status: "failed", code: code ?? null, reason: reason ? String(reason).slice(0, 200) : null, kind: errKind ?? null, ms: Date.now() - (run.attempts[i].at ?? t0) });
+    },
+    // note: additive debug metadata on one attempt (spec 034 probe state, spec 035 cycles).
+    // Best-effort JSON only; never affects routing or the run status.
+    note(i, record) {
+      try {
+        if (record && run.attempts[i]) Object.assign(run.attempts[i], record);
+      } catch { /* tracing must never break the hot path */ }
     },
     // keepOpen: parallel attempts (orchestrate) where one answer does not end the run.
     answered(i, keepOpen) { Object.assign(run.attempts[i], { status: "answered", ms: Date.now() - (run.attempts[i].at ?? t0) }); if (!keepOpen) end("answered"); },

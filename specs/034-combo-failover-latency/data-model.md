@@ -20,3 +20,12 @@
 - `delayMs`: delay before sending hedge request.
 - `maxInFlight`: maximum concurrent requests.
 - `cancelOnSuccess`: whether to cancel outstanding requests on first success.
+## Implementation notes (2026-12-17)
+
+- `getComboMemberHealth(comboName, model, now)` reads the hydrated in-memory fairness map and returns
+  `{ known, benched, benchUntil, failStreak, lastSuccessAt, lastErrorAt, kind }`; it is the short-lived
+  health cache used by ordering/probing (no extra storage or timers).
+- Probe state is recorded on `comboTraces.attempts[i].probe` as `won | cancelled | failed`; cancelled
+  probes are our own aborts and never penalize member health.
+- Hedge policy is `maxInFlight` (leader + up to `maxInFlight - 1` hedges), first 2xx wins and every other
+  branch is aborted and its body released.

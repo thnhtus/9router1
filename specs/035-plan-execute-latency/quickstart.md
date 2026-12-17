@@ -83,3 +83,57 @@ Lower the planner wait for `auto` via existing settings path (plan-execute reads
 ```
 
 Apply through the dashboard/settings API rather than writing SQLite directly while the server and other agents are active; re-measure on 20128. Switching `auto.fallbackStrategy` to `smart` is the operational no-planner alternative (worker-like latency) but gives up plan-execute quality.
+
+## 3. Implemented tuning keys (2026-12-17)
+
+`handlePlanExecuteChat` resolves these from `comboStrategies.<combo>.orchestrateTuning` through
+`resolvePlanExecuteOptions()` in `open-sse/services/combo.js`:
+
+| Key | Default | Effect |
+|---|---|---|
+| `plannerTimeoutMs` | 60000 | Hard planner wait; timeout/error/empty fails open to the worker. |
+| `plannerMaxTokens` | 2048 | Planner output floor (does not lower a larger client cap); worker keeps the client cap. |
+| `fastPath.enabled` | false | Opt-in: short, simple, tool-free fresh turns skip planning. |
+| `fastPath.maxInputChars` | 4000 | Max current-turn text length for the fast path. |
+| `fastPath.requireNoTools` | true | Tool-bearing turns always plan. |
+| `fastPath.maxTaskLevel` | 2 | Uses the existing `getTaskLevel()` L1–L4 heuristic. |
+| `continuation.panelMaxHops` | 0 | 0 = keep the global `COMBO_CONTINUE_MAX_HOPS`; >0 bounds the nested planner/panel answer. |
+| `continuation.maxAddedMs` | 0 | 0 = unlimited; >0 is a wall-clock cap across continuation legs. |
+
+Set them through the settings API (never write SQLite directly while the gateway is running):
+
+```bash
+curl -s http://127.0.0.1:20128/api/settings \
+  -H "Authorization: Bearer $NINEROUTER_KEY" \
+  -H 'Content-Type: application/json' \
+  -X PATCH -d '{
+    "comboStrategies": {
+      "auto": {
+        "fallbackStrategy": "plan-execute",
+        "judgeModel": "brain",
+        "orchestrateTuning": {
+          "plannerTimeoutMs": 15000,
+          "plannerMaxTokens": 2048,
+          "fastPath": { "enabled": true, "maxInputChars": 4000, "requireNoTools": true, "maxTaskLevel": 2 },
+          "continuation": { "panelMaxHops": 1, "maxAddedMs": 20000 }
+        }
+      }
+    }
+  }'
+```
+
+Alternative with no planner at all: set `auto.fallbackStrategy = "smart"` (operational choice, outside
+this feature's code scope). Global continuation hops remain `COMBO_CONTINUE_MAX_HOPS` (default 4).
+
+## 4. Verification evidence (2026-12-17)
+
+- `npx vitest run --config tests/vitest.config.js tests/unit/combo-plan-execute.test.js tests/unit/combo-length-continuation.test.js tests/unit/combo-failover-latency.test.js tests/unit/combo-failover-latency-034.test.js tests/unit/combo-orchestrate.test.js tests/unit/combo-error-resilience.test.js tests/unit/combo-empty-failover.test.js tests/unit/response-normalize.test.js` → all pass.
+- Full suite comparison against `master` (clean worktree): identical 24 pre-existing failures, **0 new
+  failures**. `tests/__baseline__/known-fails.txt` is stale relative to master, so
+  `verify-no-regression.mjs` reports those 24 as regressions on master too.
+- `npx eslint` clean on all changed files.
+- Live check on the existing port 20128 was **inconclusive**: the running `next-server` predates these
+  changes, `worker` timed out at 120 s, and `auto` answered in ~45 s from `plugsky-lite`. No second
+  server/port was started. Re-measure after a server restart with a healthy provider.
+- `cycleCount` is trace-only (15 s TTL). It surfaces duplicate fresh dispatches but deliberately does not
+  block them, because an explicit client retry is indistinguishable from an internal re-dispatch.

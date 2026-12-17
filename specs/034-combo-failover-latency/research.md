@@ -14,3 +14,10 @@
 - **Decision**: Probe top-K healthy candidates in parallel only for combos above configured size.
 - **Rationale**: Reduces time-to-first-success for large combos while limiting resource usage.
 - **Alternatives considered**: Always parallel; rejected due to quota/cost risk.
+## Outcome (2026-12-17)
+
+The partial implementation in commit `61a37a2a` only added settings defaults, `benchOrdered(skipBenched)`,
+`isMemberBenched`, `lastSuccessAt`, and two helpers tests. The remaining pieces were delivered in the
+follow-up pass: skip-benched wiring from settings, bounded hedging by `maxInFlight`, bounded parallel
+probing with cancellation/sequential fallback, `getComboMemberHealth`, probe trace state, and tests for
+skip-benched, all-benched fallback, probing, and hedge bounds.

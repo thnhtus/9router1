@@ -353,7 +353,10 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
       return multi({
         body,
         models: comboModels,
-        handleSingleModel: (b, m, isPanel) => {
+        handleSingleModel: (b, m, isPanelOrSignal) => {
+          // Combo callbacks pass an AbortSignal as the 3rd argument for timeout/hedge
+          // attempts; only the literal `true` marks an internal panel call (tools stripped).
+          const isPanel = isPanelOrSignal === true;
           let cleanRawReq = clientRawRequest;
           if (isPanel && clientRawRequest) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
@@ -409,6 +412,10 @@ async function dispatchChat({ request, body, clientRawRequest, modelStr, apiKey,
       attemptTimeoutMs: Number(comboCfg.attemptTimeoutMs ?? settings?.comboFailoverFastFailMs) || 0,
       hedgeDelayMs: Number(comboCfg.hedgeDelayMs ?? settings?.comboFailoverHedgeDelayMs) || 0,
       midStreamRecovery: comboCfg.midStreamRecovery === true,
+      skipBenched: settings?.comboFailoverSkipBenched !== false,
+      maxInFlight: Number(settings?.comboFailoverMaxInFlight) || 2,
+      probeThreshold: Number(settings?.comboFailoverProbeThreshold) || 0,
+      probeMaxParallel: Number(settings?.comboFailoverProbeMaxParallel) || 0,
       forceModel,
       oneTurn: modelStr === "auto" ? {
         models: ["team", "council"],
@@ -572,7 +579,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         return multi({
           body,
           models: comboModels,
-          handleSingleModel: (b, m, isPanel) => {
+          handleSingleModel: (b, m, isPanelOrSignal) => {
+            const isPanel = isPanelOrSignal === true;
             let cleanRawReq = clientRawRequest;
             if (isPanel && clientRawRequest) {
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
@@ -590,8 +598,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           pickPlanner: ranker?.pickPlanner || null,
           sessionId: nestedSessionId,
           signal: request?.signal ?? null,
-          attemptTimeoutMs: Number(comboStrategies[modelStr]?.attemptTimeoutMs) || 0,
-          hedgeDelayMs: Number(comboStrategies[modelStr]?.hedgeDelayMs) || 0,
+          attemptTimeoutMs: Number(comboStrategies[modelStr]?.attemptTimeoutMs ?? chatSettings?.comboFailoverFastFailMs) || 0,
+          hedgeDelayMs: Number(comboStrategies[modelStr]?.hedgeDelayMs ?? chatSettings?.comboFailoverHedgeDelayMs) || 0,
           midStreamRecovery: comboStrategies[modelStr]?.midStreamRecovery === true,
         });
       }
@@ -618,9 +626,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.7,
         smartWaitMs: typeof comboCfg.smartWaitMs === "number" ? comboCfg.smartWaitMs : 1200,
         signal: request?.signal ?? null,
-        attemptTimeoutMs: Number(comboCfg.attemptTimeoutMs) || 0,
-        hedgeDelayMs: Number(comboCfg.hedgeDelayMs) || 0,
+        attemptTimeoutMs: Number(comboCfg.attemptTimeoutMs ?? chatSettings?.comboFailoverFastFailMs) || 0,
+        hedgeDelayMs: Number(comboCfg.hedgeDelayMs ?? chatSettings?.comboFailoverHedgeDelayMs) || 0,
         midStreamRecovery: comboCfg.midStreamRecovery === true,
+        skipBenched: chatSettings?.comboFailoverSkipBenched !== false,
+        maxInFlight: Number(chatSettings?.comboFailoverMaxInFlight) || 2,
+        probeThreshold: Number(chatSettings?.comboFailoverProbeThreshold) || 0,
+        probeMaxParallel: Number(chatSettings?.comboFailoverProbeMaxParallel) || 0,
         resolveSmartChoice: comboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,

@@ -5,6 +5,7 @@ import {
   createSystemReminderStripper,
   echoedContextFromBody,
   extractAssistantText,
+  detectInternalEchoMarker,
   isEchoedContextResponse,
   isNoticeOrQuotaResponse,
   normalizeFinalAnswer,
@@ -169,6 +170,28 @@ describe("stripSystemReminders / createSystemReminderStripper", () => {
   it("normalizeResponseText normalizes final_answer and strips system-reminder", () => {
     const raw = `<final_answer>Answer<system-reminder>noise</system-reminder></final_answer>`;
     expect(normalizeResponseText(raw)).toBe("Answer");
+  });
+});
+
+describe("internal orchestration echo (spec 035 FR-007)", () => {
+  it("blocks planner wrappers and system prompts", () => {
+    expect(detectInternalEchoMarker("[EXECUTION PLAN FROM BRAIN]\n1. step")).toBe("execution_plan_wrapper");
+    expect(detectInternalEchoMarker("You are the BRAIN (architect & planner).")).toBe("brain_system_prompt");
+    expect(detectInternalEchoMarker("You are the PLANNER of a multi-agent team. Reply with JSON.")).toBe("planner_system_prompt");
+    expect(isEchoedContextResponse("[EXECUTION PLAN FROM BRAIN]\n1. inspect")).toBe(true);
+  });
+
+  it("requires plan context for weak routing fragments", () => {
+    expect(detectInternalEchoMarker("skipped: none")).toBe("");
+    expect(detectInternalEchoMarker("[EXECUTION PLAN FROM BRAIN]\nskipped: none / add when: tools")).toBe("execution_plan_wrapper");
+    expect(detectInternalEchoMarker("You are the BRAIN. skipped: none / add when: tools")).toBe("brain_system_prompt");
+    expect(detectInternalEchoMarker("You are the planner. skipped: none but not wrapped")).toBe("selection_fragment");
+  });
+
+  it("does not flag a normal answer that mentions BRAIN in prose", () => {
+    const answer = "The brain is the control centre; skipped: none of the steps were optional in this workout plan.";
+    expect(detectInternalEchoMarker(answer)).toBe("");
+    expect(isEchoedContextResponse(answer)).toBe(false);
   });
 });
 

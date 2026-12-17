@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 
-import { handlePlanExecuteChat } from "../../open-sse/services/combo.js";
+import { handlePlanExecuteChat, PANEL_CONTINUATION } from "../../open-sse/services/combo.js";
 import { listComboTraces } from "../../open-sse/services/comboTrace.js";
 import { SKIP_RESPONSE_CACHE, shouldBypassResponseCache } from "../../open-sse/services/responseCache.js";
 
@@ -249,5 +249,125 @@ describe("plan-execute combo", () => {
     expect(run.attempts[0].plannerModel).toBe("brain");
     expect(run.attempts[0].plannerBudgetMs).toBe(60000);
     expect(run.attempts[0].plannerMaxTokens).toBe(2048);
+  });
+
+  it("carries panel-scoped continuation bounds on the planner body only (FR-005)", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push({ model, bounds: body[PANEL_CONTINUATION] });
+      return okResponse(model === "brain" ? "Plan: step" : "done");
+    });
+
+    await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Plan a small fix" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-panel-bounds",
+      tuning: { continuation: { panelMaxHops: 1, maxAddedMs: 9000 } },
+    });
+
+    expect(calls[0].model).toBe("brain");
+    expect(calls[0].bounds).toEqual({ panelMaxHops: 1, maxAddedMs: 9000 });
+    expect(calls[1].bounds).toBeUndefined();
+  });
+
+  it("fast-paths a short simple tool-free turn when tuning enables it (FR-003)", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      return okResponse("hello there");
+    });
+
+    const res = await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-fastpath",
+      tuning: { fastPath: { enabled: true, maxInputChars: 100, requireNoTools: true, maxTaskLevel: 2 } },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual(["worker"]);
+    const run = listComboTraces().find((r) => r.combo === "auto-fastpath");
+    expect(run?.attempts[0]?.entry).toBe("fast-path");
+    expect(run?.attempts[0]?.cycleCount).toBe(1);
+  });
+
+  it("keeps full planning for a tool-bearing turn even when the fast path is enabled", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      return okResponse(model === "brain" ? "Plan: one step" : "done");
+    });
+
+    await handlePlanExecuteChat({
+      body: { tools: [{ type: "function", function: { name: "read_file" } }], messages: [{ role: "user", content: "hi" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-fastpath-tools",
+      tuning: { fastPath: { enabled: true } },
+    });
+
+    expect(calls).toEqual(["brain", "worker"]);
+  });
+
+  it("fails open to a worker inside a short planner timeout and records planner status", async () => {
+    const calls = [];
+    const handleSingleModel = vi.fn(async (body, model) => {
+      calls.push(model);
+      if (model === "brain") {
+        await new Promise((r) => setTimeout(r, 80));
+        return okResponse("late plan");
+      }
+      return okResponse("worker rescued");
+    });
+
+    const res = await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Explain the deployment flow" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-timeout",
+      tuning: { plannerTimeoutMs: 20 },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual(["brain", "worker"]);
+    const json = await res.clone().json();
+    expect(json.choices[0].message.content).toContain("worker rescued");
+    const run = listComboTraces().find((r) => r.combo === "auto-timeout");
+    expect(run?.attempts[0]?.plannerStatus).toBe("timeout");
+    expect(run?.attempts[0]?.plannerBudgetMs).toBe(20);
+  });
+
+  it("forwards signal/attemptTimeoutMs/hedgeDelayMs/midStreamRecovery to planner and workers (FR-002 parity)", async () => {
+    const calls = [];
+    const ac = new AbortController();
+    const handleSingleModel = vi.fn(async (body, model, isPanel, opts) => {
+      calls.push({ model, isPanel, opts });
+      return okResponse(model === "brain" ? "Plan: step" : "done");
+    });
+
+    await handlePlanExecuteChat({
+      body: { messages: [{ role: "user", content: "Fix one small thing in auth.js" }] },
+      models: ["worker", "brain"],
+      handleSingleModel,
+      log,
+      comboName: "auto-parity",
+      signal: ac.signal,
+      attemptTimeoutMs: 1234,
+      hedgeDelayMs: 77,
+      midStreamRecovery: true,
+    });
+
+    const worker = calls.find((c) => c.model === "worker");
+    expect(worker.isPanel).toBe(false);
+    expect(worker.opts).toMatchObject({ signal: ac.signal, attemptTimeoutMs: 1234, hedgeDelayMs: 77, midStreamRecovery: true });
+    const planner = calls.find((c) => c.model === "brain");
+    expect(planner.isPanel).toBe(true);
+    expect(planner.opts.signal).toBe(ac.signal);
   });
 });
