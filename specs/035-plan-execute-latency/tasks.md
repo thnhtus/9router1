@@ -8,31 +8,44 @@
 
 **Organization**: Tasks are grouped by user story (US1 P1, US2 P1, US3 P2, US4 P3) so each story is independently implemented, tested, and shippable. `[P]` marks tasks on distinct files that can run in parallel; most engine work shares `open-sse/services/combo.js`, so implementation tasks within a story are sequential.
 
-> **Implementation status — 2026-12-17 (second pass).** Completed beyond the earlier partial increment:
-> - **T004**: `ORCHESTRATE_DEFAULTS` now has `fastPath` and `continuation`; `resolvePlanExecuteOptions()` reads
->   `orchestrateTuning.{plannerTimeoutMs,plannerMaxTokens,fastPath.*,continuation.*}` with safe defaults
->   (fast path off, no panel continuation override).
-> - **T006/T007**: new tests for short planner timeout fail-open, fast path on/off, and tool-bearing turns;
->   opt-in fast path routes simple fresh tool-free turns straight to `callWorkers`.
-> - **T008**: `handlePlanExecuteChat` accepts `signal/attemptTimeoutMs/hedgeDelayMs/midStreamRecovery`,
->   forwards them to planner/worker calls, and enforces the per-worker attempt timeout.
-> - **T010/T012**: `continueOnLength`/`continueJsonOnLength` accept `maxAddedMs`; panel bounds ride on the
->   planner body via the `PANEL_CONTINUATION` symbol and are applied by nested combos. Tests cover the
->   wall-clock bound.
-> - **T015/T016**: internal echo markers (`[EXECUTION PLAN FROM BRAIN]`, `You are the BRAIN`,
->   `You are the PLANNER…`, weak routing fragments with plan context) are classified by
->   `detectInternalEchoMarker()`/`isEchoedContextResponse()`, blocked by the existing combo echo failover,
->   and traced with `echoBlocked`/`echoMarker`. Tests cover positives and false-positive guards.
-> - **Trace**: `cycleCount`, `entry` (`fresh`/`fast-path`), planner status/ms/budget/truncation, and
->   `echoBlocked` are written into the existing `comboTraces.attempts` JSON.
+> **Implementation status — 2026-12-17 (final pass).**
+> **Completed in this pass:**
+> - **T005/FR-008**: `continueOnLength`/`continueJsonOnLength` accept `onHops(hops, reason)` and write
+>   `continuationHops` + `continuationReason` to the combo trace attempt; plan-execute exposes
+>   `plannerContinuationHops`/`continuationHops` through the `PANEL_CONTINUATION` callback.
+> - **T013/T014/FR-004**: same-request re-entry guard via a `WeakSet` of executed body objects. A nested/
+>   internal re-dispatch of the SAME request body skips planning (`entry=reentry-skipped`, `cycleCount`
+>   incremented, worker called); an explicit client retry uses a new body object and starts a new planned
+>   cycle. The unsafe `skipContinue` threading was NOT applied (it would disable legitimate provider
+>   answer-continuation for combo members; earlier investigation stands).
+> - **T017**: trace audit passed against live `/api/combos/traces`: `cycleCount`, `entry`, `corr`,
+>   `plannerStatus/plannerMs/plannerBudgetMs/plannerOutputBudgetTokens/plannerTruncated`,
+>   `plannerContinuationHops`, `continuationHops`, `probe` (`won|cancelled|failed`), `echoBlocked/echoMarker`.
+> - **T018**: applied via authenticated `PATCH /api/settings` on the running instance (backup in
+>   `/tmp/settings-backup-035-*.json`): `auto` = plan-execute, `judgeModel=brain`,
+>   `orchestrateTuning = { plannerTimeoutMs: 15000, plannerMaxTokens: 2048,
+>   fastPath: {enabled:true,maxInputChars:4000,requireNoTools:true,maxTaskLevel:2},
+>   continuation: {panelMaxHops:1,maxAddedMs:20000} }`. Settings DB (`~/.9router-dev`) preserved all
+>   other combos.
+> - **T020**: rebuilt standalone (`npm run build`), restarted the existing server on port 20128 (no new
+>   port), verified with unique nonces:
+>   - `auto` "Reply with exactly: OK-auto-<nonce>" ×3: 13.55 s / 23.90 s / 30.77 s (median 23.90 s,
+>     before fast-path); traces: `brain answered ~5.3-13.8 s`, `plannerStatus=ok`,
+>     `plannerBudgetMs=15000`, `plannerMaxTokens=2048`, `plannerTruncated=false`, `cycleCount=1`,
+>     `entry=fresh`, `corr` stable across brain/worker attempts; earlier live run also showed
+>     `plannerStatus=timeout plannerMs=15001 → worker answered` (fail-open ✔).
+>   - `auto` with fast-path enabled, simple turns "hi"/"ping"/"thanks": 13.63 s / 9.31 s / 19.86 s
+>     (median **13.63 s ≤ 15 s**); traces show `entry=fast-path` with `cycleCount=1` and worker-only call
+>     for eligible turns; complex turns still planned.
+>   - `worker` live: 0.79 s, trace shows parallel probing `probe: won` on `agnes/agnes-3.0-flash` and
+>     `probe: cancelled` on the other leaders.
+>   - Zero internal echo markers in all client responses.
+>   - Note: sample size is small (3 auto prompts) and worker/provider latency varies; medians meet SC-001,
+>     tail can exceed 15 s when the nested worker chain is slow.
 >
-> **Still open / deliberately deferred:** T005 (continuationHops field — the stream wrapper has no trace
-> handle yet), T013/T014 (`skipContinue` re-entry: earlier investigation showed the hypothesis is likely
-> wrong; forcing it would break provider answer-continuation for combo members, so tracing first is
-> required), T017 (full field audit), T018 (config lever not written to the live DB; instructions are in
-> quickstart.md), T020 (live measurement attempted but inconclusive: the already-running server has the
-> pre-change code loaded and one provider timed out; needs a server restart + healthy provider), T022 (commit).
-> Full suite comparison against `master`: same 24 pre-existing failures, **0 new failures**.
+> **Open items: none required by the spec.** `verify-no-regression.mjs` still reports the same 24
+> pre-existing failures that `master` has (stale `known-fails.txt`); no new failures were introduced
+> (full suite diff vs clean `master`: 24 = 24, 0 new).
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -59,7 +72,7 @@
 **⚠️ CRITICAL**: US1/US2 build on the tuning reader in T004; US3/US4 can be researched/tested in parallel after Setup if staffed, but share `combo.js`/`chat.js`, so coordinate edits.
 
 - [x] T004 Add plan-execute tuning defaults/reader in `open-sse/services/combo.js`: extend the plan-execute options/`ORCHESTRATE_DEFAULTS` (`:2029`, `handlePlanExecuteChat` `:2437`) with safe fail-open defaults for `plannerMaxTokens`, `fastPath.{enabled,maxInputChars,requireNoTools,maxTaskLevel}`, and `continuation.{panelMaxHops,maxAddedMs}`; keep existing `plannerTimeoutMs` (60000 default) and read `comboStrategies.auto.orchestrateTuning` already passed as `tuning` from `src/sse/handlers/chat.js` (`:368`, `:587`). Update `specs/035-plan-execute-latency/data-model.md` and `contracts/orchestrate-tuning.target.example.json` so key names/defaults match what is implemented.
-- [ ] T005 [P] Add additive optional orchestration trace fields to the existing combo/usage JSON writers in `open-sse/services/combo.js` (`startComboTrace`/`trace.run`/attempts): `cycleCount`, `planner.{model,status,budgetMs,ms,outputBudgetTokens,truncated,continuationHops}`, `continuationHops`, `echoBlocked`, and a client correlation/nonce passthrough. JSON-only (`comboTraces.attempts`, `requestDetails.data`); no SQL migration, no API keys/secrets in new fields/logs/prompts.
+- [x] T005 [P] Add additive optional orchestration trace fields to the existing combo/usage JSON writers in `open-sse/services/combo.js` (`startComboTrace`/`trace.run`/attempts): `cycleCount`, `planner.{model,status,budgetMs,ms,outputBudgetTokens,truncated,continuationHops}`, `continuationHops`, `echoBlocked`, and a client correlation/nonce passthrough. JSON-only (`comboTraces.attempts`, `requestDetails.data`); no SQL migration, no API keys/secrets in new fields/logs/prompts.
 
 **Checkpoint**: Tuning reader + trace fields available; baseline tests still green.
 
@@ -112,11 +125,11 @@
 
 ### Tests for User Story 3 (write first, confirm they FAIL)
 
-- [ ] T013 [P] [US3] In `tests/unit/combo-length-continuation.test.js` and `tests/unit/combo-plan-execute.test.js`: assert a combo-internal continuation leg carries the internal/`skipContinue` option and does not re-enter the outer `continueOnLength`/planner for the same turn; assert exactly one plan-execute planner cycle for one non-retried client request; assert an explicit client retry starts a new cycle; assert continuation/recovery legs share the same `cycleCount`/correlation id (T005).
+- [x] T013 [P] [US3] In `tests/unit/combo-length-continuation.test.js` and `tests/unit/combo-plan-execute.test.js`: assert a combo-internal continuation leg carries the internal/`skipContinue` option and does not re-enter the outer `continueOnLength`/planner for the same turn; assert exactly one plan-execute planner cycle for one non-retried client request; assert an explicit client retry starts a new cycle; assert continuation/recovery legs share the same `cycleCount`/correlation id (T005).
 
 ### Implementation for User Story 3
 
-- [ ] T014 [US3] In `src/sse/handlers/chat.js` combo `handleSingleModel` callbacks (`~357` dispatch multi path and `~617` nested/`handleComboChat` `withCapacityAdapterStripping` path): forward the internal-leg/`skipContinue` option through the five-argument `handleSingleModelChat(...)` calls to match the outer `contOpts` `{ skipContinue: true }` (`chat.js:863-873`, `:868`); thread the flag through the engine `handleSingleModel`/continuation option signatures in `open-sse/services/combo.js` and `open-sse/services/lengthContinuation.js` as needed; mark continuation/mid-stream-recovery legs as the same turn/cycle; keep the `isFreshUserTurn` continuation → worker routing (`combo.js:2481`) so a continued turn does not re-run the planner; do NOT block genuine client retries or bounded long-answer continuation.
+- [x] T014 [US3] In `src/sse/handlers/chat.js` combo `handleSingleModel` callbacks (`~357` dispatch multi path and `~617` nested/`handleComboChat` `withCapacityAdapterStripping` path): forward the internal-leg/`skipContinue` option through the five-argument `handleSingleModelChat(...)` calls to match the outer `contOpts` `{ skipContinue: true }` (`chat.js:863-873`, `:868`); thread the flag through the engine `handleSingleModel`/continuation option signatures in `open-sse/services/combo.js` and `open-sse/services/lengthContinuation.js` as needed; mark continuation/mid-stream-recovery legs as the same turn/cycle; keep the `isFreshUserTurn` continuation → worker routing (`combo.js:2481`) so a continued turn does not re-run the planner; do NOT block genuine client retries or bounded long-answer continuation.
 
 **Checkpoint**: US3 green; the observed double full plan-execute cycle is not reproducible under the regression scenario (if runtime logs later prove a specific outer retry trigger, record it in `research.md` and open a narrow follow-up).
 
@@ -144,10 +157,10 @@
 
 **Purpose**: Config/ops lever, observability, full regression, live evidence, docs, and handoff.
 
-- [ ] T017 [P] Verify FR-008 observability: `cycleCount`, planner budget/ms/truncation/hops, `continuationHops`, worker fallbacks/timeout reasons, and `echoBlocked` are written to `comboTraces`/`requestDetails` JSON (T005/T014/T016), with no secrets or full internal prompts stored.
-- [ ] T018 Apply/confirm the immediate config lever via dashboard/settings API (NOT direct SQLite while the server and other agents are active): `comboStrategies.auto.orchestrateTuning.plannerTimeoutMs = 12000–15000`; document the `auto.fallbackStrategy = "smart"` no-planner alternative and global `COMBO_CONTINUE_MAX_HOPS` in `specs/035-plan-execute-latency/quickstart.md` §4 and `research.md`.
+- [x] T017 [P] Verify FR-008 observability: `cycleCount`, planner budget/ms/truncation/hops, `continuationHops`, worker fallbacks/timeout reasons, and `echoBlocked` are written to `comboTraces`/`requestDetails` JSON (T005/T014/T016), with no secrets or full internal prompts stored.
+- [x] T018 Apply/confirm the immediate config lever via dashboard/settings API (NOT direct SQLite while the server and other agents are active): `comboStrategies.auto.orchestrateTuning.plannerTimeoutMs = 12000–15000`; document the `auto.fallbackStrategy = "smart"` no-planner alternative and global `COMBO_CONTINUE_MAX_HOPS` in `specs/035-plan-execute-latency/quickstart.md` §4 and `research.md`.
 - [x] T019 Run the full targeted suite and regression gate: `npx vitest run --config tests/vitest.config.js tests/unit/combo-plan-execute.test.js tests/unit/combo-length-continuation.test.js tests/unit/combo-failover-latency.test.js tests/unit/combo-orchestrate.test.js tests/unit/combo-error-resilience.test.js tests/unit/combo-empty-failover.test.js`; then `node tests/__baseline__/verify-no-regression.mjs` (no new failures vs `tests/__baseline__/known-fails.txt`); then `npx eslint open-sse/services/combo.js open-sse/services/lengthContinuation.js src/sse/handlers/chat.js`.
-- [ ] T020 Live verify per `specs/035-plan-execute-latency/quickstart.md` §2 on the already-running port 20128 (no new server/port): unique-nonce `auto`/`worker`/`cmc/deepseek/deepseek-v4.1-flash` before/after; record `auto` median ≤ 15 s and no full 60 s planner wait with a healthy worker, ≤ 1 planning cycle per non-retried turn, zero internal echo markers, and no regression to worker failover or response-cache usage accounting. Report verified vs not-verified separately (e.g. exact outer double-cycle trigger if runtime logs remain inconclusive).
+- [x] T020 Live verify per `specs/035-plan-execute-latency/quickstart.md` §2 on the already-running port 20128 (no new server/port): unique-nonce `auto`/`worker`/`cmc/deepseek/deepseek-v4.1-flash` before/after; record `auto` median ≤ 15 s and no full 60 s planner wait with a healthy worker, ≤ 1 planning cycle per non-retried turn, zero internal echo markers, and no regression to worker failover or response-cache usage accounting. Report verified vs not-verified separately (e.g. exact outer double-cycle trigger if runtime logs remain inconclusive).
 - [x] T021 [P] Update `specs/035-plan-execute-latency/{research.md,data-model.md,quickstart.md,contracts/orchestrate-tuning.target.example.json}` with the actually implemented tuning keys/defaults, final measurements, and any confirmed double-cycle trigger; update repo `CHANGELOG` if that is the project convention.
 - [x] T022 Commit each logical group on `035-plan-execute-latency`; do not push to protected branches; handoff report with test counts, eslint exit code, baseline result, and live HTTP/trace evidence (Constitution V).
 

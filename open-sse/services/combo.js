@@ -43,7 +43,23 @@ function continuationBounds(body) {
   const out = {};
   if (Number(panel.panelMaxHops) > 0) out.maxHops = Number(panel.panelMaxHops);
   if (Number(panel.maxAddedMs) > 0) out.maxAddedMs = Number(panel.maxAddedMs);
+  if (typeof panel.onHops === "function") out.onHops = panel.onHops;
   return out;
+}
+
+// Continuation hops for this combo trace plus the planner/panel callback (if the body came
+// from plan-execute). Fail-open: trace errors never break the stream.
+function continuationOptions(body, trace, i) {
+  const bounds = continuationBounds(body);
+  const panelOnHops = bounds.onHops;
+  if (!trace?.note && !panelOnHops) return bounds;
+  return {
+    ...bounds,
+    onHops: (hops, reason) => {
+      try { trace?.note?.(i, { continuationHops: hops, continuationReason: reason || null }); } catch { /* ignore */ }
+      try { panelOnHops?.(hops, reason); } catch { /* ignore */ }
+    },
+  };
 }
 
 // Wait at most waitMs for Jev so routing never blocks the request on it.
@@ -1530,7 +1546,7 @@ export async function handleComboChat({
           if (health) markComboMember(comboName, modelStr, false, false, dropFails);
           trace.answered(i);
           if (comboStrategy === "smart") recordComboAnswer(comboName, sessionId, modelStr);
-          return continueJsonOnLength(result, { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationBounds(body) });
+          return continueJsonOnLength(result, { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationOptions(body, trace, i) });
         }
 
         if (peeked.outcome === "notice") {
@@ -1578,7 +1594,7 @@ export async function handleComboChat({
               log.warn("COMBO", `Model ${modelStr} stream dropped mid-way${msg ? ": " + msg : ""}`);
               if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, "mid-stream drop");
             },
-          }), { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationBounds(body) });
+          }), { body, models: rotatedModels, from: i, handleSingleModel, log, ...continuationOptions(body, trace, i) });
         }
 
         // Empty generation. Fall through to the next candidate unless this is a legitimately
@@ -2644,6 +2660,10 @@ function fastPathInputChars(body) {
 // comboTraces without blocking legitimate client retries (spec 035 FR-004/FR-008).
 const planCycleSeen = new Map();
 const PLAN_CYCLE_TTL_MS = 15000;
+// Bodies that already ran a plan-execute cycle in this process. A whole-request re-dispatch
+// of the SAME request object must not plan twice (spec 035 FR-004). A client retry builds a
+// new body object, so it legitimately starts a new cycle. WeakSet: no leaks, no persistence.
+const planExecutedBodies = new WeakSet();
 function nextPlanCycleCount(corr, now = Date.now()) {
   for (const [key, value] of planCycleSeen) {
     if (now - value.at > PLAN_CYCLE_TTL_MS) planCycleSeen.delete(key);
@@ -2736,6 +2756,24 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   const corr = bodyCorrelationTag(body);
   const cycleCount = nextPlanCycleCount(corr);
 
+  // FR-004 (spec 035): same-request re-entry guard. Nested/internal re-dispatch of the same
+  // body object skips planning and goes straight to a worker; explicit client retries use a
+  // new body and remain a new, fully planned cycle. This replaces the unsafe skipContinue
+  // threading (which would have disabled legitimate provider answer-continuation).
+  if (body && typeof body === "object" && planExecutedBodies.has(body)) {
+    log?.info?.("PLAN-EXECUTE", `Combo "${comboName}" re-entry corr=${corr} cycle=${cycleCount} → worker=${workerOrder[0]} (skip planning)`);
+    const trace = startComboTrace(comboName, "plan-execute", [workerOrder[0]], {
+      corr,
+      entry: "reentry-skipped",
+      cycleCount,
+      planner: { model: null, timeoutMs: plannerTimeoutMs, maxTokens: planOpts.plannerMaxTokens },
+    });
+    const finalRes = await callWorkers(body, trace, 0);
+    trace.end(finalRes?.ok ? "answered" : "failed");
+    return finalRes;
+  }
+  if (body && typeof body === "object") planExecutedBodies.add(body);
+
   // FR-003 (spec 035): opt-in fast path for short, simple, tool-free fresh turns. Complex
   // or agentic turns keep full planning; disabled by default so behaviour is unchanged.
   const fp = planOpts.fastPath;
@@ -2780,11 +2818,18 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
   } else {
     plannerTokenOverrides.max_tokens = Math.max(Number(base.max_tokens) || 0, plannerBudget);
   }
+  let plannerContinuationHops = 0;
   const planBody = {
     ...appendUserTurn(base, buildBrainPlanPrompt()),
     ...plannerTokenOverrides,
     [SKIP_RESPONSE_CACHE]: true,
-    [PANEL_CONTINUATION]: planOpts.continuation,
+    [PANEL_CONTINUATION]: {
+      ...planOpts.continuation,
+      onHops: (hops, reason) => {
+        plannerContinuationHops = Math.max(plannerContinuationHops, Number(hops) || 0);
+        try { trace.note?.(0, { plannerContinuationHops, continuationHops: plannerContinuationHops, continuationReason: reason || null }); } catch { /* ignore */ }
+      },
+    },
   };
   const plannerStartedAt = Date.now();
   const planRes = await withTimeout(
@@ -2806,7 +2851,7 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
       plannerBudgetMs: plannerTimeoutMs,
       plannerOutputBudgetTokens: plannerBudget,
       plannerTruncated: Boolean(json && plannerTruncated(json)),
-      plannerContinuationHops: Number(json?.__continuationHops) || 0,
+      plannerContinuationHops,
     });
   };
 

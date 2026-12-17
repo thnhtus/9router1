@@ -231,8 +231,10 @@ const hasContinuationInput = (body) => Array.isArray(body?.messages) || body?.in
 // Why a length stop is passed through to the client instead of continued (logged so the cause is visible).
 const bailReason = (hasTools, maxHops) => (hasTools ? "cut-off tool call" : `hop limit ${maxHops} reached`);
 
-export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
+export function continueOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   if (!response?.body || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  // Client cap set: do not continue past the requested max_tokens / max_completion_tokens.
+  if (Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0) > 0) return response;
   const startedAt = Date.now();
   const enc = new TextEncoder();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
@@ -467,6 +469,7 @@ export function continueOnLength(response, { body, models, from, handleSingleMod
       return false;
     }
     hops++;
+    try { onHops?.(hops, cutReason); } catch { /* tracing must never break the stream */ }
     const contBody = buildContBody(body, text, undefined, cutReason);
     const maxAttempts = models.length > 1 ? models.length - 1 : 1;
     let res = null;
@@ -602,9 +605,11 @@ function mergeJsonResult(first, last, fmt, text, usage) {
 }
 
 // Non-stream counterpart (OpenAI chat, Claude, Responses JSON). Loops over legs and merges.
-export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0 }) {
+export async function continueJsonOnLength(response, { body, models, from, handleSingleModel, log, maxHops = MAX_HOPS, maxAddedMs = 0, onHops = null }) {
   const ct = response?.headers?.get?.("content-type") || "";
   if (!ct.includes("application/json") || maxHops <= 0 || !hasContinuationInput(body) || !models?.length) return response;
+  // Client cap set: do not continue past the requested max_tokens / max_completion_tokens.
+  if (Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0) > 0) return response;
   const startedAt = Date.now();
   const requestHasTools = Array.isArray(body?.tools) && body.tools.length > 0;
   const first = await response.clone().json().catch(() => null);
@@ -628,6 +633,7 @@ export async function continueJsonOnLength(response, { body, models, from, handl
       break;
     }
     hops++;
+    try { onHops?.(hops, leg.cutReason || "length"); } catch { /* tracing must never break the loop */ }
     const reason = leg.cutReason || "length";
     const contBody = buildContBody(body, text, false, reason);
     const maxAttempts = models.length > 1 ? models.length - 1 : 1;

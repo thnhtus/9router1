@@ -174,6 +174,11 @@ describe("stripSystemReminders / createSystemReminderStripper", () => {
 });
 
 describe("internal orchestration echo (spec 035 FR-007)", () => {
+  it("blocks an explore tool-call wrapper", () => {
+    expect(detectInternalEchoMarker("I will check. [explore tool call] messages: [{content: x}]")).toBe("explore_tool_call");
+    expect(isEchoedContextResponse("I will check. [explore tool call] messages: [{content: x}]")).toBe(true);
+  });
+
   it("blocks planner wrappers and system prompts", () => {
     expect(detectInternalEchoMarker("[EXECUTION PLAN FROM BRAIN]\n1. step")).toBe("execution_plan_wrapper");
     expect(detectInternalEchoMarker("You are the BRAIN (architect & planner).")).toBe("brain_system_prompt");
