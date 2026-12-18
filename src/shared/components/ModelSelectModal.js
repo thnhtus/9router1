@@ -253,12 +253,23 @@ export default function ModelSelectModal({
       ? NO_AUTH_PROVIDER_IDS.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
       : NO_AUTH_PROVIDER_IDS).filter((id) => !deactivatedProviderIds.has(id));
 
-    // OAuth providers (e.g. GitHub Copilot): show even without an active connection so
+    // Auth providers (OAuth/cookie): show even without an active connection so
     // users can select models and the UI will prompt for auth when used.
-    const oauthProviderIds = Object.keys(OAUTH_PROVIDERS);
-    const oauthIds = (kindFilter
-      ? oauthProviderIds.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
-      : oauthProviderIds).filter((id) => !deactivatedProviderIds.has(id));
+    // Covers github + all oauth + all webCookie providers.
+    const authProviderIds = [...Object.keys(OAUTH_PROVIDERS), ...Object.keys(WEB_COOKIE_PROVIDERS)];
+    const authIds = (kindFilter
+      ? authProviderIds.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
+      : authProviderIds).filter((id) => !deactivatedProviderIds.has(id));
+
+    // API-key / freeTier providers: also show in model picker (user may have key configured or want to add).
+    // Excludes openai-compatible/anthropic-compatible (handled via custom nodes) and hidden providers.
+    const apiKeyProviderIds = [...Object.keys(APIKEY_PROVIDERS), ...Object.keys(FREE_TIER_PROVIDERS)].filter((id) => {
+      const info = AI_PROVIDERS[id];
+      return info && !info.hidden && !isOpenAICompatibleProvider(id) && !isAnthropicCompatibleProvider(id);
+    });
+    const apiKeyIds = (kindFilter
+      ? apiKeyProviderIds.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
+      : apiKeyProviderIds).filter((id) => !deactivatedProviderIds.has(id));
 
     // Compatible nodes (OpenAI/Anthropic Compatible) that already have user-added
     // custom models should be selectable even without an API-key connection. Local /
@@ -277,11 +288,13 @@ export default function ModelSelectModal({
             !deactivatedProviderIds.has(alias)
           );
 
-    // Only show connected providers (including both standard and custom)
+    // Show connected providers + all catalog providers so "Add Model to Combo" can browse full list.
+    // (Deactivated = connection exists but all disabled; keep them hidden.)
     const providerIdsToShow = new Set([
       ...activeConnectionIds,  // Only connected providers
       ...noAuthIds,            // No-auth providers (kind-filtered)
-      ...oauthIds,             // OAuth providers (show even without active connection)
+      ...authIds,              // Auth providers (oauth + webCookie)
+      ...apiKeyIds,            // API-key providers (show in picker)
       ...compatibleNodeIds,    // Compatible nodes with user-added models
     ].filter((id) => !deactivatedProviderIds.has(id)));
 
