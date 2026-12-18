@@ -253,6 +253,13 @@ export default function ModelSelectModal({
       ? NO_AUTH_PROVIDER_IDS.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
       : NO_AUTH_PROVIDER_IDS).filter((id) => !deactivatedProviderIds.has(id));
 
+    // OAuth providers (e.g. GitHub Copilot): show even without an active connection so
+    // users can select models and the UI will prompt for auth when used.
+    const oauthProviderIds = Object.keys(OAUTH_PROVIDERS);
+    const oauthIds = (kindFilter
+      ? oauthProviderIds.filter((id) => (AI_PROVIDERS[id]?.serviceKinds || ["llm"]).includes(kindFilter))
+      : oauthProviderIds).filter((id) => !deactivatedProviderIds.has(id));
+
     // Compatible nodes (OpenAI/Anthropic Compatible) that already have user-added
     // custom models should be selectable even without an API-key connection. Local /
     // self-hosted endpoints (Ollama, internal relays, etc.) don't always need a stored
@@ -274,6 +281,7 @@ export default function ModelSelectModal({
     const providerIdsToShow = new Set([
       ...activeConnectionIds,  // Only connected providers
       ...noAuthIds,            // No-auth providers (kind-filtered)
+      ...oauthIds,             // OAuth providers (show even without active connection)
       ...compatibleNodeIds,    // Compatible nodes with user-added models
     ].filter((id) => !deactivatedProviderIds.has(id)));
 
