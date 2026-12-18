@@ -148,12 +148,21 @@ function convertMessages(messages = []) {
     if (role === ROLE.ASSISTANT) {
       const blocks = [];
       const rc = m.reasoning_content || m.thought || m.reasoning;
-      if (rc || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)) {
-        blocks.push({ type: "reasoning", text: rc || " " });
-      }
+      const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+      // Reasoning-family upstreams behind CommandCode (DeepSeek/Kimi/GLM/…) 400
+      // with "messages[N].reasoning_content is required … send back the
+      // reasoning_content returned with that message" when an earlier assistant
+      // turn carries no reasoning. Clients rarely echo reasoning_content (it is a
+      // non-standard field, and some turns emit no reasoning at all), so mirror
+      // the OpenCode reasoningInject "all" workaround (#4805): send the real
+      // reasoning when the client supplied it, otherwise a non-empty placeholder.
+      // The native lane already accepts this placeholder for tool-call turns; the
+      // upstream requirement is per assistant message, so plain-text turns need
+      // it too. Guaranteed non-empty, so no empty-content text fallback is needed.
+      blocks.push({ type: "reasoning", text: rc || " " });
       const text = flattenText(m.content);
       if (text) blocks.push({ type: OPENAI_BLOCK.TEXT, text });
-      if (Array.isArray(m.tool_calls)) {
+      if (hasToolCalls) {
         for (const tc of m.tool_calls) {
           const fn = tc.function || {};
           blocks.push({
@@ -164,7 +173,7 @@ function convertMessages(messages = []) {
           });
         }
       }
-      out.push({ role: ROLE.ASSISTANT, content: blocks.length ? blocks : [{ type: OPENAI_BLOCK.TEXT, text: "" }] });
+      out.push({ role: ROLE.ASSISTANT, content: blocks });
       continue;
     }
 

@@ -83,7 +83,10 @@ describe("openaiToCommandCodeRequest — content shape", () => {
     }, true);
     const a = out.params.messages[1];
     expect(Array.isArray(a.content)).toBe(true);
-    expect(a.content[0]).toEqual({ type: "text", text: "b" });
+    // Every assistant turn leads with a reasoning block (placeholder when the
+    // client sent none) so reasoning-echo upstreams do not 400 mid-history.
+    expect(a.content[0]).toEqual({ type: "reasoning", text: " " });
+    expect(a.content[1]).toEqual({ type: "text", text: "b" });
   });
 });
 
@@ -135,6 +138,67 @@ describe("openaiToCommandCodeRequest — assistant tool_calls / tool-call", () =
     expect(tc.toolCallId).toBe("call_42");
     expect(tc.toolName).toBe("search");
     expect(tc.input).toEqual({ q: "hi" });
+  });
+});
+
+describe("openaiToCommandCodeRequest — assistant reasoning echo (multi-turn 400 fix)", () => {
+  it("injects a placeholder reasoning block for a plain-text assistant turn missing reasoning_content", () => {
+    // Regression: upstream 400 "Missing required parameter:
+    // 'messages[N].reasoning_content' … send back the reasoning_content returned
+    // with that message." An earlier assistant text turn with no echoed reasoning
+    // must still carry a (placeholder) reasoning block.
+    const out = openaiToCommandCodeRequest(MODEL, {
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1" }, // no reasoning_content, no tool_calls
+        { role: "user", content: "q2" },
+      ],
+    }, true);
+
+    const asst = out.params.messages.find((m) => m.role === "assistant");
+    expect(asst.content[0]).toEqual({ type: "reasoning", text: " " });
+    expect(asst.content.some((b) => b.type === "text" && b.text === "a1")).toBe(true);
+  });
+
+  it("echoes the real reasoning_content when the client supplied it", () => {
+    const out = openaiToCommandCodeRequest(MODEL, {
+      messages: [
+        { role: "user", content: "q" },
+        { role: "assistant", content: "answer", reasoning_content: "the hidden thought" },
+        { role: "user", content: "follow up" },
+      ],
+    }, true);
+
+    const asst = out.params.messages.find((m) => m.role === "assistant");
+    expect(asst.content[0]).toEqual({ type: "reasoning", text: "the hidden thought" });
+  });
+
+  it("guarantees a reasoning block on every assistant message in a long mixed history", () => {
+    const out = openaiToCommandCodeRequest(MODEL, {
+      messages: [
+        { role: "user", content: "u1" },
+        { role: "assistant", content: "text reply", reasoning_content: "r1" },
+        { role: "user", content: "u2" },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", name: "f", content: "ok" },
+        { role: "assistant", content: "final text without reasoning echo" },
+        { role: "user", content: "continue" },
+      ],
+    }, true);
+
+    const assistants = out.params.messages.filter((m) => m.role === "assistant");
+    expect(assistants.length).toBe(3);
+    for (const a of assistants) {
+      expect(a.content[0].type).toBe("reasoning");
+      expect(typeof a.content[0].text).toBe("string");
+      expect(a.content[0].text.length).toBeGreaterThan(0);
+    }
+    // Real echoed reasoning is preserved.
+    expect(assistants[0].content[0].text).toBe("r1");
+    // Tool-call turn without echoed reasoning gets the placeholder.
+    expect(assistants[1].content[0].text).toBe(" ");
+    // Plain-text turn without echoed reasoning gets the placeholder (the gap).
+    expect(assistants[2].content[0].text).toBe(" ");
   });
 });
 
