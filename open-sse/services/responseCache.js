@@ -1129,8 +1129,41 @@ function cacheObservabilityHeaders(cached) {
   return headers;
 }
 
-export function buildCachedJsonResponse(cached) {
-  return new Response(JSON.stringify(cached.body), {
+// A global/cross-provider cache HIT can replay an entry produced by a different
+// upstream model. Detect that case from the stored producer identity vs the
+// current request. Same-model hits and calls without a known requested model
+// return null so the replay stays byte-identical.
+function crossModelReplay(cached, requestedModel) {
+  const producerModel = String(cached?.model || cached?.body?.model || "").trim();
+  const requested = String(requestedModel || "").trim();
+  if (!producerModel || !requested || producerModel === requested) return null;
+  return { producerModel, requestedModel: requested };
+}
+
+function replayIdForFormat(sourceFormat) {
+  const ts = Date.now();
+  const rand = Math.random().toString(36).slice(2, 8);
+  if (sourceFormat === FORMATS.CLAUDE) return `msg-cache-${ts}`;
+  if (sourceFormat === FORMATS.OPENAI_RESPONSES) return `resp-cache-${ts}`;
+  return `chatcmpl-cache-${ts}-${rand}`;
+}
+
+function rewriteReplayedJsonBody(body, replay, sourceFormat) {
+  if (!replay || !body || typeof body !== "object" || Array.isArray(body)) return body;
+  // Immutable shallow clone: only top-level envelope primitives are overwritten;
+  // the shared stored cache entry (and its producer model/id) is never mutated.
+  const clone = { ...body };
+  if ("model" in clone) clone.model = replay.requestedModel;
+  if ("id" in clone) clone.id = replayIdForFormat(sourceFormat);
+  return clone;
+}
+
+export function buildCachedJsonResponse(cached, requestedModel = "") {
+  const replay = crossModelReplay(cached, requestedModel);
+  const outBody = replay
+    ? rewriteReplayedJsonBody(cached?.body, replay, cached?.sourceFormat)
+    : cached?.body;
+  return new Response(JSON.stringify(outBody), {
     status: cached.status || 200,
     headers: {
       "Content-Type": cached.headers?.["content-type"] || cached.headers?.["Content-Type"] || "application/json",
@@ -1216,11 +1249,18 @@ function extractReplayParts(body) {
   };
 }
 
-export function buildCachedStreamResponse(cached, sourceFormat = FORMATS.OPENAI) {
+export function buildCachedStreamResponse(cached, sourceFormat = FORMATS.OPENAI, requestedModel = "") {
   const encoder = new TextEncoder();
-  const { text, thinking, model, usage, raw } = extractReplayParts(cached?.body || {}, sourceFormat);
+  const extracted = extractReplayParts(cached?.body || {}, sourceFormat);
+  const { text, thinking, usage, raw } = extracted;
+  // Cross-model global/cross-provider replay: normalize the replayed SSE envelope
+  // to the current request model and issue a fresh replay id so producer metadata
+  // does not leak. Same-model hits (and calls without requestedModel) preserve the
+  // original id/model for a byte-identical replay.
+  const replay = crossModelReplay(cached, requestedModel);
+  const model = replay ? replay.requestedModel : extracted.model;
+  const id = replay ? replayIdForFormat(sourceFormat) : (raw?.id || `chatcmpl-cache-${Date.now()}`);
   const created = Math.floor(Date.now() / 1000);
-  const id = raw?.id || `chatcmpl-cache-${Date.now()}`;
 
   const frames = [];
   if (sourceFormat === FORMATS.CLAUDE) {

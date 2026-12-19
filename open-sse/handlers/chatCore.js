@@ -545,8 +545,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (cached) {
       try {
         const hitResponse = clientRequestedStreaming
-          ? buildCachedStreamResponse(cached, sourceFormat)
-          : buildCachedJsonResponse(cached);
+          ? buildCachedStreamResponse(cached, sourceFormat, model)
+          : buildCachedJsonResponse(cached, model);
         log?.info?.("RESPONSE_CACHE", `hit layer=${cached.layer || "l1"} stream=${Boolean(clientRequestedStreaming)} provider=${provider} model=${model}`);
         if (log?.line) log.line(reqTag, "♻️", `CACHE HIT (${(cached.layer || "l1").toUpperCase()}) · ${provider}/${model}`);
         trackPendingRequest(model, provider, connectionId, false);
