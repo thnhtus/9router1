@@ -32,6 +32,14 @@ const DEFAULT_SETTINGS = {
   },
   // Extra candidates Jev may route to for smart combos (cost optimization).
   smartAutoPool: { enabled: false, models: [] },
+  // Spec 037: model grouping / fallback behavior.
+  modelGrouping: {
+    enabled: true,
+    fallbackStrategy: "same-group-then-similar",
+    contextBuckets: [128000, 200000, 800000],
+    capabilityWeights: { vision: 20, reasoning: 15, tools: 15, search: 5 },
+    maxGroupsPerCombo: 10,
+  },
   requireLogin: true,
   requireApiKey: true,
   tunnelDashboardAccess: true,

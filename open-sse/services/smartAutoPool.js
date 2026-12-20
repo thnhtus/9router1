@@ -24,7 +24,30 @@ async function flatten(entry, getComboModels, visited, depth) {
   return out;
 }
 
-export async function augmentModelsWithSmartPool(models, comboStrategy, settings, comboName = null, getComboModels = null) {
+import { filterPoolForRole } from "../../src/lib/modelGroups.js";
+
+export async function augmentModelsWithSmartPool(models, comboStrategyOrOptions, settings, comboName = null, getComboModels = null) {
+  // New style: augmentModelsWithSmartPool(models, { role }) → role filter (spec 037 T20/T22).
+  if (comboStrategyOrOptions && typeof comboStrategyOrOptions === "object") {
+    const options = comboStrategyOrOptions;
+    if (!options?.role) return models;
+    try {
+      const filtered = await filterPoolForRole(models, options.role);
+      if (Array.isArray(filtered) && filtered.length > 0) {
+        if (options.trace?.note) {
+          options.trace.note("role-filter", {
+            role: options.role,
+            inputCount: (Array.isArray(models) ? models.length : 0),
+            outputCount: filtered.length,
+            excluded: (Array.isArray(models) ? models : []).filter((m) => !filtered.includes(m))
+          });
+        }
+        return filtered;
+      }
+    } catch { /* fail-open */ }
+    return models;
+  }
+  const comboStrategy = comboStrategyOrOptions;
   if (comboStrategy !== "smart" || !Array.isArray(models) || models.length === 0) return models;
   const cfg = settings?.smartAutoPool;
   if (!cfg?.enabled || !Array.isArray(cfg.models) || cfg.models.length === 0) return models;
