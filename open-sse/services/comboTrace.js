@@ -117,7 +117,9 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     // Best-effort JSON only; never affects routing or the run status.
     note(i, record) {
       try {
-        if (record && run.attempts[i]) Object.assign(run.attempts[i], record);
+        if (!record) return;
+        if (i == null || i < 0) Object.assign(run, record);
+        else if (run.attempts[i]) Object.assign(run.attempts[i], record);
       } catch { /* tracing must never break the hot path */ }
     },
     // keepOpen: parallel attempts (orchestrate) where one answer does not end the run.
