@@ -53,10 +53,20 @@ function getModelCapabilities(fullId, provider = null) {
   }
 }
 
-function getCatalogEntry(fullId) {
+// Module-level catalog cache so sync computeFingerprint() can use the catalog loaded by
+// async callers (buildAllGroups/resolveFallback/filterPoolForRole) in production,
+// where readCatalog() is async and returns a Promise.
+let _catalogCache = null;
+
+function getCatalogEntry(fullId, catalog = null) {
   try {
-    const catalog = readCatalog();
-    return matchCatalog(fullId, (catalog?.models || []));
+    let c = catalog ?? _catalogCache;
+    if (!c || typeof c.then === "function") {
+      // Fall back to sync read (works in tests where readCatalog is mocked sync).
+      c = readCatalog();
+    }
+    if (c && typeof c.then === "function") return null; // async, cannot resolve synchronously
+    return matchCatalog(fullId, (c?.models || []));
   } catch {
     return null;
   }
@@ -126,10 +136,10 @@ export function contextBucket(ctx) {
 // computeFingerprint(fullId, provider?) -> ModelFingerprint
 // ---------------------------------------------------------------------------
 
-export function computeFingerprint(fullId, provider = null) {
+export function computeFingerprint(fullId, provider = null, catalog = null) {
   try {
     const caps = getModelCapabilities(fullId, provider);
-    const entry = getCatalogEntry(fullId);
+    const entry = getCatalogEntry(fullId, catalog);
     const capSig = capabilitySignature(caps);
     const accTier = accuracyTier(entry, fullId, caps);
     const ctxBucket = contextBucket(caps.contextWindow);
@@ -167,14 +177,19 @@ export function computeFingerprint(fullId, provider = null) {
 // buildAllGroups(servedModels[]) -> Promise<ModelGroup[]>
 // ---------------------------------------------------------------------------
 
-export async function buildAllGroups(servedModels = []) {
+export async function buildAllGroups(servedModels = [], catalog = null) {
   const list = Array.isArray(servedModels) ? servedModels : [];
+  let cat = catalog;
+  if (!cat || typeof cat.then === "function") {
+    try { cat = await readCatalog(); } catch { cat = null; }
+  }
+  if (cat && typeof cat.then !== "function") _catalogCache = cat;
   const byKey = new Map();
   for (const m of list) {
     if (typeof m !== "string" || !m) continue;
     let fp;
     try {
-      fp = computeFingerprint(m);
+      fp = computeFingerprint(m, null, cat);
     } catch {
       continue; // individual fingerprint failures are skipped
     }
@@ -263,8 +278,10 @@ export function filterByRole(groups = [], role) {
 
 export async function resolveFallback(comboModels = [], failedModel, trace = null) {
   try {
-    const groups = await buildAllGroups(comboModels);
-    const failedFp = computeFingerprint(failedModel);
+    let catalog = null;
+    try { catalog = await readCatalog(); } catch { catalog = null; }
+    const groups = await buildAllGroups(comboModels, catalog);
+    const failedFp = computeFingerprint(failedModel, null, catalog);
     const res = pickFallbackPeer(failedFp, groups, new Set([failedModel]));
     if (res?.model && trace && typeof trace.note === "function") {
       trace.note("group-fallback", {
