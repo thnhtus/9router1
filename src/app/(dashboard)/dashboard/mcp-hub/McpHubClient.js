@@ -1325,6 +1325,7 @@ export default function McpHubClient() {
       />
 
       <ImportJsonModal
+        key={`imp-${importModalOpen ? "1" : "0"}`}
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
         onImported={() => loadAll({ silent: true })}
