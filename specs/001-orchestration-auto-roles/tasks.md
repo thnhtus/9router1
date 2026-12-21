@@ -25,7 +25,7 @@ running — never start a second server).
 ## Phase 1: Setup (Shared Infrastructure)
 
 - [x] T001 Read `open-sse/AGENTS.md` and confirm the injection seam in `src/sse/handlers/chat.js:242-261` (`handleSingleModel`, `plannerModel`, `tuning`, `profiles` are all parameters of `handleOrchestrateChat` at `open-sse/services/combo.js:1623`), so no `open-sse/` → `src/` import is needed
-- [ ] T002 [P] Record the pre-change baseline: `cd tests && npx vitest run unit/combo-orchestrate.test.js` (expect 8 passed) and `npx eslint src/lib/llmStats.js open-sse/services/combo.js open-sse/services/comboTrace.js src/sse/handlers/chat.js "src/app/api/llm-stats/route.js" "src/app/(dashboard)/dashboard/model-stats/page.js" "src/app/(dashboard)/dashboard/combos/page.js"` (expect exit 0)
+- [x] T002 [P] Record the pre-change baseline: `cd tests && npx vitest run unit/combo-orchestrate.test.js` (actual: 10 passed, exit 0; original 8-passed baseline predates two later regression cases) and `npx eslint src/lib/llmStats.js open-sse/services/combo.js open-sse/services/comboTrace.js src/sse/handlers/chat.js "src/app/api/llm-stats/route.js" "src/app/(dashboard)/dashboard/model-stats/page.js" "src/app/(dashboard)/dashboard/combos/page.js"` (exit 0, no output)
 
 ---
 
@@ -120,7 +120,7 @@ planner shown even when none was chosen.
 - [x] T031 [P] Verify no new lint findings: `npx eslint src/lib/llmStats.js open-sse/services/combo.js open-sse/services/comboTrace.js src/sse/handlers/chat.js "src/app/api/llm-stats/route.js" "src/app/(dashboard)/dashboard/model-stats/page.js" "src/app/(dashboard)/dashboard/combos/page.js" "src/app/(dashboard)/dashboard/combos/FallbackChainCard.js" tests/unit/llm-stats-auto-roles.test.js tests/unit/combo-orchestrate.test.js` (0 errors)
 - [x] T032 Run `cd tests && npx vitest run unit/llm-stats-auto-roles.test.js unit/combo-orchestrate.test.js` (27/27 passed) and `node tests/__baseline__/verify-no-regression.mjs` (`now fails=0, baseline known=30, all known`)
 - [x] T033 Run live check on `:20128` (`GET /api/llm-stats` -> `catalogSize=458, catalogFresh=true, matched=190, labelled=190`; `/api/combos`, `/api/combos/traces`, `/dashboard/model-stats`, `/dashboard/combos` -> 200)
-- [ ] T034 [P] Update `.specify/memory/constitution.md` only if a principle actually changed (it should not); otherwise leave it at v1.0.0
+- [x] T034 [P] Update `.specify/memory/constitution.md` only if a principle actually changed (it should not); otherwise leave it at v1.0.0
 - [ ] T035 Report per-file changes with "Đã kiểm chứng" / "Chưa kiểm chứng" separation, then commit as `feat(llm-stats): auto-derive model roles from ranking and assign orchestrate subtasks by fit`
 
 ---
