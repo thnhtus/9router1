@@ -40,5 +40,16 @@
 - **Rationale**: `trace.note(i, record)` là API của comboTrace; attempt 0 luôn tồn tại khi fan-out ≥1 subtask.
 - **Alternatives**: thay đổi contract trace — ngoài scope.
 
+## Decision 7 — Role là tham số nội bộ tường minh; một đường lọc fail-open dùng chung; bỏ entry chết đọc `body.role`
+- **Decision**:
+  1. Role của mỗi pha (`planning`/`execute`/`tool-calling`) được truyền tường minh tại call site orchestration; KHÔNG đọc từ field `role` top-level của request body (kể cả giá trị client gửi lên). Field điều khiển nội bộ không được serialize lên upstream; tín hiệu nội bộ dùng kênh không serialize (Symbol như `SMART_SIGNAL`, hoặc options).
+  2. `handlePlanExecuteChat` và `handleOrchestrateChat` dùng chung primitive fail-open `filterPoolForRole` (cùng quy tắc: lỗi/rỗng → giữ pool gốc); không tạo tên helper mới trừ khi cần một wrapper trace mỏng.
+  3. Entry chết `raceSmartChoice(body, models)` trong `open-sse/services/systemoneRouter.js` (không caller production; đọc `body.role` không được producer gán) được refactor thành nhận role tường minh `(role, models, trace)` + caller thật, hoặc xóa; không để code chết/sai hợp đồng.
+- **Rationale**: `body.role` không được gán ở production (role thật nằm trong `messages[].role`), nên đường lọc đó no-op với request thường; đọc field client-controlled vừa rủi ro điều khiển routing vừa có nguy cơ serialize/forward field lạ lên provider (một số upstream trả 400). Plan-execute đã tự gọi `filterPoolForRole`, orchestrate thêm mới, smartAutoPool/systemoneRouter có nhánh role riêng chết — gom về một đường dùng chung + role tường minh theo pha giữ fail-open và single source, khớp FR-011/FR-012.
+- **Alternatives**:
+  - Tiếp tục đọc/gán `body.role` ở internal sub-request rồi strip ở translator: rủi ro rò rỉ/400, cần dọn ở mọi executor; từ chối.
+  - Nối `raceSmartChoice(body,models)` vào combo smart race: sai seam (local `raceSmartChoice(promise,onLate,waitMs)` là timeout racer; smart chat thường không có pha role), vẫn chết; từ chối.
+  - Bỏ lọc role cho orchestrate: không đúng scope spec 037/Clarifications (gồm plan-orchestrator) và log worker yếu/lỗi; từ chối.
+
 ## Open questions
 None. All NEEDS CLARIFICATION resolved in spec (Clarifications 2026-12-21).

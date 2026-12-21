@@ -2651,11 +2651,11 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   // so the planner's pick stands and behaviour is unchanged; `assign` never throws.
   if (assign) {
     const load = {};
-    const cooling = new Set(workers.filter((w) => isPanelCoolingDown(w)));
+    const cooling = new Set(workerPool.filter((w) => isPanelCoolingDown(w)));
     subtasks = subtasks.map((s) => {
       let record = null;
-      try { record = assign({ need: s.need, level, proposed: s.worker, workers, load, exclude: cooling }) || null; } catch { record = null; }
-      const worker = record?.worker && workers.includes(record.worker) ? record.worker : s.worker;
+      try { record = assign({ need: s.need, level, proposed: s.worker, workers: workerPool, load, exclude: cooling }) || null; } catch { record = null; }
+      const worker = record?.worker && workerPool.includes(record.worker) ? record.worker : s.worker;
       load[worker] = (load[worker] || 0) + 1;
       return worker === s.worker ? { ...s, assignment: record } : { ...s, worker, assignment: record };
     });

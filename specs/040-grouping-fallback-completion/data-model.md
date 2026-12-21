@@ -39,3 +39,5 @@ trying → (client abort) → finished(499)  [no injection, no penalty]
 - Role-filtered pool MUST be non-empty to replace original; otherwise original retained.
 - Explicit planner/worker config MUST NOT be overridden by role filter.
 - `modelGrouping.enabled === false` ⇒ no injection, no filtering (original behavior).
+- Phase role (`planning`/`execute`/`tool-calling`) is an explicit internal argument at the orchestration call site; the top-level request-body `role` field (including any client-supplied value) MUST NOT drive internal routing and MUST NOT be serialized to the upstream provider payload — internal-only signals travel via non-serialized channels (Symbol/options).
+- `plan-execute` and `orchestrate` share the same fail-open role-filter path (`filterPoolForRole`); empty/error ⇒ original pool in both. The dead `raceSmartChoice(body, models)` smart-routing entry is not a live role-filter path; role filtering lives at orchestration phase call sites.
