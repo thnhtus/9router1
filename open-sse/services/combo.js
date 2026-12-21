@@ -1280,6 +1280,11 @@ export async function handleComboChat({
   const trace = startComboTrace(comboName, comboStrategy, rotatedModels, {
     level: normalizeLevel(smartSignal?.level ?? getTaskLevel(body)),
     levelSource: canonicalLevelSource(smartSignal?.source ?? "heuristic"),
+    precheck: {
+      estimatedTokens: precheck.estimatedTokens,
+      skipped: precheck.skipped,
+      demoted: precheck.demoted,
+    },
   });
 
   // Spec 034 FR-008: bounded parallel probing for large combos. Only the leading
