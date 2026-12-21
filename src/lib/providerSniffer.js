@@ -157,7 +157,7 @@ export async function verifyCandidate(candidate, apiKey = "") {
   }
 
   const headers = {
-    "User-Agent": "9router/0.5.112 (ProviderSniffer; +https://github.com/decolua/9router)",
+    "User-Agent": "9router/0.5.113 (ProviderSniffer; +https://github.com/decolua/9router)",
   };
 
   if (apiKey) {
