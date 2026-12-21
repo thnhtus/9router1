@@ -956,21 +956,44 @@ async function injectGroupFallback(i, failedModel, models, trace, log) {
     // with trace=null so it never records its own note; the note below is the
     // only one (and only when trace.note is available).
     const fallbackModel = await resolveFallback(models, failedModel, null);
-    if (!fallbackModel || fallbackModel === models[i + 1]) return null;
-    // Only substitute the next slot when the fallback is a model that has
-    // not been tried yet and is not already queued later in the rotation.
-    if (models.slice(i + 1).includes(fallbackModel)) return null;
-    if (models.slice(0, i + 1).includes(fallbackModel)) return null;
-    // Replace the next slot with the fallback model (keep array length so
-    // trace attempt indices stay valid).
-    models[i + 1] = fallbackModel;
+    if (!fallbackModel) return null;
+
+    const nextIdx = i + 1;
+    // resolveFallback only returns members of `models`; locate the peer in the
+    // current rotation. -1 means it was resolved from outside the queue
+    // (future external/smart-pool candidate).
+    const peerIdx = models.indexOf(fallbackModel);
+
+    // Peer already tried at/before i: never reuse it.
+    if (peerIdx !== -1 && peerIdx <= i) return null;
+    // Equivalent peer is already the natural next member: order is optimal,
+    // let normal failover proceed without mutation.
+    if (peerIdx === nextIdx) return null;
+
+    if (peerIdx > nextIdx) {
+      // Peer is queued later in the same rotation (the common in-combo case,
+      // e.g. [A, C, B] where B shares A's group). Promote it to the front of
+      // the remaining queue by SWAPPING with the immediate next member. This
+      // keeps array length, drops/duplicates nothing and leaves every model
+      // queued exactly once; the displaced member moves to the peer's old slot.
+      const displaced = models[nextIdx];
+      models[nextIdx] = fallbackModel;
+      models[peerIdx] = displaced;
+    } else {
+      // peerIdx === -1: inject an external peer into the next slot (defensive;
+      // resolveFallback currently only returns in-list peers).
+      if (models.slice(nextIdx).includes(fallbackModel)) return null;
+      models[nextIdx] = fallbackModel;
+    }
+
     const failedFp = computeFingerprint(failedModel);
     const toFp = computeFingerprint(fallbackModel);
     const reason = failedFp && toFp && failedFp.groupKey === toFp.groupKey ? "same-group" : "similar-group";
+    // Single owner of the groupFallback trace note (resolveFallback got null trace).
     if (typeof trace?.note === "function") {
       trace.note(i, { groupFallback: { from: failedModel, to: fallbackModel, reason } });
     }
-    log?.info?.("COMBO", `group-fallback: injected ${fallbackModel} after ${failedModel} (reason: ${reason})`);
+    log?.info?.("COMBO", `group-fallback: promoted ${fallbackModel} after ${failedModel} (reason: ${reason})`);
     return fallbackModel;
   } catch {
     return null; // fail-open
@@ -1537,6 +1560,8 @@ export async function handleComboChat({
             attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
             if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
             trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+            // Spec 040 US1: group-aware fallback on peek-timeout too.
+            await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
             continue;
           }
           // peekStreamForContent is written not to throw; if reconstruction/Response
@@ -1562,6 +1587,8 @@ export async function handleComboChat({
               headers: { "Content-Type": "text/event-stream" },
             });
           }
+          // Spec 040 US1: stream reconstruction/transport fault advances to the next peer.
+          await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
           continue;
         }
         if (attemptTimer) { clearTimeout(attemptTimer); attemptTimer = null; }
@@ -1574,6 +1601,9 @@ export async function handleComboChat({
           attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
           if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
           trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+          // Spec 040 US1: the in-try peek/deadline timeout path (hung upstream that
+          // closes with no bytes instead of throwing) must also promote an equivalent peer.
+          await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
           continue;
         }
 
@@ -1606,6 +1636,8 @@ export async function handleComboChat({
                   lastStatus = 200;
                   if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
                   trace.failed(i, 200, lastError);
+                  // Spec 040 US1: empty 2xx generation is a transient failover class too.
+                  await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
                   continue;
                 }
               }
@@ -1721,6 +1753,13 @@ export async function handleComboChat({
         if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
         trace.failed(i, 200, lastError);
         if (!lastStatus) lastStatus = 502;
+        // Spec 040 US1: group-aware fallback on empty/aborted/timeout-ended
+        // streams too. A hung upstream that returns headers then closes with no
+        // bytes (or aborts on the attempt timer) lands here instead of throwing
+        // into the catch-timeout branch; without this call the rotation just
+        // continues to the immediate next member and never promotes an
+        // equivalent same-group peer queued later (e.g. [A, C, B] -> C, not B).
+        await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
         continue;
       }
 

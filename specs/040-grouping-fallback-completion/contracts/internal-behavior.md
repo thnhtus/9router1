@@ -4,12 +4,12 @@ No new HTTP API or settings key is introduced. This contract covers engine behav
 
 ## 1. Group fallback injection (`handleComboChat`)
 
-For every member failure that advances to the next member (HTTP error response, request-scoped 4xx, timeout, transport exception):
-- When `modelGrouping.enabled !== false`, attempt to resolve a peer via the existing model-grouping resolver.
-- If a peer is found and is not already tried/queued, replace `rotatedModels[i+1]` in place (array length unchanged).
-- If `trace.note` exists, record `{ groupFallback: { from, to, reason } }` on the failed attempt index `i` (single owner of this note; `resolveFallback` is called with trace=null).
-- If `trace` is absent/unusable, still inject; no note is recorded.
-- Client abort: return 499 response, no injection, no health penalty.
+For every member failure that advances to the next member — HTTP transient `!ok`, request-scoped 4xx, timeout (thrown **or** the in-try peek/deadline/aborted-stream paths that close with no bytes), transport/peek reconstruction exception, zero-content 2xx JSON, and empty-generation SSE fallthrough — the loop calls `injectGroupFallback(i, modelStr, rotatedModels, trace, log)` before continuing. Echo/safety blocks and quota/account walls are intentionally excluded.
+- When `modelGrouping.enabled !== false`, resolve a peer via the existing fail-open `resolveFallback` (`trace=null`).
+- Peer already tried at/before `i`: do not reuse. Peer already the natural next (`i+1`): no mutation. Peer queued later at index `j > i+1` (the common in-combo case, e.g. `[A, C, B]` with B equivalent to A): **swap** `rotatedModels[i+1]` ↔ `rotatedModels[j]` to promote the peer; this keeps array length and queues every model exactly once (the displaced member moves to the peer's old slot). A peer resolved from outside the rotation (`indexOf === -1`, currently unreachable) is injected into `i+1` defensively.
+- If `trace.note` is a function, record the single `{ groupFallback: { from, to, reason } }` on attempt index `i`; otherwise still promote without a note. `resolveFallback` is called with `trace=null` so it never emits its own note.
+- Any resolver/guard error fails open: the original rotation and natural failover order are preserved.
+- Client abort: return 499 response, no injection, no model call, no health penalty.
 
 ## 2. Orchestrate role filtering (`handleOrchestrateChat`)
 
@@ -22,6 +22,8 @@ For every member failure that advances to the next member (HTTP error response, 
 
 - `groupFallback`: `{ from: string, to: string, reason: "same-group" | "similar-group" }`
 - `roleFilter`: `{ role: string, inputCount: number, outputCount: number, excluded: string[] }`
+
+> **Naming & single ownership (spec 040)**: the low-level `modelGroups` resolver emits legacy **kebab-case** event names (`group-fallback`, `role-filter`) when called with a trace. The combo/orchestration loop calls it with `trace=null` and owns the **camelCase** combo trace records `groupFallback` and `roleFilter`; do not emit both for the same decision. `groupFallback` is owned by `injectGroupFallback` on the failed attempt index. `roleFilter`/`planningFilter` metadata is computed once in `handleOrchestrateChat` and attached to orchestrate attempt 0; plan-execute does not attach a second `roleFilter` record (T026 is best-effort only where orchestrate has not already attached it).
 
 ## 4. Explicit role passing (FR-011/FR-012)
 

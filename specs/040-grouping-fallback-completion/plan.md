@@ -64,4 +64,4 @@ tests/unit/combo-*.test.js        # regression + new tests
 
 | Violation | Why Needed | Simpler Alternative Rejected Because |
 |-----------|------------|-------------------------------------|
-| (none) | — | — |
+| Engine `open-sse/services/combo.js` imports grouping/role helpers from `../../src/lib/modelGroups.js`; the orchestrate ranker `pickPlanner(pool)` is implemented in app-side `src/lib/llmStats.js` and injected from `src/sse/handlers/chat.js` (no new `src/app`/Next request or DB import into the engine). | Spec 037/040 grouping, fingerprint, settings and role-filter logic already lives in `src/lib` and is shared with the dashboard; duplicating it into `open-sse` would fork the resolver and drift. The `pickPlanner` pool override keeps ranking app-side while the engine stays call-site agnostic. | Moving all grouping into `open-sse` (large refactor + duplicate catalog/settings access), or hardcoding model groups in the engine (violates config-driven Principle IV). Accepted pre-existing spec 037 coupling; all calls fail-open. |
