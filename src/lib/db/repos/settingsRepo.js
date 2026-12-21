@@ -169,6 +169,13 @@ export function mergeWithDefaults(raw) {
   } else {
     merged.delegationMonitor = { ...DEFAULT_SETTINGS.delegationMonitor };
   }
+  if (merged.modelGrouping && typeof merged.modelGrouping === "object" && !Array.isArray(merged.modelGrouping)) {
+    const mg = { ...DEFAULT_SETTINGS.modelGrouping, ...merged.modelGrouping };
+    mg.capabilityWeights = { ...DEFAULT_SETTINGS.modelGrouping.capabilityWeights, ...(merged.modelGrouping.capabilityWeights || {}) };
+    merged.modelGrouping = mg;
+  } else {
+    merged.modelGrouping = { ...DEFAULT_SETTINGS.modelGrouping, capabilityWeights: { ...DEFAULT_SETTINGS.modelGrouping.capabilityWeights } };
+  }
   return merged;
 }
 

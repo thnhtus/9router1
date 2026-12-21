@@ -126,6 +126,35 @@ export async function PATCH(request) {
       }
     }
 
+    if (Object.prototype.hasOwnProperty.call(body, "modelGrouping")) {
+      const mg = body.modelGrouping;
+      if (!mg || typeof mg !== "object" || Array.isArray(mg)) {
+        return NextResponse.json({ error: "Invalid modelGrouping: must be an object" }, { status: 400 });
+      }
+      if (mg.enabled !== undefined && typeof mg.enabled !== "boolean") {
+        return NextResponse.json({ error: "modelGrouping.enabled must be a boolean" }, { status: 400 });
+      }
+      if (mg.fallbackStrategy !== undefined && !["same-group-then-similar", "any-available"].includes(mg.fallbackStrategy)) {
+        return NextResponse.json({ error: "modelGrouping.fallbackStrategy must be same-group-then-similar or any-available" }, { status: 400 });
+      }
+      if (mg.contextBuckets !== undefined) {
+        if (!Array.isArray(mg.contextBuckets) || mg.contextBuckets.length < 1 || mg.contextBuckets.length > 5 ||
+            !mg.contextBuckets.every((v) => Number.isInteger(v) && v > 0)) {
+          return NextResponse.json({ error: "modelGrouping.contextBuckets must be an array of 1-5 positive integers" }, { status: 400 });
+        }
+      }
+      if (mg.capabilityWeights !== undefined) {
+        const cw = mg.capabilityWeights;
+        if (!cw || typeof cw !== "object" || Array.isArray(cw) ||
+            !["vision", "reasoning", "tools", "search"].every((k) => cw[k] === undefined || (typeof cw[k] === "number" && Number.isFinite(cw[k]) && cw[k] >= 0 && cw[k] <= 100))) {
+          return NextResponse.json({ error: "modelGrouping.capabilityWeights must map vision/reasoning/tools/search to numbers 0-100" }, { status: 400 });
+        }
+      }
+      if (mg.maxGroupsPerCombo !== undefined && !(Number.isInteger(mg.maxGroupsPerCombo) && mg.maxGroupsPerCombo >= 1 && mg.maxGroupsPerCombo <= 50)) {
+        return NextResponse.json({ error: "modelGrouping.maxGroupsPerCombo must be an integer between 1 and 50" }, { status: 400 });
+      }
+    }
+
     const settings = await updateSettings(body);
 
     // Apply outbound proxy settings immediately (no restart required)

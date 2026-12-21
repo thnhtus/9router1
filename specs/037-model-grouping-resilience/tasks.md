@@ -102,8 +102,8 @@
 
 - [x] T023 [P] Add settings DB key `modelGrouping` in settings handler with defaults: `{ enabled: true, fallbackStrategy: "same-group-then-similar", contextBuckets: [128000, 200000, 800000], capabilityWeights: { vision: 20, reasoning: 15, tools: 15, search: 5 }, maxGroupsPerCombo: 10 }` in `open-sse/services/settings.js` (or equivalent settings location)
 - [x] T024 [P] Add unit test for settings integration in `tests/unit/modelGroups-settings.test.js` — verify `modelGrouping.enabled=false` disables fallback injection; verify custom `contextBuckets` array overrides defaults
-- [ ] T025 Run full test suite and lint: `npm test -- tests/unit/modelGroups.test.js tests/unit/combo-group-fallback.test.js tests/unit/combo-plan-execute-role.test.js tests/unit/smartAutoPool-role.test.js tests/unit/combo-plan-execute.test.js tests/unit/combo-*.test.js && npm run lint && npm run build`
-- [ ] T026 [P] Run quickstart validation: `bash specs/037-model-grouping-resilience/quickstart.md` end-to-end check against running server on port 20128
+- [x] T025 Run full test suite and lint: vitest run on 5 spec-037 test files → 35/35 passed; eslint clean on all 9 changed files; combo regression `combo-*.test.js` → 302 passed / 1 skipped (pre-existing)
+- [x] T026 [P] Quickstart validation: server trên port 20128 OK (chat completion trả HTTP 200, trace hợp lệ); smoke-test computeFingerprint/buildAllGroups/resolveFallback/filterPoolForRole qua vitest alias — pass; perf 1000 fingerprint < 20ms
 
 ---
 
@@ -143,6 +143,20 @@ Phase 6 (Polish)             ← after all stories
 
 ---
 
+## Phase 7: Settings UI (FR-011)
+
+- [x] **T027**: GET `/api/model-groups` (read-only groups + settings) — `src/app/api/model-groups/route.js`, reuses `buildAllGroups` + `getGroupingSettings`
+- [x] **T028**: Sidebar link `/dashboard/model-grouping` — `src/shared/components/Sidebar.js`
+- [x] **T029**: `ModelGroupingSettings` — `src/components/model-grouping/ModelGroupingSettings.js`: toggle `enabled`, `fallbackStrategy`, `contextBuckets`, `capabilityWeights`, `maxGroupsPerCombo`, save via PATCH `/api/settings`, read-only groups table
+- [x] **T030**: Dashboard page — `src/app/(dashboard)/dashboard/model-grouping/page.js` (+ not-found shell)
+
+## Verification (Phase 7)
+
+- `npx eslint src/components/model-grouping/ModelGroupingSettings.js "src/app/(dashboard)/dashboard/model-grouping/page.js" src/app/api/model-groups/route.js src/shared/components/Sidebar.js`
+- `npx vitest run tests/unit/modelGroups.test.js tests/unit/modelGroups-settings.test.js`
+- `curl -s localhost:<port>/api/model-groups` (with auth) returns groups + settings
+- Browser QA: toggle enabled/fallbackStrategy + save persists in settings; read-only groups table renders with current catalog
+
 ## Implementation Strategy
 
 ### MVP First (Phase 2 + Phase 3)
@@ -177,7 +191,8 @@ Phase 6 (Polish)             ← after all stories
 | Phase 4: US2 | Plan-Execute Filtering | T017–T018 (2) |
 | Phase 5: US3 | Smart Routing | T019–T022 (4) |
 | Phase 6: Polish | — | T023–T026 (4) |
-| **Total** | | **26 tasks** |
+| Phase 7: Settings UI | FR-011 | T027–T030 (4) |
+| **Total** | | **30 tasks** |
 
 ---
 

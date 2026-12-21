@@ -70,6 +70,7 @@ const navSections = [
       { href: "/dashboard/cli-tools", label: "CLI Tools", icon: "terminal" },
       { href: "/dashboard/mcp-hub", label: "MCP Hub", icon: "cable" },
       { href: "/dashboard/skills", label: "Skills Hub", icon: "extension" },
+      { href: "/dashboard/model-grouping", label: "Model Grouping", icon: "group" },
       // { href: "/dashboard/cloud-agents", label: "Cloud Agents", icon: "cloud" }, // Hidden — stub dispatcher
       // { href: "/dashboard/skills-runtime", label: "Skills (Runtime)", icon: "extension" }, // Hidden
       // { href: "/dashboard/agent-bridge", label: "Agent Bridge", icon: "hub" }, // Hidden

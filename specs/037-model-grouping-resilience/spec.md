@@ -75,6 +75,7 @@ Hệ thống có thể lọc pool theo vai trò sử dụng: planning (cần rea
 - **FR-008**: Hệ thống MUST hỗ trợ lọc theo vai trò tối thiểu: `planning`, `execute`, `tool-calling`.
 - **FR-009**: Grouping MUST fail-open: lỗi đọc catalog/metadata không được chặn request; dùng dữ liệu cục bộ đã có.
 - **FR-010**: Hệ thống MUST cung cấp danh sách nhóm và thành viên để dashboard/trace hiển thị (read-only ở v1).
+- **FR-011**: Hệ thống MUST cung cấp trang dashboard settings (read-write) cho `modelGrouping`: bật/tắt, `fallbackStrategy`, `contextBuckets`, `capabilityWeights`, `maxGroupsPerCombo` (các key tùy chọn); đọc nhóm hiện tại từ catalog/custom models. Việc ghi settings không làm thay đổi grouping tính sẵn, chỉ điều khiển flag/strategy/buckets/weights áp dụng khi build groups.
 
 ### Key Entities
 
