@@ -5,8 +5,9 @@
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { ERROR_KIND } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
-import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice, detectInternalEchoMarker } from "./responseNormalize.js";
+import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice, detectInternalEchoMarker, noticeResetMs } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { resolveFallback, filterPoolForRole, isGroupingEnabled, computeFingerprint } from "../../src/lib/modelGroups.js";
 import { parseModel } from "./model.js";
 import { applyContextLimitPrecheck, learnPromptLimitFromError } from "./contextLimitPrecheck.js";
 import { startComboTrace } from "./comboTrace.js";
@@ -14,6 +15,7 @@ import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
 import { continueOnLength, continueJsonOnLength } from "./lengthContinuation.js";
 import { SKIP_RESPONSE_CACHE } from "./responseCache.js";
+import { wallResetMs, parseResetMs } from "./quota/wall.js";
 import {
   getStickyComboModel,
   setStickyComboModel,
@@ -549,7 +551,7 @@ export function nextBenchMs(benchFails, errKind) {
  * kind-specific window once it repeats (COMBO_BENCH_MIN_FAILS), so ordering demotes it
  * without Jev having to notice. One blip must not skip a member: a single 5xx is normal.
  */
-export function markComboMember(comboName, model, failed = false, dead = failed, dropFails = COMBO_DROP_FAILS, errKind = null, errText = null, { deprecated = false } = {}) {
+export function markComboMember(comboName, model, failed = false, dead = failed, dropFails = COMBO_DROP_FAILS, errKind = null, errText = null, { deprecated = false, resetAtMs = null } = {}) {
   const s = fairnessState(comboName);
   const m = s.members.get(model) || {};
   m.lastSeq = s.seq;
@@ -569,7 +571,9 @@ export function markComboMember(comboName, model, failed = false, dead = failed,
     const benchMs = m.benchFails >= COMBO_BENCH_MIN_FAILS ? nextBenchMs(m.benchFails, errKind) : 0;
     if (benchMs > 0) {
       const now = Date.now();
-      m.benchUntil = now + benchMs;
+      let benchUntil = now + benchMs;
+      if (errKind === ERROR_KIND.QUOTA && resetAtMs && resetAtMs > benchUntil) benchUntil = resetAtMs;
+      m.benchUntil = benchUntil;
       if (prevBenchUntil <= now) {
         const kindTag = errKind ? ` (${errKind})` : "";
         recordBreakerEvent({ kind: "bench", failStreak: m.benchFails, reason: `${comboName}: ${model}${kindTag}`, until: m.benchUntil }).catch(() => {});
@@ -939,6 +943,39 @@ export function isZeroContentResponse(data) {
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
  * @returns {Promise<Response>}
  */
+// Spec 037 (T15/T16): after a combo member fails, try to inject the nearest
+// equivalent peer (same groupKey first, then similar-group, then any-available)
+// before the loop advances to the next model. Fail-open: never throws and
+// never changes ordering unless a fallback model is found that has not been
+// tried yet and is not already queued after index i.
+async function injectGroupFallback(i, failedModel, models, trace, log) {
+  try {
+    if (!(await isGroupingEnabled())) return null;
+    if (i >= (models ? models.length - 1 : -1)) return null;
+    if (typeof trace?.note !== "function") return null;
+    const fallbackModel = await resolveFallback(models, failedModel, trace);
+    if (!fallbackModel || fallbackModel === models[i + 1]) return null;
+    // Only substitute the next slot when the fallback is a model that has
+    // not been tried yet and is not already queued later in the rotation.
+    if (models.slice(i + 1).includes(fallbackModel)) return null;
+    if (models.slice(0, i + 1).includes(fallbackModel)) return null;
+    // Replace the next slot with the fallback model (keep array length so
+    // trace attempt indices stay valid).
+    models[i + 1] = fallbackModel;
+    // Real trace note (combo trace API: note(i, record)).
+    const failedFp = computeFingerprint(failedModel);
+    const toFp = computeFingerprint(fallbackModel);
+    const reason = failedFp && toFp && failedFp.groupKey === toFp.groupKey ? "same-group" : "similar-group";
+    if (typeof trace.note === "function") {
+      trace.note(i, { groupFallback: { from: failedModel, to: fallbackModel, reason } });
+    }
+    log?.info?.("COMBO", `group-fallback: injected ${fallbackModel} after ${failedModel} (reason: ${reason})`);
+    return fallbackModel;
+  } catch {
+    return null; // fail-open
+  }
+}
+
 export async function handleComboChat({
   body,
   models,
@@ -1584,7 +1621,7 @@ export async function handleComboChat({
             lastError = `Quota/allowance wall: ${wallText}`;
             if (!lastStatus) lastStatus = 429;
             lastKind = ERROR_KIND.QUOTA;
-            if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
+            if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError, { resetAtMs: wallResetMs(wallText) });
             trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
             continue;
           }
@@ -1622,7 +1659,7 @@ export async function handleComboChat({
           lastError = `Quota/allowance wall: ${wallText}`;
           if (!lastStatus) lastStatus = 429;
           lastKind = ERROR_KIND.QUOTA;
-          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError);
+          if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.QUOTA, lastError, { resetAtMs: wallResetMs(wallText) });
           trace.failed(i, 200, lastError, ERROR_KIND.QUOTA);
           continue;
         }
@@ -1772,9 +1809,41 @@ export async function handleComboChat({
       const isDropWorthy = !requestScoped && shouldFallback && kind === ERROR_KIND.MODEL;
       // kind always rides along (even when the member isn't drop-worthy): the bench window
       // differs per failure class — a network blip cools off in 30s, quota/auth for minutes.
-      if (health) markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, requestScoped ? null : kind, errorText, { deprecated: Boolean(deprecated) });
+      if (health) {
+        let resetAtMs = null;
+        if (kind === ERROR_KIND.QUOTA) {
+          const now = Date.now();
+          // 1) retryAfter from body (ISO timestamp or seconds)
+          if (retryAfter) {
+            const ts = Date.parse(retryAfter);
+            if (Number.isFinite(ts) && ts > now) resetAtMs = ts;
+            else if (/^\d+$/.test(String(retryAfter))) {
+              const n = Number(retryAfter);
+              const ms = n < 1e12 ? n * 1000 : n;
+              if (ms > now) resetAtMs = ms;
+            }
+          }
+          // 2) retry-after header (seconds or HTTP-date)
+          if (!resetAtMs) {
+            const h = result?.headers?.get?.("retry-after");
+            if (h) {
+              const ts = Date.parse(h);
+              if (Number.isFinite(ts) && ts > now) resetAtMs = ts;
+              else if (/^\d+(?:\.\d+)?$/.test(String(h).trim())) {
+                const ms = now + Number(h) * 1000;
+                if (ms > now) resetAtMs = ms;
+              }
+            }
+          }
+          // 3) parse from error text
+          if (!resetAtMs) resetAtMs = parseResetMs(errorText, now) || wallResetMs(errorText, now);
+        }
+        markComboMember(comboName, modelStr, true, isDropWorthy, dropFails, requestScoped ? null : kind, errorText, { deprecated: Boolean(deprecated), resetAtMs });
+      }
       trace.failed(i, result.status, errorText, kind);
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+      // Spec 037: group-aware fallback injection before the loop advances.
+      await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
     } catch (error) {
       if (attemptTimer) { try { clearTimeout(attemptTimer); } catch { /* ignore */ } attemptTimer = null; }
       // Client aborted while this attempt was in flight: stop now, do NOT
@@ -2064,7 +2133,8 @@ const markPanel = (comboName, model, ok, code, dropFails, text = "", upstreamSta
   const deprecated = !ok && Boolean(classified?.deprecated);
   // Bench (not drop) on the rotatable classes so a flapping panel model stops leading.
   const kind = ok ? null : classified?.kind || null;
-  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : kind, ok ? null : text, { deprecated });
+  const resetAtMs = (!ok && kind === ERROR_KIND.QUOTA) ? (parseResetMs(text) || wallResetMs(text)) : null;
+  markComboMember(comboName, model, !ok, dead, dropFails, dead ? ERROR_KIND.MODEL : kind, ok ? null : text, { deprecated, resetAtMs });
   return classified;
 };
 const errInfo = async (res) => {
@@ -2767,7 +2837,7 @@ function bodyCorrelationTag(body) {
 export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
   const members = Array.isArray(models) ? models.filter(Boolean) : [];
   const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
-  const planner = explicitPlanner || (members.includes("brain") ? "brain" : members[0]);
+  let planner = explicitPlanner || (members.includes("brain") ? "brain" : members[0]);
   if (!planner) {
     return new Response(
       JSON.stringify({ error: { message: "Plan & Execute combo has no models" } }),
@@ -2775,15 +2845,35 @@ export async function handlePlanExecuteChat({ body, models, handleSingleModel, l
     );
   }
 
+  // Spec 037 T18: replace the direct planner list with the planning-role
+  // filtered pool (reasoning + context >= 128k) when no explicit planner
+  // was given. Fail-open: on error or empty filtered pool, keep original.
+  if (!explicitPlanner) {
+    try {
+      const planningPool = await filterPoolForRole(members, "planning");
+      if (Array.isArray(planningPool) && planningPool.length > 0 && !planningPool.includes(planner)) {
+        planner = planningPool[0];
+      }
+    } catch { /* fail-open */ }
+  }
+
   const planOpts = resolvePlanExecuteOptions(tuning);
   const workerTimeoutMs = planOpts.workerTimeoutMs;
 
   const nonPlanner = members.filter((m) => m !== planner);
   const workers = nonPlanner.length > 0 ? nonPlanner : [planner];
+  // Spec 037 T18: worker pool from the role-filtered "execute" pool
+  // (tools + context >= 64k). Fail-open: on error or empty filtered pool,
+  // keep the original worker list.
+  let filteredWorkers = workers;
+  try {
+    const r = await filterPoolForRole(workers, "execute");
+    if (Array.isArray(r) && r.length > 0) filteredWorkers = r;
+  } catch { /* fail-open */ }
   // Prefer the "worker" member first when present so combos like ["worker", "council", "brain"] route to worker.
-  const workerOrder = workers.includes("worker")
-    ? ["worker", ...workers.filter((w) => w !== "worker")]
-    : workers;
+  const workerOrder = filteredWorkers.includes("worker")
+    ? ["worker", ...filteredWorkers.filter((w) => w !== "worker")]
+    : filteredWorkers;
 
   const callWorkers = async (workerBody, trace = null, traceIdx = 1) => {
     let lastRes = null;

@@ -101,6 +101,76 @@ function toNumber(raw) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+const RESET_IN_RE = /(?:resets?|available|try again|retry|quota|rate.?limit|limit|allocation|allowance|budget)[^.!?\n]{0,80}\bin\s+(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b)(?:\s*(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m\b|seconds?|secs?|s\b))?/i;
+const RETRY_AFTER_HEADER_RE = /retry.after[:\s]+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s\b|minutes?|mins?|m\b|hours?|hrs?|h\b)/i;
+const RESET_AT_RE = /(?:resets?|available|renews?|retry)[^.!?\n]{0,40}\bat\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)?/i;
+
+/**
+ * Parse a reset instant from an error message that says when quota/rate-limit resets.
+ * Handles:
+ *   - "quota resets in 15m", "rate limit resets in 1h 30m", "available in 2 hours"
+ *   - "try again in 45s", "Retry after 300 seconds"
+ *   - "resets at 14:30 UTC"
+ *   - "Retry-After: 300" header-style
+ *
+ * @param {string} text
+ * @param {number} now
+ * @returns {number|null} epoch ms or null if not parseable
+ */
+export function parseResetMs(text, now = Date.now()) {
+  const flat = String(text || "");
+  if (!flat) return null;
+
+  // 1) "resets at HH:MM" (absolute time today)
+  const atMatch = flat.match(RESET_AT_RE);
+  if (atMatch) {
+    const hour = Number(atMatch[1]);
+    const minute = Number(atMatch[2]);
+    const second = atMatch[3] ? Number(atMatch[3]) : 0;
+    if (hour < 24 && minute < 60 && second < 60) {
+      const today = new Date(now);
+      const ts = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), hour, minute, second, 0);
+      // If the time already passed today, assume tomorrow
+      return ts > now ? ts : ts + 86400000;
+    }
+  }
+
+  // 2) "Retry-After: N seconds" header-style
+  const retryMatch = flat.match(RETRY_AFTER_HEADER_RE);
+  if (retryMatch) {
+    const factor = RETRY_AFTER_FACTOR_MS[retryMatch[2][0].toLowerCase()];
+    if (factor) {
+      const ts = now + Number(retryMatch[1]) * factor;
+      if (Number.isFinite(ts) && ts > now) return ts;
+    }
+  }
+
+  // 3) "in Xh Ym", "in Xm", "in Xs" relative duration
+  const inMatch = flat.match(RESET_IN_RE);
+  if (inMatch) {
+    const first = Number(inMatch[1]);
+    const second = inMatch[2] ? Number(inMatch[2]) : 0;
+    let ms = 0;
+    // Determine unit from the matched text around the first number
+    const unitContext = flat.slice(inMatch.index, inMatch.index + inMatch[0].length).toLowerCase();
+    if (/hours?|hrs?|h\b/.test(unitContext)) {
+      ms += first * 3600000;
+      if (second) ms += second * 60000; // second number is minutes
+    } else if (/minutes?|mins?|m\b/.test(unitContext)) {
+      ms += first * 60000;
+      if (second) ms += second * 1000; // second number is seconds
+    } else if (/seconds?|secs?|s\b/.test(unitContext)) {
+      ms += first * 1000;
+    }
+    if (ms > 0) {
+      const ts = now + ms;
+      if (Number.isFinite(ts) && ts > now) return ts;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Reset instant named by a wall message, in epoch ms, or null.
  *
