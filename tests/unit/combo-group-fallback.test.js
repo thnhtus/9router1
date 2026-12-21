@@ -50,4 +50,11 @@ describe("US1 - combo group fallback", () => {
     expect(res).toBeNull();
     expect(trace.note).not.toHaveBeenCalled();
   });
+  it("works without a trace (no throw, still returns the peer)", async () => {
+    const models = ["openai/gpt-4o", "openai/gpt-4o-twin"];
+    const res = await resolveFallback(models, "openai/gpt-4o", null);
+    expect(res).toBe("openai/gpt-4o-twin");
+    const res2 = await resolveFallback(models, "openai/gpt-4o", {});
+    expect(res2).toBe("openai/gpt-4o-twin");
+  });
 });

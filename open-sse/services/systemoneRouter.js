@@ -337,18 +337,14 @@ export function resetStickyComboStore() {
   comboSessionModelStore.clear();
 }
 
-// Spec 037 T21/T22: raceSmartChoice(body, models) — extract role from body;
-// when present, filter models via filterPoolForRole before the race logic.
+// Spec 040 US4: raceSmartChoice(role, models, trace) — role is passed explicitly
+// (never read from a request body, and never serialized upstream).
 // Fail-open: on any error (or empty filtered pool) return the original models.
 import { filterPoolForRole } from "../../src/lib/modelGroups.js";
 
-export async function raceSmartChoice(body, models, trace = null) {
+export async function raceSmartChoice(role, models, trace = null) {
   try {
-    let role = null;
-    if (body && typeof body === "object" && typeof body.role === "string" && body.role) {
-      role = body.role;
-    }
-    if (!role) return models;
+    if (typeof role !== "string" || !role) return Array.isArray(models) ? models : [];
     const input = Array.isArray(models) ? models : [];
     const filtered = await filterPoolForRole(input, role);
     if (Array.isArray(filtered) && filtered.length > 0) {
@@ -364,6 +360,6 @@ export async function raceSmartChoice(body, models, trace = null) {
     }
     return models;
   } catch {
-    return models;
+    return Array.isArray(models) ? models : [];
   }
 }

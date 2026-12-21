@@ -592,7 +592,7 @@ export async function buildOrchestrateAssigner(workers = []) {
     return {
       assign: ({ need, level, proposed, workers: pool, load, exclude } = {}) =>
         pickWorkerFor({ need, level, proposed, workers: pool?.length ? pool : workers, catalog, roles, load, exclude, fresh }),
-      pickPlanner: () => pickPlanner(workers, catalog, roles, { fresh }),
+      pickPlanner: (pool) => pickPlanner(Array.isArray(pool) && pool.length ? pool : workers, catalog, roles, { fresh }),
     };
   } catch { return null; }
 }

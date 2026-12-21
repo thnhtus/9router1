@@ -1,7 +1,7 @@
 /**
  * T19/T21: augmentModelsWithSmartPool(models, { role }) filters via
- * filterPoolForRole + role-filter trace; raceSmartChoice(body, models)
- * extracts role from body and filters.
+ * filterPoolForRole + role-filter trace; raceSmartChoice(role, models)
+ * filters using the explicit role (no body.role read).
  */
 import { describe, it, expect, vi } from "vitest";
 
@@ -25,20 +25,20 @@ describe("smart routing role filter (T19/T21)", () => {
     expect(out).toEqual(["a", "b"]);
     expect(trace.note).toHaveBeenCalledWith("role-filter", expect.objectContaining({ role: "planning", inputCount: 3 }));
   });
-  it("raceSmartChoice extracts role from body and filters", async () => {
+  it("raceSmartChoice filters using explicit role", async () => {
     const models = ["a", "b", "openai/gpt-4o-mini"];
-    const out = await raceSmartChoice({ role: "planning" }, models);
+    const out = await raceSmartChoice("planning", models);
     expect(out).toEqual(["a", "b"]);
   });
   it("raceSmartChoice without role returns models unchanged", async () => {
     const models = ["a", "b"];
-    const out = await raceSmartChoice({}, models);
+    const out = await raceSmartChoice(null, models);
     expect(out).toEqual(models);
   });
   it("raceSmartChoice fail-open on filterPoolForRole throwing", async () => {
     filterPoolForRoleMock.mockImplementationOnce(async () => { throw new Error("boom"); });
     const models = ["a", "b"];
-    const out = await raceSmartChoice({ role: "planning" }, models);
+    const out = await raceSmartChoice("planning", models);
     expect(out).toEqual(models);
   });
 });

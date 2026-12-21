@@ -952,8 +952,10 @@ async function injectGroupFallback(i, failedModel, models, trace, log) {
   try {
     if (!(await isGroupingEnabled())) return null;
     if (i >= (models ? models.length - 1 : -1)) return null;
-    if (typeof trace?.note !== "function") return null;
-    const fallbackModel = await resolveFallback(models, failedModel, trace);
+    // Single owner of the groupFallback trace note: resolveFallback is called
+    // with trace=null so it never records its own note; the note below is the
+    // only one (and only when trace.note is available).
+    const fallbackModel = await resolveFallback(models, failedModel, null);
     if (!fallbackModel || fallbackModel === models[i + 1]) return null;
     // Only substitute the next slot when the fallback is a model that has
     // not been tried yet and is not already queued later in the rotation.
@@ -962,11 +964,10 @@ async function injectGroupFallback(i, failedModel, models, trace, log) {
     // Replace the next slot with the fallback model (keep array length so
     // trace attempt indices stay valid).
     models[i + 1] = fallbackModel;
-    // Real trace note (combo trace API: note(i, record)).
     const failedFp = computeFingerprint(failedModel);
     const toFp = computeFingerprint(fallbackModel);
     const reason = failedFp && toFp && failedFp.groupKey === toFp.groupKey ? "same-group" : "similar-group";
-    if (typeof trace.note === "function") {
+    if (typeof trace?.note === "function") {
       trace.note(i, { groupFallback: { from: failedModel, to: fallbackModel, reason } });
     }
     log?.info?.("COMBO", `group-fallback: injected ${fallbackModel} after ${failedModel} (reason: ${reason})`);
@@ -1791,6 +1792,8 @@ export async function handleComboChat({
         // Request-scoped faults are the payload's problem, not the model's: never touch
         // fairness/health state here (fail/errSeq must stay clean).
         trace.failed(i, result.status, errorText, kind);
+        // Spec 040 US1: group-aware fallback on request-scoped 4xx too.
+        await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
         continue;
       }
 
@@ -1862,6 +1865,8 @@ export async function handleComboChat({
         attemptErrors.push({ model: modelStr, status: 504, kind: ERROR_KIND.TRANSIENT, error: lastError });
         if (health) markComboMember(comboName, modelStr, true, false, dropFails, ERROR_KIND.TRANSIENT, lastError);
         trace.failed(i, 504, lastError, ERROR_KIND.TRANSIENT);
+        // Spec 040 US1: group-aware fallback on timeout.
+        await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
         continue;
       }
       // Catch unexpected exceptions to ensure fallback continues
@@ -1878,6 +1883,8 @@ export async function handleComboChat({
       if (health) markComboMember(comboName, modelStr, true, false, dropFails, lastKind, lastError);
       trace.failed(i, 500, lastError, lastKind);
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+      // Spec 040 US1: group-aware fallback on transport/exception.
+      await injectGroupFallback(i, modelStr, rotatedModels, trace, log);
     }
   }
 
@@ -2502,8 +2509,25 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   // Auto planner: only when the combo names none. `pickPlanner` is injected by the caller
   // (open-sse never imports src/), and returning null keeps today's workers[0].
   const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
+  let roleEnabled = true;
+  try { roleEnabled = await isGroupingEnabled(); } catch { roleEnabled = true; }
   let autoPlanner = null;
-  if (!explicitPlanner) { try { autoPlanner = pickPlanner?.() || null; } catch { autoPlanner = null; } }
+  let planningPool = workers;
+  if (!explicitPlanner && roleEnabled) {
+    try {
+      const filtered = await filterPoolForRole(workers, "planning");
+      if (Array.isArray(filtered) && filtered.length) planningPool = filtered;
+    } catch { planningPool = workers; }
+  }
+  if (!explicitPlanner) {
+    try {
+      if (planningPool.length && pickPlanner) {
+        const picked = pickPlanner(planningPool);
+        autoPlanner = (typeof picked === "string" ? picked : null) || null;
+      }
+    } catch { autoPlanner = null; }
+    if (!autoPlanner && planningPool.length) autoPlanner = planningPool[0];
+  }
   const planner = explicitPlanner || autoPlanner || workers[0];
   if (!planner) {
     return new Response(
@@ -2511,6 +2535,20 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
+  // Spec 040 US2: worker pool filtered by execute role; planner excluded; fail-open.
+  let workerPool = workers;
+  if (roleEnabled) {
+    const nonPlanner = workers.filter((m) => m !== planner);
+    const base = nonPlanner.length ? nonPlanner : [planner];
+    try {
+      const filtered = await filterPoolForRole(base, "execute");
+      workerPool = Array.isArray(filtered) && filtered.length ? filtered : base;
+    } catch { workerPool = base; }
+  }
+  // Role-filter metadata captured for trace note (best-effort, attached after trace creation).
+  const roleFilterMeta = roleEnabled ? { role: "execute", inputCount: workers.length, outputCount: workerPool.length, excluded: workers.filter((m) => !workerPool.includes(m)) } : null;
+  // planning meta for trace (best-effort)
+  const planningMeta = roleEnabled ? { role: "planning", inputCount: workers.length, outputCount: planningPool.length, excluded: workers.filter((m) => !planningPool.includes(m)) } : null;
   
   // Scale subtasks by task level: L1–L2 no split, L3 = maxSubtasks, L4 = 2x. Workers are
   // assigned round-robin, so more subtasks than workers still spreads load across every model.
@@ -2518,7 +2556,7 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   const cfg = { ...ORCHESTRATE_DEFAULTS, ...(tuning || {}) };
   cfg.maxSubtasks = level <= 2 ? 1 : level >= 4 ? cfg.maxSubtasks * 2 : cfg.maxSubtasks;
   
-  const comboFallbackModels = [...new Set([planner, ...workers.filter((m) => m !== planner)])];
+  const comboFallbackModels = [...new Set([planner, ...workerPool.filter((m) => m !== planner)])];
   const fallbackDirect = async (excludeFailedPlanner = false) => {
     const chosen = excludeFailedPlanner
       ? [...workers.filter((m) => m !== planner), planner]
@@ -2544,7 +2582,7 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   if (!isFreshUserTurn(body) || workers.length === 0) {
     // B-safe: summarize oversized tool results before the planner reads them,
     // keeping verbatim anchors so critical details are not lost.
-    const summarized = await summarizeLargeToolResults(body, handleSingleModel, workers[0], log, sessionId);
+    const summarized = await summarizeLargeToolResults(body, handleSingleModel, workerPool[0] || workers[0], log, sessionId);
     let res = await handleSingleModel(summarized, planner);
     // On-demand expansion: if planner asks for full raw via [NEED_FULL:handle],
     // re-run once with that tool result restored in full.
@@ -2599,8 +2637,8 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
 
   // 1. Plan. `plan.failed` marks an errored/timeout call so failover skips that model;
   // a healthy planner that answers "no split needed" still goes direct (US2).
-  const plan = await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workers, profiles || {}));
-  let subtasks = parsePlan(plan.text, cfg.maxSubtasks, workers, ORCHESTRATE_NEEDS);
+  const plan = await askPlanner(buildPlannerPrompt(cfg.maxSubtasks, workerPool, profiles || {}));
+  let subtasks = parsePlan(plan.text, cfg.maxSubtasks, workerPool, ORCHESTRATE_NEEDS);
   if (budget) {
     let used = convCost;
     subtasks = subtasks.filter((s) => (used += estTokens(s.instruction)) <= budget);
@@ -2631,6 +2669,15 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
     level: normalizeLevel(level),
     levelSource: "heuristic",
   });
+  // Spec 040 US2/US3: best-effort role-filter trace note (attempt 0 if present).
+  if (roleEnabled && typeof trace?.note === "function") {
+    try {
+      trace.note(0, {
+        ...(roleFilterMeta ? { roleFilter: roleFilterMeta } : {}),
+        ...(planningMeta ? { roleFilterPlanning: planningMeta } : {}),
+      });
+    } catch { /* tracing must never break the hot path */ }
+  }
   const callWorker = (i, s, worker, feedback) => {
     if (s.assignment) trace.assign(i, s.assignment);
     trace.trying(i, worker);
@@ -2654,9 +2701,11 @@ export async function handleOrchestrateChat({ body, models, handleSingleModel, l
   };
   // Next combo worker after `from` that is not cooling down; null when there is none.
   const nextWorker = (from) => {
-    const start = workers.indexOf(from);
-    for (let k = 1; k < workers.length; k++) {
-      const w = workers[(start + k) % workers.length];
+    const pool = workerPool.length ? workerPool : workers;
+    const start = pool.indexOf(from);
+    const si = start >= 0 ? start : 0;
+    for (let k = 1; k < pool.length; k++) {
+      const w = pool[(si + k) % pool.length];
       if (w !== from && !isPanelCoolingDown(w)) return w;
     }
     return null;

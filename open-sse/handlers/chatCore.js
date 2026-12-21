@@ -307,6 +307,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     translatedBody.model = stripThinkingSuffix(upstreamModel);
     stripContinuityFields(translatedBody);
   }
+  // Spec 040 FR-011: internal role routing is explicit per phase, never a serialized top-level body field.
+  if (translatedBody && typeof translatedBody === "object" && Object.prototype.hasOwnProperty.call(translatedBody, "role")) {
+    delete translatedBody.role;
+  }
 
   // Tool normalization: MCP-equivalent built-in dedup (Claude clients) + same-name
   // dedup for DeepSeek models (upstream rejects duplicate tool names on all endpoints).
