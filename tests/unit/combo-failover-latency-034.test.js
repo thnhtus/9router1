@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 
 let tempDir;
-beforeEach(() => {
+beforeEach(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-failover-034-"));
   process.env.DATA_DIR = tempDir;
   delete global._dbAdapter;
   vi.resetModules();
+  const { __resetGlobalComboMemberState } = await import("../../open-sse/services/combo.js");
+  __resetGlobalComboMemberState();
 });
 afterEach(() => {
   try { global._dbAdapter?.instance?.close?.(); } catch {}

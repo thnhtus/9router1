@@ -2,7 +2,7 @@ import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
-import { recordComboCost, getCurrentCombo } from "open-sse/services/comboTrace.js";
+import { recordComboCost, getCurrentCombo, getCurrentTraceId } from "open-sse/services/comboTrace.js";
 import { getAgentTag } from "open-sse/services/agentTag.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
 
@@ -306,13 +306,13 @@ async function saveRequestUsagePg(entry, promptTokens, completionTokens, tokens)
   }
 
   const ins = await pgQuery(
-    `INSERT INTO "usageHistory"(timestamp, provider, model, combo, "connectionId", "apiKey", endpoint, "promptTokens", "completionTokens", cost, status, tokens, meta)
-     VALUES($1::timestamptz,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb)`,
+    `INSERT INTO "usageHistory"(timestamp, provider, model, combo, "connectionId", "apiKey", endpoint, "promptTokens", "completionTokens", cost, status, tokens, meta, traceId)
+     VALUES($1::timestamptz,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14)`,
     [
       entry.timestamp, entry.provider || null, entry.model || null,
       getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
       promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-      stringifyJson(tokens), usageMetaJson(entry),
+      stringifyJson(tokens), usageMetaJson(entry), entry.traceId || null,
     ]
   );
   if (!ins) return null;
@@ -344,6 +344,9 @@ export async function saveRequestUsage(entry) {
 
     if (!entry.timestamp) entry.timestamp = new Date().toISOString();
     if (!entry.combo) entry.combo = getCurrentCombo();
+    // Spec 041 US4: attach the traceId of the combo run (request) when saving
+    // usage for one of its attempts (inside the attempt's ALS context).
+    if (!entry.traceId) entry.traceId = getCurrentTraceId();
     entry.agent = getAgentTag();
     const costResult = await calculateCost(entry.provider, entry.model, entry.tokens);
     entry.cost = costResult.cost;
@@ -394,12 +397,12 @@ export async function saveRequestUsage(entry) {
       }
 
       db.run(
-        `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, traceId) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           entry.timestamp, entry.provider || null, entry.model || null,
           getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), usageMetaJson(entry),
+          stringifyJson(tokens), usageMetaJson(entry), entry.traceId || null,
         ]
       );
 
@@ -524,12 +527,13 @@ export async function getUsageHistory(filter = {}) {
   if (filter.endDate) { conds.push("timestamp <= ?"); params.push(new Date(filter.endDate).toISOString()); }
 
   const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens FROM usageHistory ${where} ORDER BY id ASC`, params);
+  const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, traceId FROM usageHistory ${where} ORDER BY id ASC`, params);
 
   return rows.map((r) => ({
     timestamp: r.timestamp, provider: r.provider, model: r.model,
     connectionId: r.connectionId, apiKeyMasked: maskApiKey(r.apiKey), endpoint: r.endpoint,
     cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}),
+    traceId: r.traceId || null,
   }));
 }
 
@@ -1199,6 +1203,7 @@ export async function appendRequestLog(entry = {}) {
       status,
       tokens: e.tokens || {},
       agent,
+      traceId: e.traceId || getCurrentTraceId() || null,
     });
     // Persist failed attempts to DB (successes go through saveRequestUsage) so
     // day-session failed counts survive restarts and aren't limited to the ring.
@@ -1206,8 +1211,8 @@ export async function appendRequestLog(entry = {}) {
     if (isFailed) {
       const db = await getAdapter();
       db.run(
-        `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, traceId)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           timestamp,
           e.provider || null,
@@ -1220,6 +1225,7 @@ export async function appendRequestLog(entry = {}) {
           status,
           "{}",
           stringifyJson(agent ? { agent } : {}),
+          e.traceId || getCurrentTraceId() || null,
         ]
       );
     }

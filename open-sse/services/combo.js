@@ -10,6 +10,7 @@ import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { resolveFallback, filterPoolForRole, isGroupingEnabled, computeFingerprint } from "../../src/lib/modelGroups.js";
 import { parseModel } from "./model.js";
 import { applyContextLimitPrecheck, learnPromptLimitFromError } from "./contextLimitPrecheck.js";
+import { normalizeRequestForModel, registerShapeConstraint, parseMaxTokensCapFromError } from "./requestShape.js";
 import { startComboTrace } from "./comboTrace.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
@@ -417,8 +418,9 @@ export const FAIR_ERR_TURNS = 5;
 export const HEAD_STREAK_MAX = 3; // a model may lead the combo at most 3 turns in a row
 const STREAK_SESSIONS_MAX = 200; // ponytail: oldest session streaks dropped past this
 const comboFairness = new Map(); // comboName -> { seq, exploreSeq, streaks: { session -> { head, n } }, members: Map(model -> { lastSeq, errSeq, ok, fail }) }
+const globalComboMembers = new Map(); // model -> MemberHealthState (shared across nested combos)
 
-const newFairness = () => ({ seq: 0, exploreSeq: 0, streaks: {}, members: new Map() });
+const newFairness = () => ({ seq: 0, exploreSeq: 0, streaks: {}, members: globalComboMembers });
 
 /** Reload the combo's fairness state from DB (shared across instances); keeps memory on DB error. */
 export async function hydrateComboFairness(comboName) {
@@ -438,7 +440,8 @@ export async function hydrateComboFairness(comboName) {
       if (!(rest.benchUntil > now)) { delete rest.benchUntil; delete rest.benchFails; }
       return [model, rest];
     });
-    comboFairness.set(comboName, { seq: raw.seq || 0, exploreSeq: raw.exploreSeq || 0, streaks: { ...(local?.streaks || {}) }, members: new Map(members) });
+    for (const [model, m] of members) globalComboMembers.set(model, m);
+    comboFairness.set(comboName, { seq: raw.seq || 0, exploreSeq: raw.exploreSeq || 0, streaks: { ...(local?.streaks || {}) }, members: globalComboMembers });
   } catch { /* fail open: in-memory state */ }
 }
 
@@ -497,6 +500,12 @@ export async function purgeComboHealth(comboName) {
   if (!comboName) return;
   comboFairness.delete(comboName);
   try { await fairnessKv.remove(comboName); } catch { /* memory only */ }
+}
+
+/** Reset ALL combo member health state (global shared-by-model + per-combo). Test-only. */
+export function __resetGlobalComboMemberState() {
+  globalComboMembers.clear();
+  comboFairness.clear();
 }
 
 // A member that fails COMBO_DROP_FAILS routings in a row is removed from the combo (DB).
@@ -1358,6 +1367,20 @@ export async function handleComboChat({
 
   for (let i = 0; i < rotatedModels.length; i++) {
     let modelStr = rotatedModels[i];
+    // Request-shape normalization (fail-open): skip models that violate known
+    // constraints; clamp/strip per-model before dispatch.
+    let requestForModel = body;
+    try {
+      const shaped = normalizeRequestForModel(body, modelStr);
+      if (shaped && shaped.skip) {
+        log.info("COMBO", `request-shape skip ${modelStr}: ${shaped.reason}`);
+        trace.failed(i, 0, `skipped: request shape (${shaped.reason})`);
+        continue;
+      }
+      if (shaped && shaped !== body) requestForModel = shaped;
+    } catch (e) {
+      log.warn("COMBO", `request-shape normalization failed (fail-open)`, { error: e?.message || String(e) });
+    }
     // Client aborted (disconnect/cancel): stop immediately, no failover, no health penalty.
     if (signal?.aborted) {
       log.info("COMBO", `Client aborted (${signal.reason?.message || "abort"}), stopping combo loop`);
@@ -1402,8 +1425,8 @@ export async function handleComboChat({
           }
           Promise.resolve()
             .then(() => trace.run(index, () => (wantsSignal
-              ? handleSingleModel(body, rotatedModels[index], controller.signal)
-              : handleSingleModel(body, rotatedModels[index]))))
+              ? handleSingleModel(requestForModel, rotatedModels[index], controller.signal)
+              : handleSingleModel(requestForModel, rotatedModels[index]))))
             .then((result) => resolve({ result }))
             .catch((error) => resolve({ error }))
             .finally(() => { if (timer) clearTimeout(timer); });
@@ -1519,8 +1542,8 @@ export async function handleComboChat({
         // Legacy combo callback contract: the 3rd argument is the attempt AbortSignal.
         // chat.js distinguishes it from the boolean isPanel used by panel/worker calls.
         attemptPromise = trace.run(i, () => (wantsSignal
-          ? handleSingleModel(body, modelStr, attemptController.signal)
-          : handleSingleModel(body, modelStr)));
+          ? handleSingleModel(requestForModel, modelStr, attemptController.signal)
+          : handleSingleModel(requestForModel, modelStr)));
         attemptPromise.catch?.(() => {});
         result = timeoutPromise ? await Promise.race([attemptPromise, timeoutPromise]) : await attemptPromise;
         // Keep the attempt timer running through the peek: a hung upstream that accepts the
@@ -1806,6 +1829,11 @@ export async function handleComboChat({
         const learnedLimit = learnPromptLimitFromError(provider, parsedModelName, errorText);
         if (learnedLimit) {
           log.info("COMBO", `Learned prompt limit ${learnedLimit} for ${provider}/${parsedModelName} from 400 error`);
+          try { registerShapeConstraint(provider, parsedModelName, { promptTokenLimit: learnedLimit, source: "learned" }); } catch { /* fail-open */ }
+        }
+        const learnedMaxTokens = parseMaxTokensCapFromError(errorText);
+        if (learnedMaxTokens) {
+          try { registerShapeConstraint(provider, parsedModelName, { maxTokensCap: learnedMaxTokens, source: "learned" }); } catch { /* fail-open */ }
         }
       }
       const { shouldFallback, cooldownMs, requestScoped, kind, deprecated } = checkFallbackError(effectiveStatus, errorText, 0, provider);

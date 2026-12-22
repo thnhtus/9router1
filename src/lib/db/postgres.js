@@ -76,7 +76,7 @@ const DDL = [
     timestamp TIMESTAMPTZ NOT NULL,
     provider TEXT, model TEXT, "connectionId" TEXT, combo TEXT, "apiKey" TEXT, endpoint TEXT,
     "promptTokens" INTEGER DEFAULT 0, "completionTokens" INTEGER DEFAULT 0,
-    cost DOUBLE PRECISION DEFAULT 0, status TEXT, tokens JSONB, meta JSONB
+    cost DOUBLE PRECISION DEFAULT 0, status TEXT, tokens JSONB, meta JSONB, traceId TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_pg_uh_ts ON "usageHistory"(timestamp DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_pg_uh_apikey ON "usageHistory"("apiKey", timestamp DESC)`,
@@ -205,6 +205,8 @@ const DDL = [
     source TEXT NOT NULL DEFAULT 'hub', calls INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (hour, server, tool, source)
   )`,
+  // Additive for deployments whose usageHistory predates the traceId column (spec 041 US4).
+  `ALTER TABLE "usageHistory" ADD COLUMN IF NOT EXISTS traceId TEXT`,
 ];
 
 export async function initPostgres() {

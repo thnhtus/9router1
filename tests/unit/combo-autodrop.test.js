@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { it, expect, beforeEach, afterEach, vi } from "vitest";
+import { __resetGlobalComboMemberState } from "../../open-sse/services/combo.js";
 
 let tempDir;
 beforeEach(() => {
@@ -10,6 +11,7 @@ beforeEach(() => {
   process.env.DATA_DIR = tempDir;
   delete global._dbAdapter;
   vi.resetModules();
+  __resetGlobalComboMemberState();
 });
 afterEach(() => {
   try { global._dbAdapter?.instance?.close?.(); } catch {}
@@ -361,7 +363,8 @@ it("immediately drops 410 ModelDeprecated members on first failure in fallback, 
 
 it("benches un-droppable deprecated models (dropFails=0, fallbackPool, and last member)", async () => {
   const repo = await import("@/lib/db/repos/combosRepo.js");
-  const { handleComboChat, getComboHealthMap, getComboBench } = await import("../../open-sse/services/combo.js");
+  const { handleComboChat, getComboHealthMap, getComboBench, __resetGlobalComboMemberState } = await import("../../open-sse/services/combo.js");
+  __resetGlobalComboMemberState();
   const noopLog = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
   const ok = () => Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] });
   const deprecated410 = () => Response.json({
@@ -370,6 +373,7 @@ it("benches un-droppable deprecated models (dropFails=0, fallbackPool, and last 
     metadata: { model: "beam-free" },
   }, { status: 410 });
 
+  __resetGlobalComboMemberState();
   // dropFails=0: never removed from DB, but immediately benched and demoted on next turn
   await repo.createCombo({ name: "nodrop", models: ["oc/beam-free", "oc/live-free"] });
   const attempts1 = [];
@@ -407,6 +411,7 @@ it("benches un-droppable deprecated models (dropFails=0, fallbackPool, and last 
   expect(attempts2).toEqual(["oc/live-free"]);
 
   // fallbackPool member returning 410 is benched behind healthy pool members
+  __resetGlobalComboMemberState();
   await repo.createCombo({ name: "pooldep", models: ["p/down"] });
   const poolAttempts1 = [];
   await handleComboChat({
@@ -443,6 +448,7 @@ it("benches un-droppable deprecated models (dropFails=0, fallbackPool, and last 
   expect(poolAttempts2).toEqual(["p/down", "oc/live-free"]);
 
   // Last remaining member stays in combo.models, marked deprecated
+  __resetGlobalComboMemberState();
   await repo.createCombo({ name: "lastone", models: ["oc/beam-free"] });
   const rLast = await handleComboChat({
     body: { messages: [{ role: "user", content: "hi" }] },

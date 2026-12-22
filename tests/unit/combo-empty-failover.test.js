@@ -308,13 +308,15 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
   };
   async function combo(memberFrames, { sourceFormat = FORMATS.OPENAI, targetFormat = FORMATS.OPENAI } = {}) {
     const tried = [];
+    const p = `ef-${Math.random().toString(36).slice(2, 8)}`; // unique per run to avoid shared model-health state
+    const models = memberFrames.map((_, i) => `${p}-openai/m${i}`);
     const res = await handleComboChat({
       body: { messages: [{ role: "user", content: "hi" }] },
-      models: memberFrames.map((_, i) => `openai/m${i}`),
-      handleSingleModel: async (_b, m) => { tried.push(m); return memberResponse(memberFrames[Number(m.slice(-1))], sourceFormat, targetFormat, m); },
-      log: LOG, comboName: `c-${Math.random()}`, comboStrategy: "fallback",
+      models,
+      handleSingleModel: async (_b, m) => { tried.push(m); return memberResponse(memberFrames[Number(m.split("/m").pop())], sourceFormat, targetFormat, m); },
+      log: LOG, comboName: `c-${p}`, comboStrategy: "fallback",
     });
-    return { out: await res.text(), tried };
+    return { out: await res.text(), tried, m0: models[0], m1: models[1] };
   }
   const C = (t) => `data: {"id":"x","choices":[{"index":0,"delta":{"content":"${t}"},"finish_reason":null}]}\n\n`;
   const TOOL = `data: {"id":"xxxxxxxxxx","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}\n\n`;
@@ -328,40 +330,40 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
   for (const [name, fmt] of Object.entries(clients)) {
     describe(`${name} client`, () => {
       it("a good first member is committed — the next member is NOT called", async () => {
-        const { out, tried } = await combo([[ROLE, C("from-m0"), STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0"]);
+        const { out, tried, m0 } = await combo([[ROLE, C("from-m0"), STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
+        expect(tried).toEqual([m0]);
         expect(out).toContain("from-m0");
       });
       it("empty-content first member (role + stop), good second → falls through", async () => {
-        const { out, tried } = await combo([[ROLE, STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0", "openai/m1"]);
+        const { out, tried, m0, m1 } = await combo([[ROLE, STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
+        expect(tried).toEqual([m0, m1]);
         expect(out).toContain("from-m1");
       });
       it("zero-byte first member, good second → falls through", async () => {
-        const { out, tried } = await combo([[], [ROLE, C("from-m1"), STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0", "openai/m1"]);
+        const { out, tried, m0, m1 } = await combo([[], [ROLE, C("from-m1"), STOP, DONE]], fmt);
+        expect(tried).toEqual([m0, m1]);
         expect(out).toContain("from-m1");
       });
       it("all members empty → every member is tried, the last one is returned as-is", async () => {
-        const { out, tried } = await combo([[ROLE, STOP, DONE], [ROLE, STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0", "openai/m1"]);
+        const { out, tried, m0, m1 } = await combo([[ROLE, STOP, DONE], [ROLE, STOP, DONE]], fmt);
+        expect(tried).toEqual([m0, m1]);
         expect(out).not.toContain("from-m");
       });
       it("a tool call counts as content", async () => {
-        const { tried } = await combo([[ROLE, TOOL, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0"]);
+        const { tried, m0 } = await combo([[ROLE, TOOL, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
+        expect(tried).toEqual([m0]);
       });
       it("reasoning-only first member falls through", async () => {
-        const { out, tried } = await combo([[ROLE, REASONING, STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
-        expect(tried).toEqual(["openai/m0", "openai/m1"]);
+        const { out, tried, m0, m1 } = await combo([[ROLE, REASONING, STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], fmt);
+        expect(tried).toEqual([m0, m1]);
         expect(out).toContain("from-m1");
       });
     });
   }
   it("OpenAI chat / Anthropic clients: a content_filter finish is NOT retried", async () => {
     for (const sourceFormat of [FORMATS.OPENAI, FORMATS.CLAUDE]) {
-      const { tried } = await combo([[ROLE, FILTER_STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], { sourceFormat });
-      expect(tried).toEqual(["openai/m0"]);
+      const { tried, m0 } = await combo([[ROLE, FILTER_STOP, DONE], [ROLE, C("from-m1"), STOP, DONE]], { sourceFormat });
+      expect(tried).toEqual([m0]);
     }
   });
 
@@ -376,28 +378,30 @@ describe("combo fall-through per client format (real combo.js + streaming pipeli
     const REASON = rev({ type: "response.reasoning_summary_text.delta", item_id: "rs_1", summary_index: 0, delta: "hmm" });
     const FILTERED = rev({ type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "content_filter" } } });
     it("good first → only the first member is called", async () => {
-      const { out, tried } = await combo([[CREATED, TEXT("from-m0"), COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
-      expect(tried).toEqual(["openai/m0"]);
+      const { out, tried, m0 } = await combo([[CREATED, TEXT("from-m0"), COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(tried).toEqual([m0]);
       expect(out).toContain("from-m0");
     });
     it("empty first (created → completed), good second → falls through", async () => {
-      const { out, tried } = await combo([[CREATED, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
-      expect(tried).toEqual(["openai/m0", "openai/m1"]);
+      const { out, tried, m0, m1 } = await combo([[CREATED, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(tried).toEqual([m0, m1]);
       expect(out).toContain("from-m1");
     });
     it("zero-byte first (response.failed terminal) → falls through, the failure is not forwarded", async () => {
-      const { out, tried } = await combo([[], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
-      expect(tried).toEqual(["openai/m0", "openai/m1"]);
+      const { out, tried, m0, m1 } = await combo([[], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(tried).toEqual([m0, m1]);
       expect(out).toContain("from-m1");
       expect(out).not.toContain("response.failed");
     });
     it("a function_call item counts as content; reasoning-only does not", async () => {
-      expect((await combo([[CREATED, FC, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP)).tried).toEqual(["openai/m0"]);
-      expect((await combo([[CREATED, REASON, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP)).tried).toEqual(["openai/m0", "openai/m1"]);
+      const a = await combo([[CREATED, FC, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(a.tried).toEqual([a.m0]);
+      const b = await combo([[CREATED, REASON, COMPLETED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(b.tried).toEqual([b.m0, b.m1]);
     });
     it("response.incomplete (content_filter) is NOT retried", async () => {
-      const { out, tried } = await combo([[CREATED, FILTERED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
-      expect(tried).toEqual(["openai/m0"]);
+      const { out, tried, m0 } = await combo([[CREATED, FILTERED], [CREATED, TEXT("from-m1"), COMPLETED]], RESP);
+      expect(tried).toEqual([m0]);
       expect(out).toContain('"reason":"content_filter"');
     });
   });

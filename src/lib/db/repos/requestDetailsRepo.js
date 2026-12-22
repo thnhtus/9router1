@@ -100,6 +100,7 @@ function buildRecord(item, config) {
     response: truncateField(item.response, config.maxJsonSize),
     pxpipe: item.pxpipe || undefined,
     tokenSavers: item.tokenSavers || undefined,
+    traceId: item.traceId || null,
   };
 }
 
