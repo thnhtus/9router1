@@ -708,7 +708,8 @@ async function doDrop(comboName, model, m) {
     persistFairness(comboName, fairnessState(comboName));
     console.warn(`[COMBO] removed ${model} from "${comboName}" after ${streak} failed routings in a row${kindTag}`);
     recordBreakerEvent({ kind: "drop", failStreak: streak, reason: `${comboName}: ${model}${kindTag}` }).catch(() => {});
-    fireAgentAutomation("combo-fail", { combo: comboName, model, streak, kind: m.deprecated ? "deprecated" : (m.lastDeadKind || ""), err: m.lastError || "" }).catch(() => {});
+    // Spec 042: combo-fail automation is fired once on final combo failure (after fallback),
+    // not on each member drop. See handleComboChat final-failure path.
     return true;
   } catch { return false; }
 }
@@ -1333,8 +1334,18 @@ export async function handleComboChat({
           if (outcome.result?.ok && !winner) winner = outcome;
           if (winner || remaining.size === 0) resolve();
         };
+        const modelStr = rotatedModels[idx];
+        let reqModel = body;
+        try {
+          const shaped = normalizeRequestForModel(body, modelStr);
+          if (shaped && shaped.skip) {
+            finish({ idx, error: new Error(`skipped: request shape (${shaped.reason})`) });
+            continue;
+          }
+          if (shaped && shaped !== body) reqModel = shaped;
+        } catch {}
         Promise.resolve()
-          .then(() => trace.run(idx, () => handleSingleModel(body, rotatedModels[idx], ctrl.signal)))
+          .then(() => trace.run(idx, () => handleSingleModel(reqModel, modelStr, ctrl.signal)))
           .then((result) => finish({ idx, result }))
           .catch((error) => finish({ idx, error }));
       }
@@ -1966,6 +1977,23 @@ export async function handleComboChat({
   // reads as an empty success, and it buries the member that named the real cause.
   // This is also what the caller saw before combos advanced on these errors.
   trace.finish(null);
+  // Spec 042: fire combo-fail once on final combo execution failure (after all fallback/attempts),
+  // never on success and never per member drop.
+  try {
+    const rep = requestScopedResult
+      ? null
+      : (attemptErrors.find((a) => a.kind !== ERROR_KIND.CREDENTIAL) || attemptErrors[0] || null);
+    const payload = {
+      combo: comboName,
+      model: rep?.model || attemptErrors[0]?.model || "",
+      status: requestScopedResult ? requestScopedResult.status : (rep?.status || lastStatus || 503),
+      err: rep?.error || lastError || "All combo models unavailable",
+      kind: rep?.kind || lastKind || "",
+      attempts: attemptErrors.length,
+    };
+    fireAgentAutomation("combo-fail", payload).catch(() => {});
+  } catch { /* fail-open: automation must never break combo response */ }
+
   if (requestScopedResult) {
     log.warn("COMBO", `No model served the request; returning the first request-scoped failure (${requestScopedResult.status})`);
     return requestScopedResult;

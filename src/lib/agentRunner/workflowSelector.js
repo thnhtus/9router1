@@ -5,8 +5,9 @@
 // model call picks the single best-fitting workflow from that pool (or none), honouring
 // per-workflow cooldowns. Selection failures never break the chat request: they return null.
 
-import { listWorkflows, setWorkflowLastFiredAt } from "../db/repos/agentWorkflowsRepo.js";
+import { listWorkflows, setWorkflowLastFiredAt, setWorkflowRunMeta } from "../db/repos/agentWorkflowsRepo.js";
 import { startWorkflowRun } from "./workflowRunner.js";
+import { WORKFLOW_TRIGGER_OUTCOMES, summarizeTriggerInput } from "./workflowConfig.js";
 
 const SELECT_TIMEOUT_MS = 6000;
 const FALLBACK_MODEL = "free-tier-rouding";
@@ -128,18 +129,33 @@ export async function fireAutoSelectWorkflow(payload = {}, deps = null) {
   const start = d.startWorkflowRun || startWorkflowRun;
   const stamp = d.setWorkflowLastFiredAt || setWorkflowLastFiredAt;
   const pick = d.pickWorkflowForText || pickWorkflowForText;
+  const canStartWorkflowRun = d.canStartWorkflowRun || (async () => ({ ok: true }));
+  const recordEvent = d.recordEvent || (async () => null);
+  const inputSummary = d.inputSummary || summarizeTriggerInput(payload);
 
   try {
     const workflows = await list();
     const wf = await pick(payload.text ?? payload.input ?? "", { workflows });
-    if (!wf) return null;
+    if (!wf) {
+      await recordEvent({ workflowId: null, workflowName: null, triggerType: "chat-message", outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "No auto-select workflow matched", inputSummary });
+      return { kind: "workflow", fired: false, autoSelected: true, reason: "no-match", outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH };
+    }
+
+    const gate = await canStartWorkflowRun(wf);
+    if (!gate.ok) {
+      await recordEvent({ workflowId: wf.id, workflowName: wf.name, triggerType: "chat-message", outcome: gate.outcome, reason: gate.reason, inputSummary });
+      return { id: wf.id, name: wf.name, kind: "workflow", fired: false, autoSelected: true, reason: gate.reason, outcome: gate.outcome };
+    }
+
     const run = await start(wf.id, {
       input: { text: payload.text ?? payload.input ?? "", model: payload.model || "", sessionId: payload.sessionId || "" },
       triggerType: "chat-message",
     });
     await stamp(wf.id, new Date().toISOString());
-    return { id: wf.id, name: wf.name, kind: "workflow", fired: true, autoSelected: true, workflowRunId: run.id };
+    await setWorkflowRunMeta(wf.id, { lastRunStatus: run?.status || "queued", lastFiredAt: new Date().toISOString() }).catch(() => {});
+    await recordEvent({ workflowId: wf.id, workflowName: wf.name, triggerType: "chat-message", outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED, reason: "Auto-selected workflow fired", runId: run?.id || null, inputSummary });
+    return { id: wf.id, name: wf.name, kind: "workflow", fired: true, autoSelected: true, workflowRunId: run.id, outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED };
   } catch (err) {
-    return { kind: "workflow", fired: false, autoSelected: true, reason: String(err?.message || err) };
+    return { kind: "workflow", fired: false, autoSelected: true, reason: String(err?.message || err), outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED };
   }
 }

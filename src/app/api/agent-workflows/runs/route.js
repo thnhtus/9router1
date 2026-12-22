@@ -1,16 +1,23 @@
 import { NextResponse } from "next/server";
 import { listWorkflowRunsForUi } from "@/lib/agentRunner/workflowRunner.js";
-
-export const dynamic = "force-dynamic";
+import { listTriggerEvents } from "@/lib/db/repos/agentWorkflowEventsRepo.js";
 
 export async function GET(request) {
   try {
-    const limitParam = Number(request.nextUrl.searchParams.get("limit"));
-    const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 200) : 50;
-    const runs = await listWorkflowRunsForUi(limit);
-    return NextResponse.json({ runs });
-  } catch (error) {
-    console.log("Error listing workflow runs:", error);
-    return NextResponse.json({ error: "Failed to list workflow runs" }, { status: 500 });
+    const { searchParams } = new URL(request.url);
+    const limit = parseInt(searchParams.get("limit") || "50", 10);
+    const workflowId = searchParams.get("workflowId") || undefined;
+    const status = searchParams.get("status") || undefined;
+    const triggerType = searchParams.get("triggerType") || undefined;
+    const runs = await listWorkflowRunsForUi(limit, { workflowId, status, triggerType });
+
+    const includeEvents = searchParams.get("includeEvents") === "1" || searchParams.get("includeEvents") === "true";
+    let triggerEvents = undefined;
+    if (includeEvents) {
+      triggerEvents = await listTriggerEvents({ workflowId, triggerType, limit: Math.min(limit, 100) });
+    }
+    return NextResponse.json({ runs, ...(triggerEvents ? { triggerEvents } : {}) });
+  } catch (err) {
+    return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
