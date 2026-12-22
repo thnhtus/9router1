@@ -1,1 +1,3 @@
-{"feature_directory": "specs/040-grouping-fallback-completion"}
+{
+  "feature_directory": "specs/042-agent-workflow-reliability"
+}
