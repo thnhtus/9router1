@@ -7,6 +7,7 @@ import {
   clearStickyComboSession,
   orderModelsByChoice,
   purgeComboHealth,
+  __resetGlobalComboMemberState,
 } from "../../open-sse/services/combo.js";
 
 import {
@@ -34,6 +35,7 @@ describe("System One Smart Combo Router", () => {
   beforeEach(async () => {
     resetStickyComboStore();
     await purgeComboHealth("dev-combo");
+    __resetGlobalComboMemberState();
   });
 
   describe("extractPromptState", () => {

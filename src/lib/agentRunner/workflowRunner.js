@@ -6,16 +6,32 @@ import {
   listWorkflowRuns,
   deleteWorkflowRun,
   markInterruptedWorkflowRuns,
+  hasActiveWorkflowRun,
+  countActiveWorkflowRuns,
+  setWorkflowRunMeta,
+  pruneWorkflowRuns,
 } from "../db/repos/agentWorkflowsRepo.js";
+import { createTriggerEvent, pruneTriggerEvents } from "../db/repos/agentWorkflowEventsRepo.js";
 import { startModelAgentRun, getModelAgentRunById, stopModelAgentRun } from "../modelAgent/runner.js";
 import * as cliRunner from "./runner.js";
 import { computeWorkspaceDiff } from "./workspaceGuard.js";
+import {
+  WORKFLOW_DEFAULTS,
+  WORKFLOW_RUN_STATUSES,
+  WORKFLOW_STEP_STATUSES,
+  WORKFLOW_TRIGGER_OUTCOMES,
+  ACTIVE_WORKFLOW_RUN_STATUSES,
+  capText,
+  clampInt,
+  isTransientWorkflowError,
+  isNonRetryableWorkflowError,
+} from "./workflowConfig.js";
 
-export const WORKFLOW_TRIGGERS = ["manual", "webhook", "combo-fail", "task-done", "delegation-alert", "chat-message"];
+export const WORKFLOW_TRIGGERS = ["manual", "webhook", "combo-fail", "task-done", "delegation-alert", "chat-message", "schedule"];
 
 const ACTIVE_MODEL_STATUSES = new Set(["queued", "running"]);
 const ACTIVE_CLI_STATUSES = new Set(["queued", "running", "soft_interrupting"]);
-const POLL_INTERVAL_MS = 500;
+const POLL_INTERVAL_MS = WORKFLOW_DEFAULTS.pollMs;
 
 if (!global._agentWorkflowState) {
   global._agentWorkflowState = { active: new Map(), bootRecovered: false };
@@ -25,7 +41,7 @@ const state = global._agentWorkflowState;
 async function ensureBootRecovery() {
   if (state.bootRecovered) return;
   state.bootRecovered = true;
-  await markInterruptedWorkflowRuns();
+  try { await markInterruptedWorkflowRuns(); } catch { /* fail-open */ }
 }
 
 function sleep(ms) {
@@ -39,7 +55,7 @@ export function formatDiffSummary(diff) {
   const counts = diff.counts || {};
   const header = `Diff summary (in-scope: ${counts.inScope || 0}, out-of-scope: ${counts.outOfScope || 0}, forbidden: ${counts.forbidden || 0}):`;
   const lines = diff.files.slice(0, 50).map((f) => `- [${f.scopeClass}] ${f.path} (${f.changeType})`);
-  return [header, ...lines].join("\n");
+  return capText([header, ...lines].join("\n"));
 }
 
 /**
@@ -83,25 +99,23 @@ export function interpolateWorkflowTemplate(template, ctx = {}) {
   });
 }
 
-async function waitForModelRun(runId, control, deps) {
+async function waitForModelRun(runId, control, deps, deadlineMs) {
   while (!control.stopped) {
+    if (deadlineMs && Date.now() > deadlineMs) return { __timeout: true };
     const run = await deps.getModelAgentRunById(runId);
     if (!run) throw new Error(`Model agent run ${runId} disappeared`);
-    if (!ACTIVE_MODEL_STATUSES.has(run.status)) {
-      return run;
-    }
+    if (!ACTIVE_MODEL_STATUSES.has(run.status)) return run;
     await sleep(deps.pollMs ?? POLL_INTERVAL_MS);
   }
   return await deps.getModelAgentRunById(runId);
 }
 
-async function waitForCliRun(runId, control, deps) {
+async function waitForCliRun(runId, control, deps, deadlineMs) {
   while (!control.stopped) {
+    if (deadlineMs && Date.now() > deadlineMs) return { __timeout: true };
     const run = await deps.getAgentRun(runId);
     if (!run) throw new Error(`CLI agent run ${runId} disappeared`);
-    if (!ACTIVE_CLI_STATUSES.has(run.status)) {
-      return run;
-    }
+    if (!ACTIVE_CLI_STATUSES.has(run.status)) return run;
     await sleep(deps.pollMs ?? POLL_INTERVAL_MS);
   }
   return await deps.getAgentRun(runId);
@@ -121,31 +135,129 @@ function getDefaultDeps() {
   };
 }
 
-async function executeWorkflow(workflowRunId, workflow, input, deps) {
-  const control = state.active.get(workflowRunId) || { stopped: false, currentChild: null };
-  state.active.set(workflowRunId, control);
+function normalizeError(err) {
+  return capText(err?.message || String(err || "Unknown error"));
+}
 
-  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
-  const stepResults = steps.map((s, idx) => ({
+function makeStepResult(step, idx) {
+  return {
     stepIndex: idx,
-    stepId: s.id || `step-${idx + 1}`,
-    name: s.name || `Step ${idx + 1}`,
-    type: s.type,
-    target: s.type === "model-agent" ? s.model : s.agent,
-    status: "pending",
+    stepId: step.id || `step-${idx + 1}`,
+    name: step.name || `Step ${idx + 1}`,
+    type: step.type,
+    target: step.type === "model-agent" ? step.model : step.agent,
+    status: WORKFLOW_STEP_STATUSES.PENDING,
+    attempts: 0,
+    maxAttempts: 1 + clampInt(step.retries ?? WORKFLOW_DEFAULTS.maxRetries, { min: 0, max: 2, fallback: WORKFLOW_DEFAULTS.maxRetries }),
     childRunId: null,
     output: "",
     diffSummary: "",
     error: null,
     startedAt: null,
     endedAt: null,
-  }));
+    durationMs: null,
+  };
+}
 
-  await updateWorkflowRun(workflowRunId, {
-    status: "running",
+async function persistRun(workflowRunId, patch, workflow = null) {
+  const run = await updateWorkflowRun(workflowRunId, patch);
+  if (workflow?.id && patch?.status) {
+    await setWorkflowRunMeta(workflow.id, { lastRunStatus: patch.status, ...(patch.endedAt ? {} : {}) }).catch(() => {});
+  }
+  return run;
+}
+
+async function finalizeRun(workflowRunId, workflow, patch) {
+  const endedAt = patch.endedAt || new Date().toISOString();
+  const final = await updateWorkflowRun(workflowRunId, { ...patch, endedAt });
+  await setWorkflowRunMeta(workflow.id, { lastRunStatus: final?.status || patch.status }).catch(() => {});
+  pruneWorkflowRuns().catch(() => {});
+  pruneTriggerEvents().catch(() => {});
+  return final;
+}
+
+async function executeStepOnce(step, result, ctx, control, deps, stepDeadlineMs) {
+  const renderedPrompt = interpolateWorkflowTemplate(step.prompt, ctx);
+  if (step.type === "model-agent") {
+    const renderedSystem = step.system ? interpolateWorkflowTemplate(step.system, ctx) : undefined;
+    const child = await deps.startModelAgentRun({ model: step.model, prompt: renderedPrompt, system: renderedSystem });
+    result.childRunId = child.id;
+    control.currentChild = { type: "model-agent", id: child.id };
+    const finalChild = await waitForModelRun(child.id, control, deps, stepDeadlineMs);
+    if (finalChild?.__timeout) return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    if (control.stopped) return { status: WORKFLOW_STEP_STATUSES.STOPPED, error: result.error || "Stopped" };
+    return {
+      status: finalChild?.status === "succeeded" ? WORKFLOW_STEP_STATUSES.SUCCEEDED : (finalChild?.status === "stopped" ? WORKFLOW_STEP_STATUSES.STOPPED : WORKFLOW_STEP_STATUSES.FAILED),
+      error: finalChild?.error ? capText(finalChild.error) : null,
+      output: capText(finalChild?.output || ""),
+    };
+  }
+
+  if (step.type === "cli-agent") {
+    const hasContract = Boolean(
+      step.delegationLevel ||
+      (Array.isArray(step.inScope) && step.inScope.length) ||
+      (Array.isArray(step.outOfScope) && step.outOfScope.length) ||
+      (Array.isArray(step.constraints) && step.constraints.length),
+    );
+    const payload = {
+      provider: step.agent,
+      cwd: step.cwd || undefined,
+      prompt: renderedPrompt,
+    };
+    if (hasContract) {
+      payload.delegationLevel = step.delegationLevel || "partial";
+      payload.delegationContract = {
+        goal: renderedPrompt,
+        inScope: Array.isArray(step.inScope) ? step.inScope : [],
+        outOfScope: Array.isArray(step.outOfScope) ? step.outOfScope : [],
+        constraints: Array.isArray(step.constraints) ? step.constraints : [],
+        ambiguityProtocol: step.ambiguityProtocol || "stop-and-ask",
+        autoInterruptOnViolation: Boolean(step.autoInterruptOnViolation),
+      };
+    }
+    const spawned = await deps.startAgentRun(payload);
+    const childRun = spawned?.run || spawned;
+    result.childRunId = childRun.id;
+    control.currentChild = { type: "cli-agent", id: childRun.id };
+    const finalChild = await waitForCliRun(childRun.id, control, deps, stepDeadlineMs);
+    if (finalChild?.__timeout) return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    if (control.stopped) return { status: WORKFLOW_STEP_STATUSES.STOPPED, error: result.error || "Stopped" };
+
+    let diffSummary = "";
+    const safeCwd = deps.resolveSafeCwd(finalChild?.cwd);
+    if (safeCwd && finalChild?.workspaceBaseline) {
+      try {
+        const diff = await deps.computeWorkspaceDiff(safeCwd, finalChild.workspaceBaseline, finalChild.delegationContract, { includePatch: false });
+        diffSummary = formatDiffSummary(diff);
+      } catch { diffSummary = ""; }
+    }
+    return {
+      status: finalChild?.status === "succeeded" ? WORKFLOW_STEP_STATUSES.SUCCEEDED : (finalChild?.status === "stopped" ? WORKFLOW_STEP_STATUSES.STOPPED : WORKFLOW_STEP_STATUSES.FAILED),
+      error: finalChild?.error ? capText(finalChild.error) : null,
+      output: capText(finalChild?.logTail || ""),
+      diffSummary,
+    };
+  }
+
+  throw new Error(`Unsupported step type: ${step.type}`);
+}
+
+async function executeWorkflow(workflowRunId, workflow, input, deps) {
+  const control = state.active.get(workflowRunId) || { stopped: false, currentChild: null };
+  state.active.set(workflowRunId, control);
+
+  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
+  const stepResults = steps.map((s, idx) => makeStepResult(s, idx));
+  const runStartedAt = Date.now();
+  const runDeadline = runStartedAt + clampInt(workflow.maxRunTimeoutMs ?? WORKFLOW_DEFAULTS.maxRunTimeoutMs, { min: 1000, max: 3_600_000, fallback: WORKFLOW_DEFAULTS.maxRunTimeoutMs });
+  const workflowMaxRetries = clampInt(workflow.maxRetries ?? WORKFLOW_DEFAULTS.maxRetries, { min: 0, max: 2, fallback: WORKFLOW_DEFAULTS.maxRetries });
+
+  await persistRun(workflowRunId, {
+    status: WORKFLOW_RUN_STATUSES.RUNNING,
     startedAt: new Date().toISOString(),
     stepResults,
-  });
+  }, workflow);
 
   let prevOutput = "";
   let prevDiff = "";
@@ -155,144 +267,130 @@ async function executeWorkflow(workflowRunId, workflow, input, deps) {
   try {
     for (let i = 0; i < steps.length; i++) {
       if (control.stopped) {
-        await updateWorkflowRun(workflowRunId, {
-          status: "stopped",
-          currentStepIndex: i,
-          stepResults,
-          endedAt: new Date().toISOString(),
-        });
+        await finalizeRun(workflowRunId, workflow, { status: WORKFLOW_RUN_STATUSES.STOPPED, currentStepIndex: i, stepResults, error: "Stopped by operator" });
+        return;
+      }
+      if (Date.now() > runDeadline) {
+        const r = stepResults[i];
+        if (r && r.status === WORKFLOW_STEP_STATUSES.PENDING) { r.status = WORKFLOW_STEP_STATUSES.TIMED_OUT; r.error = "Workflow timed out"; r.endedAt = new Date().toISOString(); }
+        await finalizeRun(workflowRunId, workflow, { status: WORKFLOW_RUN_STATUSES.TIMED_OUT, currentStepIndex: i, stepResults, error: "Workflow timed out" });
         return;
       }
 
       const step = steps[i];
       const result = stepResults[i];
-      result.status = "running";
-      result.startedAt = new Date().toISOString();
-      await updateWorkflowRun(workflowRunId, { currentStepIndex: i, stepResults });
+      result.status = WORKFLOW_STEP_STATUSES.RUNNING;
+      result.startedAt = result.startedAt || new Date().toISOString();
+      const maxRetries = clampInt(step.retries ?? workflowMaxRetries, { min: 0, max: 2, fallback: workflowMaxRetries });
+      result.maxAttempts = 1 + maxRetries;
+      const stepTimeoutMs = clampInt(step.timeoutMs ?? workflow.maxStepTimeoutMs ?? WORKFLOW_DEFAULTS.maxStepTimeoutMs, { min: 1000, max: 900_000, fallback: WORKFLOW_DEFAULTS.maxStepTimeoutMs });
 
-      const ctx = { input, prevOutput, prevDiff, prevError, prevStatus, stepResults };
-      const renderedPrompt = interpolateWorkflowTemplate(step.prompt, ctx);
+      await persistRun(workflowRunId, { currentStepIndex: i, stepResults }, workflow);
 
-      try {
-        if (step.type === "model-agent") {
-          const renderedSystem = step.system ? interpolateWorkflowTemplate(step.system, ctx) : undefined;
-          const child = await deps.startModelAgentRun({
-            model: step.model,
-            prompt: renderedPrompt,
-            system: renderedSystem,
-          });
-          result.childRunId = child.id;
-          control.currentChild = { type: "model-agent", id: child.id };
-          await updateWorkflowRun(workflowRunId, { stepResults });
-
-          const finalChild = await waitForModelRun(child.id, control, deps);
-          result.output = finalChild?.output || "";
-          result.status = finalChild?.status || "failed";
-          result.error = finalChild?.error || null;
-        } else if (step.type === "cli-agent") {
-          const hasContract = Boolean(
-            step.delegationLevel ||
-            (Array.isArray(step.inScope) && step.inScope.length) ||
-            (Array.isArray(step.outOfScope) && step.outOfScope.length) ||
-            (Array.isArray(step.constraints) && step.constraints.length),
-          );
-          const payload = {
-            provider: step.agent,
-            cwd: step.cwd || undefined,
-            prompt: renderedPrompt,
-          };
-          if (hasContract) {
-            payload.delegationLevel = step.delegationLevel || "partial";
-            payload.delegationContract = {
-              goal: renderedPrompt,
-              inScope: Array.isArray(step.inScope) ? step.inScope : [],
-              outOfScope: Array.isArray(step.outOfScope) ? step.outOfScope : [],
-              constraints: Array.isArray(step.constraints) ? step.constraints : [],
-              ambiguityProtocol: step.ambiguityProtocol || "stop-and-ask",
-              autoInterruptOnViolation: Boolean(step.autoInterruptOnViolation),
-            };
-          }
-          const spawned = await deps.startAgentRun(payload);
-          const childRun = spawned?.run || spawned;
-          result.childRunId = childRun.id;
-          control.currentChild = { type: "cli-agent", id: childRun.id };
-          await updateWorkflowRun(workflowRunId, { stepResults });
-
-          const finalChild = await waitForCliRun(childRun.id, control, deps);
-          result.output = finalChild?.logTail || "";
-          result.status = finalChild?.status || "failed";
-          result.error = finalChild?.error || null;
-
-          const safeCwd = deps.resolveSafeCwd(finalChild?.cwd);
-          if (safeCwd && finalChild?.workspaceBaseline) {
-            try {
-              const diff = await deps.computeWorkspaceDiff(
-                safeCwd,
-                finalChild.workspaceBaseline,
-                finalChild.delegationContract,
-                { includePatch: false },
-              );
-              result.diffSummary = formatDiffSummary(diff);
-            } catch {
-              result.diffSummary = "";
-            }
-          }
-        } else {
-          throw new Error(`Unsupported step type: ${step.type}`);
+      let finalAttempt = null;
+      for (let attempt = 1; attempt <= result.maxAttempts; attempt++) {
+        if (control.stopped) {
+          finalAttempt = { status: WORKFLOW_STEP_STATUSES.STOPPED, error: "Stopped by operator" };
+          break;
         }
-      } catch (stepErr) {
-        result.status = "failed";
-        result.error = stepErr?.message || String(stepErr);
-      } finally {
-        result.endedAt = new Date().toISOString();
-        control.currentChild = null;
+        if (Date.now() > runDeadline) {
+          finalAttempt = { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Workflow timed out" };
+          break;
+        }
+        result.attempts = attempt;
+        const stepDeadline = Math.min(runDeadline, Date.now() + stepTimeoutMs);
+        const ctx = { input, prevOutput, prevDiff, prevError, prevStatus, stepResults };
+        try {
+          finalAttempt = await executeStepOnce(step, result, ctx, control, deps, stepDeadline);
+        } catch (err) {
+          finalAttempt = { status: WORKFLOW_STEP_STATUSES.FAILED, error: normalizeError(err) };
+        } finally {
+          control.currentChild = null;
+        }
+
+        // timeout from wait loop
+        if (finalAttempt?.__timeout) finalAttempt = { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+
+        if (finalAttempt.status === WORKFLOW_STEP_STATUSES.SUCCEEDED) break;
+        if (finalAttempt.status === WORKFLOW_STEP_STATUSES.STOPPED) break;
+        if (control.stopped) { finalAttempt.status = WORKFLOW_STEP_STATUSES.STOPPED; break; }
+
+        const retryable = finalAttempt.status === WORKFLOW_STEP_STATUSES.TIMED_OUT || isTransientWorkflowError(finalAttempt.error);
+        const nonRetryable = isNonRetryableWorkflowError(finalAttempt.error);
+        const hasMore = attempt < result.maxAttempts;
+        const withinRunBudget = Date.now() < runDeadline;
+        if (!(retryable && !nonRetryable && hasMore && withinRunBudget)) break;
+        // brief backoff before retry
+        await sleep(Math.min(1000 * attempt, 2000));
       }
 
-      if (control.stopped) {
-        if (result.status === "running") result.status = "stopped";
-        await updateWorkflowRun(workflowRunId, {
-          status: "stopped",
-          currentStepIndex: i,
-          stepResults,
-          endedAt: new Date().toISOString(),
-        });
-        return;
-      }
+      result.status = finalAttempt?.status || WORKFLOW_STEP_STATUSES.FAILED;
+      result.error = finalAttempt?.error ? capText(finalAttempt.error) : null;
+      result.output = capText(finalAttempt?.output || result.output || "");
+      result.diffSummary = capText(finalAttempt?.diffSummary || result.diffSummary || "");
+      result.endedAt = new Date().toISOString();
+      result.durationMs = result.startedAt ? Math.max(0, new Date(result.endedAt).getTime() - new Date(result.startedAt).getTime()) : null;
+      if (control.stopped && result.status === WORKFLOW_STEP_STATUSES.RUNNING) result.status = WORKFLOW_STEP_STATUSES.STOPPED;
 
       prevOutput = result.output || "";
       prevDiff = result.diffSummary || "";
       prevError = result.error || "";
       prevStatus = result.status || "";
 
-      await updateWorkflowRun(workflowRunId, { stepResults });
+      const totalAttempts = stepResults.reduce((n, s) => n + (Number(s.attempts) || 0), 0);
+      await persistRun(workflowRunId, { currentStepIndex: i, stepResults, attemptCount: totalAttempts }, workflow);
 
-      const stepFailed = result.status !== "succeeded";
+      if (control.stopped || result.status === WORKFLOW_STEP_STATUSES.STOPPED) {
+        await finalizeRun(workflowRunId, workflow, { status: WORKFLOW_RUN_STATUSES.STOPPED, currentStepIndex: i, stepResults, attemptCount: totalAttempts, error: result.error || "Stopped by operator" });
+        return;
+      }
+
+      if (result.status === WORKFLOW_STEP_STATUSES.TIMED_OUT) {
+        if (step.onFailure === "continue") {
+          // continue to next step, but mark run failed at end? keep failure semantics simple: continue means continue.
+        } else {
+          await finalizeRun(workflowRunId, workflow, { status: WORKFLOW_RUN_STATUSES.TIMED_OUT, currentStepIndex: i, stepResults, attemptCount: totalAttempts, error: result.error || `Step "${result.name}" timed out` });
+          return;
+        }
+      }
+
+      const stepFailed = ![WORKFLOW_STEP_STATUSES.SUCCEEDED].includes(result.status);
       if (stepFailed && step.onFailure !== "continue") {
-        await updateWorkflowRun(workflowRunId, {
-          status: result.status === "stopped" ? "stopped" : "failed",
+        const status = result.status === WORKFLOW_STEP_STATUSES.TIMED_OUT ? WORKFLOW_RUN_STATUSES.TIMED_OUT : WORKFLOW_RUN_STATUSES.FAILED;
+        await finalizeRun(workflowRunId, workflow, {
+          status,
+          currentStepIndex: i,
+          stepResults,
+          attemptCount: totalAttempts,
           error: result.error || `Step "${result.name}" finished with status ${result.status}`,
-          endedAt: new Date().toISOString(),
         });
         return;
       }
     }
 
-    await updateWorkflowRun(workflowRunId, {
-      status: "succeeded",
-      endedAt: new Date().toISOString(),
+    const totalAttempts = stepResults.reduce((n, s) => n + (Number(s.attempts) || 0), 0);
+    const anyFailed = stepResults.some((s) => ![WORKFLOW_STEP_STATUSES.SUCCEEDED, WORKFLOW_STEP_STATUSES.SKIPPED].includes(s.status) && s.status !== WORKFLOW_STEP_STATUSES.PENDING);
+    const anyTimedOut = stepResults.some((s) => s.status === WORKFLOW_STEP_STATUSES.TIMED_OUT);
+    await finalizeRun(workflowRunId, workflow, {
+      status: anyFailed ? (anyTimedOut ? WORKFLOW_RUN_STATUSES.TIMED_OUT : WORKFLOW_RUN_STATUSES.FAILED) : WORKFLOW_RUN_STATUSES.SUCCEEDED,
+      stepResults,
+      attemptCount: totalAttempts,
+      error: anyFailed ? (stepResults.find((s) => s.error)?.error || "One or more steps failed") : null,
     });
   } catch (err) {
-    await updateWorkflowRun(workflowRunId, {
-      status: "failed",
-      error: err?.message || String(err),
-      endedAt: new Date().toISOString(),
+    const totalAttempts = stepResults.reduce((n, s) => n + (Number(s.attempts) || 0), 0);
+    await finalizeRun(workflowRunId, workflow, {
+      status: WORKFLOW_RUN_STATUSES.FAILED,
+      stepResults,
+      attemptCount: totalAttempts,
+      error: normalizeError(err),
     });
   } finally {
     state.active.delete(workflowRunId);
   }
 }
 
-export async function startWorkflowRun(workflowId, { input = {}, triggerType = "manual", awaitCompletion = false } = {}, customDeps = null) {
+export async function startWorkflowRun(workflowId, { input = {}, triggerType = "manual", awaitCompletion = false, triggerEventId = null } = {}, customDeps = null) {
   await ensureBootRecovery();
   const workflow = await getWorkflow(workflowId);
   if (!workflow) throw new Error("Workflow not found");
@@ -300,11 +398,47 @@ export async function startWorkflowRun(workflowId, { input = {}, triggerType = "
     throw new Error("Workflow has no steps");
   }
 
+  // dedupe: same workflow already active
+  if (await hasActiveWorkflowRun(workflow.id)) {
+    const skipped = await createWorkflowRun({
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      triggerType,
+      triggerEventId,
+      status: WORKFLOW_RUN_STATUSES.SKIPPED,
+      skipReason: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_ALREADY_RUNNING,
+      input,
+      error: "Workflow already has an active run",
+      endedAt: new Date().toISOString(),
+    });
+    await setWorkflowRunMeta(workflow.id, { lastRunStatus: skipped.status }).catch(() => {});
+    return skipped;
+  }
+
+  // global concurrency cap
+  const activeCount = await countActiveWorkflowRuns();
+  if (activeCount >= WORKFLOW_DEFAULTS.globalConcurrency) {
+    const skipped = await createWorkflowRun({
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      triggerType,
+      triggerEventId,
+      status: WORKFLOW_RUN_STATUSES.SKIPPED,
+      skipReason: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_CONCURRENCY_LIMIT,
+      input,
+      error: `Global workflow concurrency cap reached (${WORKFLOW_DEFAULTS.globalConcurrency})`,
+      endedAt: new Date().toISOString(),
+    });
+    await setWorkflowRunMeta(workflow.id, { lastRunStatus: skipped.status }).catch(() => {});
+    return skipped;
+  }
+
   const run = await createWorkflowRun({
     workflowId: workflow.id,
     workflowName: workflow.name,
     triggerType,
-    status: "queued",
+    triggerEventId,
+    status: WORKFLOW_RUN_STATUSES.QUEUED,
     input,
   });
 
@@ -340,14 +474,14 @@ export async function stopWorkflowRun(workflowRunId, customDeps = null) {
   }
 
   return await updateWorkflowRun(workflowRunId, {
-    status: "stopped",
+    status: WORKFLOW_RUN_STATUSES.STOPPED,
     endedAt: new Date().toISOString(),
   });
 }
 
-export async function listWorkflowRunsForUi(limit = 50) {
+export async function listWorkflowRunsForUi(limit = 50, filters = {}) {
   await ensureBootRecovery();
-  return listWorkflowRuns(limit);
+  return listWorkflowRuns(limit, filters);
 }
 
 export async function getWorkflowRunForUi(id) {

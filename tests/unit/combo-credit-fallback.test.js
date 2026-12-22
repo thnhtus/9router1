@@ -9,7 +9,8 @@ describe("combo credit fallback", () => {
     ["Bad request", true],
   ])("routes a 400 response correctly: %s", async (message, shouldContinue) => {
     const body = { messages: [{ role: "user", content: "Hello" }] };
-    const models = ["cmc/deepseek/deepseek-v4-pro", "mistral/mistral-medium-latest"];
+    const suffix = Math.random().toString(36).slice(2);
+    const models = [`cmc/deepseek/deepseek-v4-pro-${suffix}`, `mistral/mistral-medium-latest-${suffix}`];
     const failure = Response.json({ error: { message } }, { status: 400 });
     const success = Response.json({ choices: [{ message: { content: "Hello" } }] });
     const handleSingleModel = vi.fn()

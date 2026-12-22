@@ -8,7 +8,7 @@
  * The pure decision logic (resolveFallback) is covered in
  * combo-group-fallback.test.js; this file drives handleComboChat end-to-end.
  */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // A and B share capability signature + context tier (same groupKey); C differs.
 const CAPS = {
@@ -38,7 +38,9 @@ vi.mock("../../src/lib/llmStats.js", async (importOriginal) => {
   };
 });
 
-import { handleComboChat } from "../../open-sse/services/combo.js";
+import { handleComboChat, __resetGlobalComboMemberState } from "../../open-sse/services/combo.js";
+
+beforeEach(() => { __resetGlobalComboMemberState(); });
 
 const silentLog = { info() {}, warn() {}, error() {}, debug() {} };
 let seq = 0;

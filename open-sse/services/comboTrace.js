@@ -69,6 +69,11 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     levelSource: canonSource(meta?.levelSource),
     attempts: models.map((model) => ({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null, assignment: null })),
   };
+  // Spec 041 US4: one traceId per request (per combo run). All attempts of the run
+  // share it so usageHistory/requestDetails rows for the request's attempts can be
+  // grouped under a single traceId.
+  run.traceId = String(run.id);
+  for (const a of run.attempts) a.traceId = run.traceId;
   // Spec 035 T005: optional additive correlation/planner metadata. Stamped onto attempt
   // objects so it survives the fixed-column comboTraces persistence via the schemaless
   // attempts JSON (appendComboTrace stringifies the whole array); existing dashboard readers
@@ -165,6 +170,9 @@ export function summarizeAttemptWaste(runs = listComboTraces()) {
   return { requests, failedAttempts, wastedMs };
 }
 export function getCurrentCombo() { const ctx = als.getStore(); return ctx?.run?.combo || null; }
+
+/** Spec 041 US4: traceId of the combo run (request) whose ALS context is active, or null. */
+export function getCurrentTraceId() { const ctx = als.getStore(); return ctx?.run?.traceId || null; }
 
 /**
  * Per-level latency summary over recent runs (spec 036 FR-008).

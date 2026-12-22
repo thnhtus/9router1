@@ -37,6 +37,13 @@ export async function register() {
         }
       });
       pruneOldDelegationAlerts(settings?.delegationMonitor?.retentionDays || 14).catch(() => {});
+
+      try {
+        const { startWorkflowScheduler } = await import("@/lib/agentRunner/workflowScheduler.js");
+        startWorkflowScheduler();
+      } catch (e) {
+        console.warn('[WorkflowScheduler] Failed to start', e?.message || e);
+      }
     } catch {}
   }
 }

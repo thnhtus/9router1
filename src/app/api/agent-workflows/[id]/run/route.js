@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { startWorkflowRun } from "@/lib/agentRunner/workflowRunner.js";
+import { WORKFLOW_RUN_STATUSES } from "@/lib/agentRunner/workflowConfig.js";
 
 export const dynamic = "force-dynamic";
 
@@ -12,6 +13,9 @@ export async function POST(request, { params }) {
       input,
       triggerType: body.triggerType || "manual",
     });
+    if (run?.status === WORKFLOW_RUN_STATUSES.SKIPPED) {
+      return NextResponse.json({ run, error: run.error || run.skipReason || "Workflow run skipped" }, { status: 409 });
+    }
     return NextResponse.json({ run }, { status: 202 });
   } catch (error) {
     const msg = error?.message || "Failed to start workflow run";

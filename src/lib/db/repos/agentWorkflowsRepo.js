@@ -3,6 +3,8 @@ import { getAdapter } from "../driver.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
 import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
+import { WORKFLOW_DEFAULTS, WORKFLOW_RUN_STATUSES, capText, clampInt, normalizeWorkflowConfig } from "../../agentRunner/workflowConfig.js";
+import { isValidCron5, getNextCronRunAt } from "../../agentRunner/workflowScheduler.js";
 
 const WORKFLOWS_TABLE = "agentWorkflows";
 const RUNS_TABLE = "agentWorkflowRuns";
@@ -17,8 +19,43 @@ function safeParseJson(text, fallback) {
   }
 }
 
+function normalizeSteps(steps = []) {
+  return (Array.isArray(steps) ? steps : []).map((s, idx) => {
+    const type = s?.type;
+    const base = {
+      id: s?.id || `step-${idx + 1}`,
+      name: s?.name || `Step ${idx + 1}`,
+      type,
+      prompt: String(s?.prompt || ""),
+      onFailure: s?.onFailure === "continue" ? "continue" : "stop",
+      timeoutMs: s?.timeoutMs == null ? undefined : clampInt(s.timeoutMs, { min: 1000, max: 900000, fallback: WORKFLOW_DEFAULTS.maxStepTimeoutMs }),
+      retries: s?.retries == null ? undefined : clampInt(s.retries, { min: 0, max: 2, fallback: WORKFLOW_DEFAULTS.maxRetries }),
+    };
+    if (type === "model-agent") {
+      return { ...base, model: String(s?.model || "").trim(), system: s?.system ? String(s.system) : "" };
+    }
+    return {
+      ...base,
+      agent: String(s?.agent || "").trim(),
+      cwd: s?.cwd ? String(s.cwd).trim() : undefined,
+      delegationLevel: s?.delegationLevel || "partial",
+      inScope: Array.isArray(s?.inScope) ? s.inScope : [],
+      outOfScope: Array.isArray(s?.outOfScope) ? s.outOfScope : [],
+      constraints: Array.isArray(s?.constraints) ? s.constraints : [],
+      ambiguityProtocol: s?.ambiguityProtocol || "stop-and-ask",
+      autoInterruptOnViolation: !!s?.autoInterruptOnViolation,
+    };
+  });
+}
+
+function computeNextRunAt(triggerType, scheduleCron, from = new Date()) {
+  if (triggerType !== "schedule" || !scheduleCron) return null;
+  return getNextCronRunAt(scheduleCron, from);
+}
+
 export function rowToWorkflow(row) {
   if (!row) return null;
+  const cfg = normalizeWorkflowConfig(row, {});
   return {
     id: row.id,
     name: row.name,
@@ -26,10 +63,18 @@ export function rowToWorkflow(row) {
     triggerType: row.triggerType || "manual",
     chatFilter: row.chatFilter || "",
     autoSelect: !!row.autoSelect,
+    scheduleCron: row.scheduleCron || "",
+    scheduleTimezone: row.scheduleTimezone || "server-local",
     enabled: !!row.enabled,
     cooldownSeconds: Number(row.cooldownSeconds ?? 60),
-    steps: safeParseJson(row.stepsJson, []),
+    maxStepTimeoutMs: cfg.maxStepTimeoutMs,
+    maxRunTimeoutMs: cfg.maxRunTimeoutMs,
+    maxRetries: cfg.maxRetries,
+    concurrencyPolicy: row.concurrencyPolicy || "skip-when-active",
+    steps: normalizeSteps(safeParseJson(row.stepsJson, [])),
     lastFiredAt: row.lastFiredAt || null,
+    lastRunStatus: row.lastRunStatus || null,
+    nextRunAt: row.nextRunAt || null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -42,14 +87,50 @@ export function rowToWorkflowRun(row) {
     workflowId: row.workflowId,
     workflowName: row.workflowName,
     triggerType: row.triggerType || "manual",
+    triggerEventId: row.triggerEventId || null,
     status: row.status,
+    skipReason: row.skipReason || null,
     currentStepIndex: Number(row.currentStepIndex ?? 0),
+    attemptCount: Number(row.attemptCount ?? 0),
     input: safeParseJson(row.inputJson, {}),
     stepResults: safeParseJson(row.stepResultsJson, []),
     error: row.error || null,
     startedAt: row.startedAt || null,
     endedAt: row.endedAt || null,
     createdAt: row.createdAt,
+  };
+}
+
+function normalizeWorkflowWrite(data = {}, existing = null) {
+  const triggerType = data.triggerType ?? existing?.triggerType ?? "manual";
+  const scheduleCron = data.scheduleCron !== undefined
+    ? (data.scheduleCron ? String(data.scheduleCron).trim() : "")
+    : (existing?.scheduleCron || "");
+  if (triggerType === "schedule") {
+    if (!scheduleCron || !isValidCron5(scheduleCron)) {
+      throw new Error("scheduleCron must be a valid 5-field cron expression for schedule trigger");
+    }
+  }
+  const cfg = normalizeWorkflowConfig(data, existing || {});
+  const steps = data.steps !== undefined ? normalizeSteps(data.steps) : (existing?.steps || []);
+  return {
+    name: data.name !== undefined ? String(data.name).trim() : existing?.name,
+    description: data.description !== undefined ? (data.description ? String(data.description).trim() : null) : (existing?.description || null),
+    triggerType,
+    chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : (existing?.chatFilter || null),
+    autoSelect: data.autoSelect !== undefined ? !!data.autoSelect : !!existing?.autoSelect,
+    scheduleCron: scheduleCron || null,
+    scheduleTimezone: "server-local",
+    enabled: data.enabled !== undefined ? !!data.enabled : (existing ? !!existing.enabled : true),
+    cooldownSeconds: data.cooldownSeconds !== undefined ? clampInt(data.cooldownSeconds, { min: 0, max: 86400 * 30, fallback: WORKFLOW_DEFAULTS.cooldownSeconds }) : Number(existing?.cooldownSeconds ?? WORKFLOW_DEFAULTS.cooldownSeconds),
+    maxStepTimeoutMs: cfg.maxStepTimeoutMs,
+    maxRunTimeoutMs: cfg.maxRunTimeoutMs,
+    maxRetries: cfg.maxRetries,
+    concurrencyPolicy: "skip-when-active",
+    stepsJson: JSON.stringify(steps),
+    nextRunAt: triggerType === "schedule" && (data.enabled !== undefined ? !!data.enabled : (existing ? !!existing.enabled : true))
+      ? computeNextRunAt(triggerType, scheduleCron, new Date())
+      : null,
   };
 }
 
@@ -105,19 +186,14 @@ export async function getWorkflowByNameOrId(nameOrId) {
 export async function createWorkflow(data) {
   const id = uuidv4();
   const t = now();
-  const description = data.description || null;
-  const triggerType = data.triggerType || "manual";
-  const chatFilter = data.chatFilter ? String(data.chatFilter).trim() : null;
-  const enabled = data.enabled !== false ? 1 : 0;
-  const cooldownSeconds = Number(data.cooldownSeconds ?? 60);
-  const stepsJson = JSON.stringify(data.steps || []);
+  const w = normalizeWorkflowWrite(data, null);
 
   if (isPostgresEnabled()) {
     try {
       await pgQuery(
-        `INSERT INTO "${WORKFLOWS_TABLE}"(id, name, description, "triggerType", "chatFilter", "autoSelect", enabled, "cooldownSeconds", "stepsJson", "lastFiredAt", "createdAt", "updatedAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12)`,
-        [id, data.name, description, triggerType, chatFilter, Number(!!data.autoSelect), !!enabled, cooldownSeconds, stepsJson, null, t, t],
+        `INSERT INTO "${WORKFLOWS_TABLE}"(id, name, description, "triggerType", "chatFilter", "autoSelect", "scheduleCron", "scheduleTimezone", enabled, "cooldownSeconds", "maxStepTimeoutMs", "maxRunTimeoutMs", "maxRetries", "concurrencyPolicy", "stepsJson", "lastFiredAt", "lastRunStatus", "nextRunAt", "createdAt", "updatedAt")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19,$20)`,
+        [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, null, null, w.nextRunAt, t, t],
       );
       return getWorkflow(id);
     } catch { /* fall through */ }
@@ -125,71 +201,40 @@ export async function createWorkflow(data) {
 
   const db = await getAdapter();
   db.run(
-    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, autoSelect, enabled, cooldownSeconds, stepsJson, lastFiredAt, createdAt, updatedAt)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, data.name, description, triggerType, chatFilter, Number(!!data.autoSelect), enabled, cooldownSeconds, stepsJson, null, t, t],
+    `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, autoSelect, scheduleCron, scheduleTimezone, enabled, cooldownSeconds, maxStepTimeoutMs, maxRunTimeoutMs, maxRetries, concurrencyPolicy, stepsJson, lastFiredAt, lastRunStatus, nextRunAt, createdAt, updatedAt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled ? 1 : 0, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, null, null, w.nextRunAt, t, t],
   );
   if (supabaseEnabled()) {
     void supabaseInsert("agentWorkflows", [{
-      id, name: data.name, description, triggerType, chatFilter, autoSelect: Number(!!data.autoSelect),
-      enabled, cooldownSeconds, stepsJson, lastFiredAt: null, createdAt: t, updatedAt: t,
+      id, name: w.name, description: w.description, triggerType: w.triggerType, chatFilter: w.chatFilter, autoSelect: w.autoSelect ? 1 : 0,
+      scheduleCron: w.scheduleCron, scheduleTimezone: w.scheduleTimezone, enabled: w.enabled ? 1 : 0, cooldownSeconds: w.cooldownSeconds,
+      maxStepTimeoutMs: w.maxStepTimeoutMs, maxRunTimeoutMs: w.maxRunTimeoutMs, maxRetries: w.maxRetries, concurrencyPolicy: w.concurrencyPolicy,
+      stepsJson: w.stepsJson, lastFiredAt: null, lastRunStatus: null, nextRunAt: w.nextRunAt, createdAt: t, updatedAt: t,
     }]).catch(() => {});
   }
   return getWorkflow(id);
 }
 
 export async function updateWorkflow(id, data) {
+  const existing = await getWorkflow(id);
+  if (!existing) return null;
+  const w = normalizeWorkflowWrite(data, existing);
+
   if (isPostgresEnabled()) {
     try {
-      const res = await pgQuery(`SELECT * FROM "${WORKFLOWS_TABLE}" WHERE id = $1`, [id]);
-      const existing = res?.rows?.[0];
-      if (existing) {
-        const merged = {
-          name: data.name ?? existing.name,
-          description: data.description !== undefined ? (data.description || null) : existing.description,
-          triggerType: data.triggerType ?? existing.triggerType,
-          chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : existing.chatFilter,
-          autoSelect: data.autoSelect !== undefined ? (!!data.autoSelect) : !!existing.autoSelect,
-          enabled: data.enabled !== undefined ? !!data.enabled : !!existing.enabled,
-          cooldownSeconds: data.cooldownSeconds !== undefined ? Number(data.cooldownSeconds) : Number(existing.cooldownSeconds ?? 60),
-          stepsJson: data.steps !== undefined ? JSON.stringify(data.steps) : (typeof existing.stepsJson === "string" ? existing.stepsJson : JSON.stringify(existing.stepsJson || [])),
-        };
-        await pgQuery(
-          `UPDATE "${WORKFLOWS_TABLE}" SET name=$2, description=$3, "triggerType"=$4, "chatFilter"=$5, "autoSelect"=$6, enabled=$7, "cooldownSeconds"=$8, "stepsJson"=$9::jsonb, "updatedAt"=$10 WHERE id=$1`,
-          [id, merged.name, merged.description, merged.triggerType, merged.chatFilter, merged.autoSelect ? 1 : 0, merged.enabled, merged.cooldownSeconds, merged.stepsJson, now()],
-        );
-        return getWorkflow(id);
-      }
+      await pgQuery(
+        `UPDATE "${WORKFLOWS_TABLE}" SET name=$2, description=$3, "triggerType"=$4, "chatFilter"=$5, "autoSelect"=$6, "scheduleCron"=$7, "scheduleTimezone"=$8, enabled=$9, "cooldownSeconds"=$10, "maxStepTimeoutMs"=$11, "maxRunTimeoutMs"=$12, "maxRetries"=$13, "concurrencyPolicy"=$14, "stepsJson"=$15::jsonb, "nextRunAt"=$16, "updatedAt"=$17 WHERE id=$1`,
+        [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, w.nextRunAt, now()],
+      );
+      return getWorkflow(id);
     } catch { /* fall through */ }
   }
 
   const db = await getAdapter();
-  const existing = db.get(`SELECT * FROM ${WORKFLOWS_TABLE} WHERE id = ?`, [id]);
-  if (!existing) return null;
-  const merged = {
-    name: data.name ?? existing.name,
-    description: data.description !== undefined ? (data.description || null) : existing.description,
-    triggerType: data.triggerType ?? existing.triggerType,
-    chatFilter: data.chatFilter !== undefined ? (data.chatFilter ? String(data.chatFilter).trim() : null) : existing.chatFilter,
-    autoSelect: data.autoSelect !== undefined ? (data.autoSelect ? 1 : 0) : (existing.autoSelect ? 1 : 0),
-    enabled: data.enabled !== undefined ? (data.enabled ? 1 : 0) : existing.enabled,
-    cooldownSeconds: data.cooldownSeconds !== undefined ? Number(data.cooldownSeconds) : existing.cooldownSeconds,
-    stepsJson: data.steps !== undefined ? JSON.stringify(data.steps) : existing.stepsJson,
-  };
   db.run(
-    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, autoSelect=?, enabled=?, cooldownSeconds=?, stepsJson=?, updatedAt=? WHERE id=?`,
-    [
-      merged.name,
-      merged.description,
-      merged.triggerType,
-      merged.chatFilter,
-      merged.autoSelect,
-      merged.enabled,
-      merged.cooldownSeconds,
-      merged.stepsJson,
-      now(),
-      id,
-    ],
+    `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, autoSelect=?, scheduleCron=?, scheduleTimezone=?, enabled=?, cooldownSeconds=?, maxStepTimeoutMs=?, maxRunTimeoutMs=?, maxRetries=?, concurrencyPolicy=?, stepsJson=?, nextRunAt=?, updatedAt=? WHERE id=?`,
+    [w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled ? 1 : 0, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, w.nextRunAt, now(), id],
   );
   return getWorkflow(id);
 }
@@ -205,6 +250,25 @@ export async function setWorkflowLastFiredAt(id, ts = now()) {
   db.run(`UPDATE ${WORKFLOWS_TABLE} SET lastFiredAt=?, updatedAt=? WHERE id=?`, [ts, now(), id]);
 }
 
+export async function setWorkflowRunMeta(id, patch = {}) {
+  if (isPostgresEnabled()) {
+    try {
+      await pgQuery(
+        `UPDATE "${WORKFLOWS_TABLE}" SET "lastRunStatus"=COALESCE($2,"lastRunStatus"), "nextRunAt"=$3, "lastFiredAt"=COALESCE($4,"lastFiredAt"), "updatedAt"=$5 WHERE id=$1`,
+        [id, patch.lastRunStatus ?? null, patch.nextRunAt !== undefined ? patch.nextRunAt : null, patch.lastFiredAt ?? null, now()],
+      );
+      return;
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
+  const existing = await getWorkflow(id);
+  if (!existing) return;
+  db.run(
+    `UPDATE ${WORKFLOWS_TABLE} SET lastRunStatus=?, nextRunAt=?, lastFiredAt=?, updatedAt=? WHERE id=?`,
+    [patch.lastRunStatus ?? existing.lastRunStatus ?? null, patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt ?? null, patch.lastFiredAt ?? existing.lastFiredAt ?? null, now(), id],
+  );
+}
+
 export async function deleteWorkflow(id) {
   if (isPostgresEnabled()) {
     try {
@@ -216,16 +280,40 @@ export async function deleteWorkflow(id) {
   db.run(`DELETE FROM ${WORKFLOWS_TABLE} WHERE id = ?`, [id]);
 }
 
-export async function listWorkflowRuns(limit = 50) {
+export async function duplicateWorkflow(id) {
+  const existing = await getWorkflow(id);
+  if (!existing) return null;
+  const copyName = `${existing.name}-copy`;
+  return createWorkflow({
+    ...existing,
+    name: copyName,
+    enabled: false,
+    lastFiredAt: null,
+    lastRunStatus: null,
+    nextRunAt: null,
+  });
+}
+
+export async function listWorkflowRuns(limit = 50, filters = {}) {
   const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
+  const where = [];
+  const params = [];
+  const pgWhere = [];
+  const pgParams = [];
+  if (filters.workflowId) { where.push("workflowId = ?"); params.push(filters.workflowId); pgWhere.push(`"workflowId" = $${pgParams.length + 1}`); pgParams.push(filters.workflowId); }
+  if (filters.status) { where.push("status = ?"); params.push(filters.status); pgWhere.push(`status = $${pgParams.length + 1}`); pgParams.push(filters.status); }
+  if (filters.triggerType) { where.push("triggerType = ?"); params.push(filters.triggerType); pgWhere.push(`"triggerType" = $${pgParams.length + 1}`); pgParams.push(filters.triggerType); }
+  const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const pgWhereSql = pgWhere.length ? `WHERE ${pgWhere.join(" AND ")}` : "";
+
   if (isPostgresEnabled()) {
     try {
-      const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" ORDER BY "createdAt" DESC LIMIT $1`, [lim]);
+      const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" ${pgWhereSql} ORDER BY "createdAt" DESC LIMIT $${pgParams.length + 1}`, [...pgParams, lim]);
       if (res?.rows) return res.rows.map(rowToWorkflowRun);
     } catch { /* fall through */ }
   }
   const db = await getAdapter();
-  const rows = db.all(`SELECT * FROM ${RUNS_TABLE} ORDER BY createdAt DESC LIMIT ?`, [lim]);
+  const rows = db.all(`SELECT * FROM ${RUNS_TABLE} ${whereSql} ORDER BY createdAt DESC LIMIT ?`, [...params, lim]);
   return rows.map(rowToWorkflowRun);
 }
 
@@ -240,24 +328,51 @@ export async function getWorkflowRun(id) {
   return rowToWorkflowRun(db.get(`SELECT * FROM ${RUNS_TABLE} WHERE id = ?`, [id]));
 }
 
+export async function hasActiveWorkflowRun(workflowId) {
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(`SELECT id FROM "${RUNS_TABLE}" WHERE "workflowId" = $1 AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`, [workflowId]);
+      return !!(res?.rows?.[0]);
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
+  const row = db.get(`SELECT id FROM ${RUNS_TABLE} WHERE workflowId = ? AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`, [workflowId]);
+  return !!row;
+}
+
+export async function countActiveWorkflowRuns() {
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(`SELECT COUNT(*)::int AS c FROM "${RUNS_TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL})`);
+      return Number(res?.rows?.[0]?.c || 0);
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
+  const row = db.get(`SELECT COUNT(*) as c FROM ${RUNS_TABLE} WHERE status IN (${ACTIVE_RUN_STATUS_SQL})`);
+  return Number(row?.c || 0);
+}
+
 export async function createWorkflowRun(data) {
   const id = data.id || `wrun-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const t = now();
   const triggerType = data.triggerType || "manual";
-  const status = data.status || "queued";
+  const status = data.status || WORKFLOW_RUN_STATUSES.QUEUED;
   const currentStepIndex = data.currentStepIndex ?? 0;
   const inputJson = JSON.stringify(data.input || {});
   const stepResultsJson = JSON.stringify(data.stepResults || []);
   const error = data.error || null;
+  const skipReason = data.skipReason || null;
+  const triggerEventId = data.triggerEventId || null;
+  const attemptCount = Number(data.attemptCount ?? 0);
   const startedAt = data.startedAt || null;
   const endedAt = data.endedAt || null;
 
   if (isPostgresEnabled()) {
     try {
       await pgQuery(
-        `INSERT INTO "${RUNS_TABLE}"(id, "workflowId", "workflowName", "triggerType", status, "currentStepIndex", "inputJson", "stepResultsJson", error, "startedAt", "endedAt", "createdAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12)`,
-        [id, data.workflowId, data.workflowName, triggerType, status, currentStepIndex, inputJson, stepResultsJson, error, startedAt, endedAt, t],
+        `INSERT INTO "${RUNS_TABLE}"(id, "workflowId", "workflowName", "triggerType", "triggerEventId", status, "skipReason", "currentStepIndex", "attemptCount", "inputJson", "stepResultsJson", error, "startedAt", "endedAt", "createdAt")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15)`,
+        [id, data.workflowId, data.workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, t],
       );
       return getWorkflowRun(id);
     } catch { /* fall through */ }
@@ -265,9 +380,9 @@ export async function createWorkflowRun(data) {
 
   const db = await getAdapter();
   db.run(
-    `INSERT INTO ${RUNS_TABLE}(id, workflowId, workflowName, triggerType, status, currentStepIndex, inputJson, stepResultsJson, error, startedAt, endedAt, createdAt)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, data.workflowId, data.workflowName, triggerType, status, currentStepIndex, inputJson, stepResultsJson, error, startedAt, endedAt, t],
+    `INSERT INTO ${RUNS_TABLE}(id, workflowId, workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, createdAt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, data.workflowId, data.workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, t],
   );
   return getWorkflowRun(id);
 }
@@ -281,15 +396,18 @@ export async function updateWorkflowRun(id, patch) {
         const existingSteps = typeof existing.stepResultsJson === "string" ? existing.stepResultsJson : JSON.stringify(existing.stepResultsJson || []);
         const merged = {
           status: patch.status ?? existing.status,
+          triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existing.triggerEventId,
+          skipReason: patch.skipReason !== undefined ? patch.skipReason : existing.skipReason,
           currentStepIndex: patch.currentStepIndex ?? existing.currentStepIndex,
+          attemptCount: patch.attemptCount ?? existing.attemptCount ?? 0,
           stepResultsJson: patch.stepResults !== undefined ? JSON.stringify(patch.stepResults) : existingSteps,
-          error: patch.error !== undefined ? patch.error : existing.error,
+          error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existing.error,
           startedAt: patch.startedAt !== undefined ? patch.startedAt : existing.startedAt,
           endedAt: patch.endedAt !== undefined ? patch.endedAt : existing.endedAt,
         };
         await pgQuery(
-          `UPDATE "${RUNS_TABLE}" SET status=$2, "currentStepIndex"=$3, "stepResultsJson"=$4::jsonb, error=$5, "startedAt"=$6, "endedAt"=$7 WHERE id=$1`,
-          [id, merged.status, merged.currentStepIndex, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt],
+          `UPDATE "${RUNS_TABLE}" SET status=$2, "triggerEventId"=$3, "skipReason"=$4, "currentStepIndex"=$5, "attemptCount"=$6, "stepResultsJson"=$7::jsonb, error=$8, "startedAt"=$9, "endedAt"=$10 WHERE id=$1`,
+          [id, merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt],
         );
         return getWorkflowRun(id);
       }
@@ -301,15 +419,18 @@ export async function updateWorkflowRun(id, patch) {
   if (!existing) return null;
   const merged = {
     status: patch.status ?? existing.status,
+    triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existing.triggerEventId,
+    skipReason: patch.skipReason !== undefined ? patch.skipReason : existing.skipReason,
     currentStepIndex: patch.currentStepIndex ?? existing.currentStepIndex,
+    attemptCount: patch.attemptCount ?? existing.attemptCount ?? 0,
     stepResultsJson: patch.stepResults !== undefined ? JSON.stringify(patch.stepResults) : existing.stepResultsJson,
-    error: patch.error !== undefined ? patch.error : existing.error,
+    error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existing.error,
     startedAt: patch.startedAt !== undefined ? patch.startedAt : existing.startedAt,
     endedAt: patch.endedAt !== undefined ? patch.endedAt : existing.endedAt,
   };
   db.run(
-    `UPDATE ${RUNS_TABLE} SET status=?, currentStepIndex=?, stepResultsJson=?, error=?, startedAt=?, endedAt=? WHERE id=?`,
-    [merged.status, merged.currentStepIndex, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt, id],
+    `UPDATE ${RUNS_TABLE} SET status=?, triggerEventId=?, skipReason=?, currentStepIndex=?, attemptCount=?, stepResultsJson=?, error=?, startedAt=?, endedAt=? WHERE id=?`,
+    [merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt, id],
   );
   return getWorkflowRun(id);
 }
@@ -330,7 +451,7 @@ export async function markInterruptedWorkflowRuns() {
   if (isPostgresEnabled()) {
     try {
       await pgQuery(
-        `UPDATE "${RUNS_TABLE}" SET status='interrupted', error='Interrupted by server restart', "endedAt"=$1 WHERE status IN ('queued','running')`,
+        `UPDATE "${RUNS_TABLE}" SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), "endedAt"=COALESCE("endedAt",$1) WHERE status IN ('queued','running')`,
         [t],
       );
       return;
@@ -338,9 +459,25 @@ export async function markInterruptedWorkflowRuns() {
   }
   const db = await getAdapter();
   db.run(
-    `UPDATE ${RUNS_TABLE} SET status='interrupted', error='Interrupted by server restart', endedAt=? WHERE status IN ('queued','running')`,
+    `UPDATE ${RUNS_TABLE} SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), endedAt=COALESCE(endedAt,?) WHERE status IN ('queued','running')`,
     [t],
   );
+}
+
+export async function pruneWorkflowRuns({ maxRuns = WORKFLOW_DEFAULTS.runRetentionMax, maxAgeDays = WORKFLOW_DEFAULTS.runRetentionDays } = {}) {
+  const cutoff = new Date(Date.now() - Math.max(1, Number(maxAgeDays) || WORKFLOW_DEFAULTS.runRetentionDays) * 86400000).toISOString();
+  const keep = Math.max(1, Number(maxRuns) || WORKFLOW_DEFAULTS.runRetentionMax);
+  if (isPostgresEnabled()) {
+    try {
+      await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE "createdAt" < $1 AND status NOT IN (${ACTIVE_RUN_STATUS_SQL})`, [cutoff]);
+      await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE id IN (SELECT id FROM "${RUNS_TABLE}" WHERE status NOT IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY "createdAt" DESC OFFSET $1)`, [keep]);
+      return;
+    } catch { /* fall through */ }
+  }
+  const db = await getAdapter();
+  db.run(`DELETE FROM ${RUNS_TABLE} WHERE createdAt < ? AND status NOT IN (${ACTIVE_RUN_STATUS_SQL})`, [cutoff]);
+  const rows = db.all(`SELECT id FROM ${RUNS_TABLE} WHERE status NOT IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY createdAt DESC LIMIT -1 OFFSET ?`, [keep]) || [];
+  for (const row of rows) db.run(`DELETE FROM ${RUNS_TABLE} WHERE id = ?`, [row.id]);
 }
 
 export async function summarizeWorkflowRuns(cutoffIso = null) {

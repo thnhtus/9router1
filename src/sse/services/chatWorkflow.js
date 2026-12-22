@@ -3,6 +3,8 @@ import { getWorkflowByNameOrId } from "@/lib/db/repos/agentWorkflowsRepo.js";
 import { startWorkflowRun } from "@/lib/agentRunner/workflowRunner.js";
 import { fireAgentAutomation } from "@/lib/agentRunner/automations.js";
 import { isModelAgentRunRequest } from "@/lib/modelAgent/requestTrace.js";
+import { createTriggerEvent } from "@/lib/db/repos/agentWorkflowEventsRepo.js";
+import { summarizeTriggerInput, WORKFLOW_TRIGGER_OUTCOMES } from "@/lib/agentRunner/workflowConfig.js";
 
 const WORKFLOW_MODEL_PREFIX = "workflow/";
 
@@ -118,11 +120,33 @@ export async function handleWorkflowChat({ request, body, modelStr, sessionId },
   }
 
   const userText = extractLastUserText(body);
-  const run = await runStarter(workflow.id, {
-    input: { text: userText, model: modelStr, sessionId: sessionId || "" },
-    triggerType: "manual",
-    awaitCompletion: true,
-  });
+  let run;
+  try {
+    run = await runStarter(workflow.id, {
+      input: { text: userText, model: modelStr, sessionId: sessionId || "" },
+      triggerType: "manual",
+      awaitCompletion: true,
+    });
+    await createTriggerEvent({
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      triggerType: "manual",
+      outcome: run?.status === "succeeded" ? WORKFLOW_TRIGGER_OUTCOMES.FIRED : WORKFLOW_TRIGGER_OUTCOMES.FAILED,
+      reason: run?.status === "succeeded" ? "workflow model invocation completed" : (run?.error || run?.status || "workflow failed"),
+      runId: run?.id || null,
+      inputSummary: summarizeTriggerInput({ text: userText, model: modelStr }),
+    }).catch(() => {});
+  } catch (err) {
+    await createTriggerEvent({
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      triggerType: "manual",
+      outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED,
+      reason: err?.message || String(err),
+      inputSummary: summarizeTriggerInput({ text: userText, model: modelStr }),
+    }).catch(() => {});
+    throw err;
+  }
 
   if (run?.status !== "succeeded") {
     const errMsg = run?.error || `Workflow finished with status: ${run?.status}`;
