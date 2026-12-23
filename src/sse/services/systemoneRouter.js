@@ -83,7 +83,7 @@ export function recentFailures(comboName) {
   return out;
 }
 
-function cacheKey(body, models, skillOn, skillProfileSlug = "default", catalogVersion = "", forceMinLevel = 0) {
+export function cacheKey(body, models, skillOn, skillProfileSlug = "default", catalogVersion = "", forceMinLevel = 0) {
   return createHash("sha256")
     .update(JSON.stringify([extractPromptState(body), models, skillOn, skillProfileSlug, catalogVersion, forceMinLevel]))
     .digest("hex");

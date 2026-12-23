@@ -133,6 +133,27 @@ export default function SkillPickStats() {
                 {bySource.map((s) => ` · ${s.source} ${s.withSkill}/${s.requests}`).join("")}
               </p>
               <Sankey flows={flows} />
+              {data.topSkills?.length ? (
+                <div className="mt-4">
+                  <p className="mb-1 text-xs font-medium">Top skills by picks</p>
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-muted-foreground">
+                        <th className="pb-1">Skill</th>
+                        <th className="pb-1 text-right">Picks</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.topSkills.map((t) => (
+                        <tr key={t.skill}>
+                          <td className="py-1">{t.skill}</td>
+                          <td className="py-1 text-right">{t.picks}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
             </>
           )}
     </Card>
