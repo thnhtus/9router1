@@ -12,6 +12,7 @@ import AiCreateSkillModal from "./components/AiCreateSkillModal";
 import SkillsDuplicatesCard from "./components/SkillsDuplicatesCard";
 import SkillUpdatesCard from "./components/SkillUpdatesCard";
 import ProfileBudgetCard from "./components/ProfileBudgetCard";
+import SkillPickStats from "../cli-tools/components/SkillPickStats";
 
 const BUDGET_TONES = [
   "bg-primary",
@@ -645,6 +646,7 @@ export default function SkillsHubClient() {
               ))}
             </div>
           )}
+          <SkillPickStats />
         </div>
       ) : tab === "duplicates" ? (
         <SkillsDuplicatesCard onChanged={() => loadAll({ silent: true })} />
