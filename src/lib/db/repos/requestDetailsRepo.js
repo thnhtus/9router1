@@ -179,6 +179,17 @@ async function flushToDatabase() {
 }
 
 export async function saveRequestDetail(detail) {
+  // Usage-driven adaptive learning: a terminal finish_reason=length response
+  // reveals the provider's real output cap (the advertised catalog ceiling is
+  // often higher for :free routed models). Non-blocking, fail-open, lazily
+  // imported (avoids any load-time import cycle); initiated before the
+  // observability gate so in-memory learning runs even if persistence is off.
+  try {
+    import("open-sse/services/requestShape.js")
+      .then((m) => m.observeLengthCapFromRequestDetail?.(detail))
+      .catch(() => { /* learning is best-effort */ });
+  } catch { /* learning must never affect request-detail persistence */ }
+
   const config = await getObservabilityConfig();
   if (!config.enabled) {return;}
 
