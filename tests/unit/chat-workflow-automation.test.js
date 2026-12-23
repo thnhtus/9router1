@@ -142,3 +142,28 @@ describe("chat-message background trigger", () => {
     if (res?.workflowRunId) createdRunIds.push(res.workflowRunId);
   });
 });
+
+describe("chat-message auto-select safety", () => {
+  it("does not break when auto-select evaluation errors (fail-open)", async () => {
+    const wf = await addWorkflow({
+      name: `auto-wf-${Date.now()}`,
+      triggerType: "chat-message",
+      autoSelect: true,
+      enabled: true,
+      cooldownSeconds: 0,
+      steps: [{ id: "s1", name: "Triage", type: "model-agent", model: "openai/gpt-4o", prompt: "{input}" }],
+    });
+
+    const res = await fireAgentAutomation("chat-message", { text: "please fix build", input: "please fix build" }, {
+      listWorkflows: async () => [wf],
+      hasActiveWorkflowRun: async () => false,
+      countActiveWorkflowRuns: async () => 0,
+      createTriggerEvent: async () => ({ id: "evt-1" }),
+      fireAutoSelectWorkflow: async () => ({ id: wf.id, name: wf.name, kind: "workflow", fired: false, autoSelected: true, reason: "selector timeout", outcome: "failed" }),
+    });
+
+    const r = res.find((x) => x.id === wf.id && x.autoSelected);
+    expect(r?.fired).toBe(false);
+    expect(r?.autoSelected).toBe(true);
+  });
+});

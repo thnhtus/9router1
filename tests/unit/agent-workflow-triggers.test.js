@@ -127,3 +127,31 @@ describe("combo-fail final-failure semantics (spec 042)", () => {
     expect(m2?.outcome).toBe("skipped-cooldown");
   });
 });
+
+describe("runs/events API filters (contract)", () => {
+  it("filters workflow runs by workflowId/status/triggerType", async () => {
+    const wf = await mkWorkflow({
+      name: `wf-filter-api-${Date.now()}`,
+      triggerType: "webhook",
+      enabled: false,
+      steps: [{ id: "s1", name: "S1", type: "model-agent", model: "openai/gpt-4o", prompt: "{input}" }],
+    });
+    // create a disabled-skip event/run path by firing
+    await fireAgentAutomation("webhook", { hello: "world" });
+
+    const { GET: getRuns } = await import("../../src/app/api/agent-workflows/runs/route.js");
+    const runsRes = await getRuns(new Request(`http://localhost/api/agent-workflows/runs?workflowId=${encodeURIComponent(wf.id)}&triggerType=webhook&limit=10`));
+    expect(runsRes.status).toBe(200);
+    const runsJson = await runsRes.json();
+    expect(Array.isArray(runsJson.runs)).toBe(true);
+
+    const { GET: getEvents } = await import("../../src/app/api/agent-workflows/events/route.js");
+    const eventsRes = await getEvents(new Request(`http://localhost/api/agent-workflows/events?workflowId=${encodeURIComponent(wf.id)}&triggerType=webhook&outcome=skipped-disabled&limit=10`));
+    expect(eventsRes.status).toBe(200);
+    const eventsJson = await eventsRes.json();
+    expect(Array.isArray(eventsJson.events)).toBe(true);
+    expect(eventsJson.events.length).toBeGreaterThanOrEqual(1);
+    expect(eventsJson.events[0].workflowId).toBe(wf.id);
+    expect(eventsJson.events[0].outcome).toBe("skipped-disabled");
+  });
+});
