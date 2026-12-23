@@ -66,7 +66,9 @@ export function registerShapeConstraint(provider, model, constraint = {}) {
     if (constraint.updatedAt !== undefined) next.updatedAt = constraint.updatedAt || null;
   }
   next.updatedAt = next.updatedAt || new Date().toISOString();
-  if (next.source === "learned" && !next.learnedAt) next.learnedAt = new Date().toISOString();
+  if ((next.source === "learned" || next.source === "length-learned") && !next.learnedAt) {
+    next.learnedAt = new Date().toISOString();
+  }
 
   // Also mirror learned prompt limits into the existing context-limit registry so
   // applyContextLimitPrecheck and getEffectivePromptLimit stay consistent.
@@ -147,6 +149,206 @@ export function parseMaxTokensCapFromError(errorText) {
       if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
     }
   }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Length-stop output-cap learning (silent finish_reason=length truncation).
+//
+// Spec 041 learned output caps only from HTTP 400 max_tokens errors. Free /
+// routed upstreams instead often truncate with HTTP 200 + finish_reason
+// "length" at a real per-model output ceiling far below the advertised catalog
+// maxOutput (the commandcode gateway ceiling is 200k; the underlying :free
+// provider may stop at ~10-18k). Pi then misreads output << 200k as
+// context-pressure and runs a compact-and-retry whose summary hits the same
+// ceiling. We observe those terminal length stops and register a learned
+// maxTokensCap so requests clamp and /v1/models publishes an honest limit.
+// ---------------------------------------------------------------------------
+
+// A length stop with less output than this is treated as context-fill / aborted
+// noise rather than a real output cap. Silent context overflow (MiMo-style)
+// leaves ~0 output; a genuine output-cap cut is a sizeable partial generation.
+const LENGTH_LEARN_MIN_OUTPUT = 2048;
+// Provider must stop this far below the requested ceiling before we trust the
+// cut as the provider's own cap (vs. a clamp we already set). Also makes
+// re-learning idempotent: once requests are clamped to the learned cap,
+// output ~= requested and the margin test fails.
+const LENGTH_LEARN_MARGIN_RATIO = 0.1;
+const LENGTH_LEARN_MARGIN_FLOOR = 256;
+
+export function isLengthFinishReason(reason) {
+  if (reason === null || reason === undefined) return false;
+  const r = String(reason).toLowerCase();
+  return r === "length"
+    || r === "max_tokens"
+    || r === "max_output_tokens"
+    || r === "max_completion_tokens";
+}
+
+/**
+ * Pure decision: infer a provider-enforced output cap from a terminal
+ * length-truncated response. Returns the integer cap to learn, or null when the
+ * signal is missing/ambiguous (not a length stop, tiny/empty output, our own
+ * requested clamp, or context-window pressure).
+ *
+ * @param {object} f
+ * @param {string} [f.finishReason] terminal finish/stop reason
+ * @param {number} [f.outputTokens] completion/output tokens generated
+ * @param {number} [f.promptTokens] prompt/input tokens (pressure guard)
+ * @param {number} [f.requestedMaxTokens] max_tokens/max_completion_tokens sent
+ * @param {number} [f.contextWindow] advertised context window (pressure guard)
+ * @returns {number|null}
+ */
+export function computeLengthCap(fields = {}) {
+  try {
+    const {
+      finishReason,
+      outputTokens,
+      promptTokens = 0,
+      requestedMaxTokens,
+      contextWindow,
+    } = fields || {};
+    if (!isLengthFinishReason(finishReason)) return null;
+
+    const out = Number(outputTokens);
+    if (!Number.isFinite(out) || out < LENGTH_LEARN_MIN_OUTPUT) return null;
+
+    const requested = Number(requestedMaxTokens);
+    if (!Number.isFinite(requested) || requested <= 0) return null;
+
+    // Stopped within the margin of what we asked: we hit a known/requested limit,
+    // not a lower provider ceiling. Far below => provider imposed its own cap.
+    const margin = Math.max(LENGTH_LEARN_MARGIN_FLOOR, Math.floor(requested * LENGTH_LEARN_MARGIN_RATIO));
+    if (out > requested - margin) return null;
+
+    // Input already fills the advertised window: this is context/silent-overflow
+    // truncation, not an output cap. Don't learn a misleading low output limit.
+    const ctx = Number(contextWindow);
+    const prompt = Number(promptTokens) || 0;
+    if (Number.isFinite(ctx) && ctx > 0 && prompt > 0 && prompt + out >= ctx * 0.98) {
+      return null;
+    }
+
+    return Math.floor(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Register a length-learned output cap. Fail-open; only tightens an already
+ * known cap, never raises an existing tighter/authoritative one. Supports
+ * learnCapFromLengthStop("provider/model", fields) shorthand.
+ *
+ * @returns {number|null} cap registered, or null when nothing learned/changed.
+ */
+export function learnCapFromLengthStop(provider, model, fields = {}) {
+  try {
+    // Shorthand: ("provider/model", fields). Mirrors registerShapeConstraint.
+    if (model && typeof model === "object" && (fields === undefined || Object.keys(fields).length === 0)) {
+      fields = model;
+      const parsed = parseModel(provider);
+      if (parsed.provider && parsed.model) {
+        provider = parsed.provider;
+        model = parsed.model;
+      }
+    }
+    if (!provider || !model || typeof model !== "string") return null;
+
+    const cap = computeLengthCap(fields);
+    if (!cap) return null;
+
+    const existing = getShapeConstraint(provider, model);
+    const prevCap = Number(existing?.maxTokensCap);
+    if (Number.isFinite(prevCap) && prevCap > 0 && cap >= prevCap) return null;
+
+    registerShapeConstraint(provider, model, { maxTokensCap: cap, source: "length-learned" });
+    return cap;
+  } catch {
+    return null;
+  }
+}
+
+function pickDetailFinishReason(resp) {
+  if (!resp || typeof resp !== "object") return null;
+  return (
+    resp.choices?.[0]?.finish_reason
+    || resp.finish_reason
+    || resp.stop_reason
+    || resp.delta?.stop_reason
+    || (resp.incomplete_details?.reason === "max_output_tokens" ? "length" : null)
+    || (resp.status === "incomplete" ? "length" : null)
+    || null
+  );
+}
+
+/**
+ * Observe a persisted request-detail record (buildRequestDetail shape) and
+ * learn an output cap from a terminal length stop. Never throws.
+ *
+ * @returns {number|null} learned cap, or null.
+ */
+export function observeLengthCapFromRequestDetail(detail) {
+  try {
+    if (!detail || typeof detail !== "object") return null;
+
+    const resp = detail.response || detail.providerResponse || {};
+    const finishReason = pickDetailFinishReason(resp);
+    if (!isLengthFinishReason(finishReason)) return null;
+
+    const usage = (detail.tokens && typeof detail.tokens === "object") ? detail.tokens : (resp.usage || {});
+    const outputTokens = usage.completion_tokens ?? usage.output_tokens
+      ?? resp.usage?.completion_tokens ?? resp.usage?.output_tokens;
+    const promptTokens = usage.prompt_tokens ?? usage.input_tokens
+      ?? resp.usage?.prompt_tokens ?? resp.usage?.input_tokens;
+
+    const req = detail.request || {};
+    const preq = detail.providerRequest?.params || detail.providerRequest || {};
+    const requestedMaxTokens = req.max_tokens ?? req.max_completion_tokens
+      ?? preq.max_tokens ?? preq.max_completion_tokens ?? null;
+
+    // Prefer the full incoming routed id ("cmc/vendor/model") so the learned key
+    // matches combo dispatch; fall back to the provider/model columns.
+    let provider = detail.provider;
+    let model = detail.model;
+    if (typeof req.model === "string" && req.model.includes("/")) {
+      const parsed = parseModel(req.model);
+      if (parsed.provider && parsed.model) {
+        provider = parsed.provider;
+        model = parsed.model;
+      }
+    }
+
+    let contextWindow;
+    try {
+      const c = getShapeConstraint(provider, model);
+      contextWindow = c?.promptTokenLimit ?? undefined;
+    } catch { /* catalog unknown */ }
+
+    return learnCapFromLengthStop(provider, model, {
+      finishReason,
+      outputTokens,
+      promptTokens,
+      requestedMaxTokens,
+      contextWindow,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Explicitly learned/registered maxTokensCap for publishing (/v1/models).
+ * Returns null for purely catalog-derived limits so callers keep static
+ * capabilities unless a real observed/400-learned cap exists.
+ */
+export function getLearnedMaxTokensCap(provider, model) {
+  try {
+    const c = getShapeConstraint(provider, model);
+    if (c && c.source && c.source !== "catalog" && Number.isFinite(Number(c.maxTokensCap))) {
+      return Number(c.maxTokensCap);
+    }
+  } catch { /* fail-open */ }
   return null;
 }
 

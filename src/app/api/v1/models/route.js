@@ -22,6 +22,7 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
+import { getLearnedMaxTokensCap } from "open-sse/services/requestShape.js";
 
 // Qoder shares one live resolver across intl (qoder) and CN (qoder-cn); the
 // credentials carry the provider id so qoderModels picks the right region's
@@ -609,6 +610,14 @@ export async function buildModelsList(kindFilter, options = {}) {
             const fallback = getCapabilitiesForModel(providerId, modelId);
             if (!Number.isFinite(contextWindow)) contextWindow = fallback.contextWindow;
             if (!Number.isFinite(maxOutput)) maxOutput = fallback.maxOutput;
+          }
+          // Adaptive length-stop learning: a real output cap learned from silent
+          // finish_reason=length truncation tightens the published ceiling so
+          // clients (e.g. pi compaction) don't plan against an overstated limit.
+          const learnedMaxOutput = getLearnedMaxTokensCap(outputAlias, modelId);
+          if (Number.isFinite(learnedMaxOutput)) {
+            if (Number.isFinite(maxOutput)) maxOutput = Math.min(maxOutput, learnedMaxOutput);
+            else maxOutput = learnedMaxOutput;
           }
           if (Number.isFinite(contextWindow)) model.context_length = contextWindow;
           if (Number.isFinite(maxOutput)) model.max_completion_tokens = maxOutput;
