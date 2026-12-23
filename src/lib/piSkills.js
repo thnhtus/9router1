@@ -18,7 +18,7 @@ const catalogCache = new Map(); // profileSlug -> { version, skills: [{ name, de
 const CATEGORY_RULES = [
   [/^(turnstile|gateway-workers|cloudflare-one|basin|k2|agents-sdk|durable-objects)/, "CF Security & Data"],
   [/^(cf-cli|wrangler|cloudflare|cloudflare-email-service|sandbox|nextjs-on-cloudflare|workers)/, "CF Apps & SDK"],
-  [/^(impeccable|design-taste|shadcn|vercel-brand|ui-overhaul|forma|antislop|humanizer|framer)/, "Design & UI"],
+  [/^(impeccable|design-taste|shadcn|vercel-brand|ui-overhaul|forma|antislop|humanizer|framer|colorize)/, "Design & UI"],
   [/^(founder-|clickup)/, "Business"],
   [/^(pre-qc|qc-test|web-perf)/, "QA & Perf"],
   [/^(graphify|last30days|use-tinyfish|document-to-ieee|find-skills|reach)/, "Research & Docs"],
