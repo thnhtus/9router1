@@ -137,3 +137,18 @@ Expected: evaluation outcome recorded and visible in events.
 - Live API responses (status + key fields).
 - UI screenshots/notes for: manual success, failure, stop, dedupe skip, trigger event visibility.
 - Explicitly note anything not verified (e.g. real combo-fail production traffic if only synthetic test used).
+
+## Evidence (2026-12-22, post-rebuild :20128)
+
+- Targeted vitest: `cd tests && npx vitest run unit/chat-workflow-automation.test.js unit/agent-workflow-runner.test.js unit/agent-workflow-triggers.test.js unit/agent-workflow-schedule.test.js --reporter=verbose` → **4 files passed, 27 tests passed**.
+- ESLint: `npx eslint 'src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js' src/app/api/agent-workflows/route.js src/app/api/agent-workflows/[id]/run/route.js src/app/api/agent-workflows/runs/route.js src/app/api/agent-workflows/runs/[runId]/route.js src/app/api/agent-workflows/events/route.js src/app/api/agent-workflows/trigger-test/route.js src/app/api/agent-workflows/[id]/duplicate/route.js tests/unit/chat-workflow-automation.test.js tests/unit/agent-workflow-triggers.test.js` → exit 0.
+- Live API smoke (`:20128`, authenticated session cookie):
+  - `POST /api/auth/login` (`password=123456`) → `200 {"success":true,...}`
+  - `GET /api/agent-workflows` → `200`, `workflows=7` (includes `scheduleCron/nextRunAt/lastRunStatus/maxRetries/maxStepTimeoutMs/maxRunTimeoutMs` fields).
+  - `GET /api/agent-workflows/runs?limit=5` → `200`, returned recent runs (includes interrupted/succeeded combo-fail runs).
+  - `GET /api/agent-workflows/events?limit=10` → `200`, returned trigger evaluation events (`chat-message` skipped-no-match/skipped-disabled reasons visible).
+  - `POST /api/agent-workflows/trigger-test` for `combo-fail-triage` (`triggerType=combo-fail`, sample payload) → `200 {"ok":true,"outcome":"fired",...,"runId":"wrun-1797923799042-w8ltmr"}`.
+  - `GET /api/agent-workflows/runs/{runId}` for fired run → run visible (`running` then `stopped` after stop).
+  - `POST /api/agent-workflows/runs/{runId}/stop` → `200 {"status":"stopped"...}`.
+  - `POST /api/cli-agents/hooks/task-done` without auth cookie/CLI token → `403 {"error":"Local only: CLI token required"}` (protected boundary confirmed).
+- Not browser-click verified in this turn: dashboard UI manual create/run/stop/timeout flow in `/dashboard/cli-agents` (API paths exercised), and a forced timeout case (needs controllable slow step/model). Existing UI was updated to surface skip/timeout/retry/attempts, filters, trigger events, trigger-test/duplicate actions, and schedule/autoSelect fields.

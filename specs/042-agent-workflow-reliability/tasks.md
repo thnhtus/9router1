@@ -67,8 +67,8 @@
 - [X] T023 [US1] Implement active-run dedupe and global concurrency limit guard for manual starts in `src/lib/agentRunner/workflowRunner.js` (same-workflow => `skipped-already-running`; global cap => `skipped-concurrency-limit`)
 - [X] T024 [US1] Persist run/step terminal metadata (`status`, `skipReason`, `attemptCount`, capped output/error, endedAt) and ensure boot/startup interrupted-run recovery is invoked in `src/lib/db/repos/agentWorkflowsRepo.js` and `src/lib/agentRunner/workflowRunner.js`
 - [X] T025 [US1] Enforce pre-run workflow validation and return 409 for dedupe/concurrency skips in `src/app/api/agent-workflows/[id]/run/route.js` (`skipped-already-running` / `skipped-concurrency-limit`)
-- [ ] T026 [US1] Surface stop/timeout/retry/skip states in run detail UI in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
-- [ ] T027 [US1] Add manual-run validation/error feedback for invalid workflow input in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T026 [US1] Surface stop/timeout/retry/skip states in run detail UI in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T027 [US1] Add manual-run validation/error feedback for invalid workflow input in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
 
 **Checkpoint**: US1 is fully functional and testable independently (MVP).
 
@@ -84,7 +84,7 @@
 
 - [X] T028 [P] [US2] Add trigger outcome tests for cooldown/disabled/no-match/already-running/concurrency-limit in `tests/unit/agent-workflow-triggers.test.js`
 - [X] T029 [P] [US2] Add combo-fail final-failure-once tests (not per attempt, not on success fallback, no fire on member-drop-only path) in `tests/unit/agent-workflow-triggers.test.js`
-- [ ] T030 [P] [US2] Extend chat workflow automation tests for auto-select/chat trigger safety in `tests/unit/chat-workflow-automation.test.js`
+- [X] T030 [P] [US2] Extend chat workflow automation tests for auto-select/chat trigger safety in `tests/unit/chat-workflow-automation.test.js`
 
 ### Implementation for User Story 2
 
@@ -97,7 +97,7 @@
 - [X] T037 [US2] Keep webhook/task-done hook protected and persist trigger evaluation results in `src/app/api/cli-agents/hooks/[trigger]/route.js`
 - [X] T038 [US2] Implement manual trigger-test evaluation endpoint in `src/app/api/agent-workflows/trigger-test/route.js` (return outcome, reason, workflowId/runId when fired)
 - [X] T039 [US2] Add trigger events list/filter endpoint in `src/app/api/agent-workflows/events/route.js`
-- [ ] T040 [US2] Add auto-select toggle and trigger-test controls to workflow UI in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js` (show trigger-test outcome/reason/runId)
+- [X] T040 [US2] Add auto-select toggle and trigger-test controls to workflow UI in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js` (show trigger-test outcome/reason/runId)
 
 **Checkpoint**: US2 trigger matrix is observable and independently verifiable.
 
@@ -112,7 +112,7 @@
 ### Tests for User Story 3
 
 - [X] T041 [P] [US3] Add repo tests for run/event filtering and retention pruning in `tests/unit/agent-workflow-runner.test.js`
-- [ ] T042 [P] [US3] Add API contract tests for runs/events filter params in `tests/unit/agent-workflow-triggers.test.js`
+- [X] T042 [P] [US3] Add API contract tests for runs/events filter params in `tests/unit/agent-workflow-triggers.test.js`
 
 ### Implementation for User Story 3
 
@@ -121,8 +121,8 @@
 - [X] T045 [US3] Apply run retention/output-size caps during run updates in `src/lib/agentRunner/workflowRunner.js`
 - [X] T046 [US3] Add run list filter query handling in `src/app/api/agent-workflows/runs/route.js`
 - [X] T047 [US3] Return trigger source/skip reason/run detail fields needed for ops in `src/app/api/agent-workflows/runs/[runId]/route.js`
-- [ ] T048 [US3] Add run filters and trigger-events/skip-reason panel in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
-- [ ] T049 [US3] Show capped-output indicator and failure context in run detail modal in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T048 [US3] Add run filters and trigger-events/skip-reason panel in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T049 [US3] Show capped-output indicator and failure context in run detail modal in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
 
 **Checkpoint**: US3 observability and bounded-history controls work independently.
 
@@ -147,8 +147,8 @@
 - [X] T055 [US4] Persist schedule fields (`scheduleCron`, `nextRunAt`, last schedule metadata) in `src/lib/db/repos/agentWorkflowsRepo.js`
 - [X] T056 [US4] Implement duplicate workflow repo/service logic in `src/lib/db/repos/agentWorkflowsRepo.js`
 - [X] T057 [US4] Implement duplicate workflow API endpoint in `src/app/api/agent-workflows/[id]/duplicate/route.js`
-- [ ] T058 [US4] Add schedule fields/validation UI and next-run display in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
-- [ ] T059 [US4] Add duplicate workflow action in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T058 [US4] Add schedule fields/validation UI and next-run display in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
+- [X] T059 [US4] Add duplicate workflow action in `src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js`
 
 **Checkpoint**: US4 scheduling/duplication works independently on top of stable US1-US3.
 
@@ -158,8 +158,8 @@
 
 **Purpose**: End-to-end verification, docs alignment, and release-quality evidence.
 
-- [ ] T060 [P] Update workflow reliability verification notes and evidence checklist in `specs/042-agent-workflow-reliability/quickstart.md`
-- [ ] T061 [P] Align contracts with final implemented routes/fields in `specs/042-agent-workflow-reliability/contracts/workflows-api.yaml`
+- [X] T060 [P] Update workflow reliability verification notes and evidence checklist in `specs/042-agent-workflow-reliability/quickstart.md`
+- [X] T061 [P] Align contracts with final implemented routes/fields in `specs/042-agent-workflow-reliability/contracts/workflows-api.yaml`
 - [X] T062 Run targeted vitest suite: `cd tests && npx vitest run unit/chat-workflow-automation.test.js unit/agent-workflow-runner.test.js unit/agent-workflow-triggers.test.js unit/agent-workflow-schedule.test.js --reporter=verbose`
 - [X] T063 Run eslint on changed files (minimum: `npx eslint src/lib/agentRunner/workflowRunner.js src/lib/agentRunner/automations.js src/lib/agentRunner/workflowSelector.js src/lib/agentRunner/workflowScheduler.js src/lib/db/repos/agentWorkflowsRepo.js src/lib/db/repos/agentWorkflowEventsRepo.js src/lib/db/schema.js src/lib/db/migrations/017-workflow-reliability.js src/app/api/agent-workflows/route.js src/app/api/agent-workflows/[id]/run/route.js src/app/api/agent-workflows/[id]/duplicate/route.js src/app/api/agent-workflows/runs/route.js src/app/api/agent-workflows/runs/[runId]/route.js src/app/api/agent-workflows/events/route.js src/app/api/agent-workflows/trigger-test/route.js src/app/api/cli-agents/hooks/[trigger]/route.js src/app/(dashboard)/dashboard/cli-agents/AgentWorkflowsSection.js open-sse/services/combo.js src/instrumentation.js`)
 - [ ] T064 Perform live `:20128` smoke checks (no new port): `GET /api/agent-workflows`, `GET /api/agent-workflows/runs?limit=5`, `GET /api/agent-workflows/events?limit=10`, manual run+stop+failed-timeout cases in `/dashboard/cli-agents`, and trigger-test/webhook hook auth checks; record evidence in `specs/042-agent-workflow-reliability/quickstart.md`
