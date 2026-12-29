@@ -1,10 +1,10 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   parseCommandCodeError,
   inspectAndWrapCommandCodeResponse,
   CommandCodeExecutor,
 } from "../../open-sse/executors/commandcode.js";
-import { handleComboChat } from "../../open-sse/services/combo.js";
+import { handleComboChat, __resetGlobalComboMemberState, purgeComboHealth } from "../../open-sse/services/combo.js";
 
 function createNdjsonStream(lines) {
   const encoder = new TextEncoder();
@@ -220,6 +220,13 @@ describe("inspectAndWrapCommandCodeResponse", () => {
 });
 
 describe("CommandCode in Combo Fallback", () => {
+  beforeEach(async () => {
+    // Named combos persist member health/bench state in the shared test sqlite; reset
+    // in-memory state and purge this combo's persisted row so fallback order is deterministic.
+    __resetGlobalComboMemberState();
+    await purgeComboHealth("test-combo");
+  });
+
   it("automatically falls back to next model when commandcode returns 503 error", async () => {
     const log = {
       info: vi.fn(),

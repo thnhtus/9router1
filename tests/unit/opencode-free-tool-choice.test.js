@@ -11,7 +11,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 // History: muse-spark-1.3-contributor-free was auto-only upstream, so the registry
 // carried quirks.forceAutoToolChoiceModels and this suite pinned the demotion. That
 // model is retired (upstream 400 "Model is unavailable"). The live Responses-lane
-// free models (subq-savant-1.4-free, muse-ember-1.1-free) accept explicit choices,
+// free models (muse-ember-1.1-free) accept explicit choices,
 // so the quirk is gone and an explicit tool_choice must survive the transform.
 const RESPONSES_MODEL = "muse-ember-1.1-free";
 const CREDS = { connectionId: "opencode-free-tool-choice-test" };

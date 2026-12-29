@@ -113,7 +113,7 @@
 ### Implementation for User Story 3 ✅ Already wired in committed fab7fb41
 
 - [x] T030 [US3] In `open-sse/services/combo.js` guard block (after `applyContextLimitPrecheck` returns): if `precheck.orderedModels.length === 0` (or all oversized before guard), the two-tier logic already ensures highest-limit candidates are retained; no additional code change needed beyond the guard in `applyContextLimitPrecheck` itself (SC-004)
-- [ ] T031 [US3] Strict comboTrace observability for skipped candidates (FR-005): record each skipped candidate in `trace.failed(i, 200, \`skipped: estimated ~N tokens > limit M\`)` with a clear reason, without incrementing combo member health/failure penalties. Currently only `log.info` records the skip; pending implementation to satisfy spec FR-005 fully.
+- [x] T031 [US3] Strict comboTrace observability for skipped candidates (FR-005): record each skipped candidate in `trace.failed(i, 200, \`skipped: estimated ~N tokens > limit M\`)` with a clear reason, without incrementing combo member health/failure penalties. Currently only `log.info` records the skip; pending implementation to satisfy spec FR-005 fully.
 
 **Checkpoint**: US3 independently testable — SC-004 verified; fallback guard functional.
 

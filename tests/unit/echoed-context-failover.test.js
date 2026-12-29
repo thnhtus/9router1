@@ -78,12 +78,17 @@ describe("echoed harness context failover", () => {
     expect(r1.status).toBe(200);
     expect((await r1.json()).choices[0].message.content).toBe("real answer 1");
 
-    // Turn 2: SSE echo from p1/echo -> fails over to p2/good and benches p1/echo
+    // Turn 2: SSE echo from p1/echo -> fails over to p2/good and benches p1/echo.
+    // forceModel pins p1/echo first: immediate demotion (1a75b4d6) otherwise soft-moves a
+    // member that failed on the previous turn to the back, so with a healthy p2/good the
+    // demoted echo member would not be reached in-turn and the repeat-echo bench could not
+    // be exercised. The lane/sticky pin is the real production path that keeps it eligible.
     const r2 = await handleComboChat({
       body: { messages: [{ role: "user", content: "hi" }], stream: true },
       models: ["p1/echo", "p2/good"],
       comboName: "echoCombo",
       comboStrategy: "fallback",
+      forceModel: "p1/echo",
       log: noopLog,
       handleSingleModel: async (_b, m) =>
         m === "p1/echo"

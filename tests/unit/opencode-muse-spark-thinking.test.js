@@ -22,7 +22,7 @@ const input = [{
 describe("OpenCode Free Responses-lane thinking", () => {
   it("advertises reasoning and the requested model limits", () => {
     expect(PROVIDER_MODELS.oc?.some((model) => model.id === MODEL)).toBe(true);
-    expect(PROVIDER_MODELS.oc?.some((model) => model.id === "subq-savant-1.4-free")).toBe(true);
+    expect(PROVIDER_MODELS.oc?.some((model) => model.id === "flint-v1.1-free")).toBe(true);
     // Registered ids carry their own limits; family-fallback ids inherit the
     // OpenAI reasoning shape from the capability table.
     expect(getCapabilitiesForModel(PROVIDER, "muse-spark-2.0-contributor-free")).toMatchObject({

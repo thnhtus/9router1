@@ -14,6 +14,7 @@ import { normalizeRequestForModel, registerShapeConstraint, parseMaxTokensCapFro
 import { startComboTrace } from "./comboTrace.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
+import { isRetryableAbnormalFinish } from "../translator/schema/finishReasons.js"; // spec 044 additive
 import { continueOnLength, continueJsonOnLength } from "./lengthContinuation.js";
 import { SKIP_RESPONSE_CACHE } from "./responseCache.js";
 import { wallResetMs, parseResetMs } from "./quota/wall.js";
@@ -1296,6 +1297,16 @@ export async function handleComboChat({
       demoted: precheck.demoted,
     },
   });
+  // Spec 018 T031: surface skipped candidates in comboTrace for observability.
+  for (const s of precheck.skipped || []) {
+    try {
+      trace.skipped(
+        s.model,
+        200,
+        `skipped: estimated ~${s.estimatedTokens} tokens > limit ${s.limit}`
+      );
+    } catch { /* fail-open */ }
+  }
 
   // Spec 034 FR-008: bounded parallel probing for large combos. Only the leading
   // probeMaxParallel members are raced; the first 2xx wins and the rest are aborted.
@@ -1775,6 +1786,22 @@ export async function handleComboChat({
         const noRetry = isNoRetryFinish(peeked.finishReason);
         const modelProvider = parseModel(modelStr).provider;
         const otherProviderLeft = rotatedModels.slice(i + 1).some((m) => parseModel(m).provider !== modelProvider);
+        // Spec 044 additive hook: on the FINAL candidate, a retryable abnormal/capacity terminal
+        // (insufficient_system_resource / other / failed / empty-abort) with no fallback left is
+        // normalized to a clear gateway error instead of a raw empty 200 that clients surface as a
+        // generic "finish_reason: other". Safety no-retry blocks and ambiguous no-signal empties
+        // keep the existing passthrough/logging below. Pure insertion; WIP branches preserved.
+        if (isLast && !noRetry && isRetryableAbnormalFinish(peeked.finishReason)) {
+          const abnormalReason = String(peeked.finishReason || "abnormal_terminal").slice(0, 80);
+          log.warn("COMBO", `Model ${modelStr} abnormal terminal (${reasonLabel}) on last candidate; returning normalized error`);
+          trace.finish(i, 502, `abnormal terminal (${reasonLabel})`);
+          try { peeked.response.body?.cancel?.().catch(() => {}); } catch { /* noop */ }
+          const message = `Upstream ended abnormally (${abnormalReason}); all fallback workers were exhausted. Retry shortly or switch model/route.`;
+          return new Response(
+            JSON.stringify({ error: { message, type: "server_error", code: "abnormal_terminal", upstream_status: 200, finish_reason: abnormalReason } }),
+            { status: 502, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } },
+          );
+        }
         if (isLast || (noRetry && !otherProviderLeft)) {
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${noRetry ? "no-retry class, no other provider left" : "last candidate"}, returning as-is`);
           trace.finish(i, 200, `empty (${reasonLabel})`);

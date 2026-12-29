@@ -116,7 +116,17 @@ export function startComboTrace(combo, strategy, models, meta = null) {
     // record: why this subtask went to this worker ({need,label,rankTop,tier,proposed,resolution,reason}).
     assign(i, record) { if (record) Object.assign(run.attempts[i], { assignment: record }); },
     failed(i, code, reason, errKind = null) {
+      if (!run.attempts[i]) return;
       Object.assign(run.attempts[i], { status: "failed", code: code ?? null, reason: reason ? String(reason).slice(0, 200) : null, kind: errKind ?? null, ms: Date.now() - (run.attempts[i].at ?? t0) });
+    },
+    // Record a candidate skipped by the context-limit pre-check (observability only;
+    // does not touch member health or failure penalties).
+    skipped(model, code, reason) {
+      try {
+        const i = run.attempts.length;
+        run.attempts.push({ model, status: "waiting", code: null, reason: null, ms: null, cost: null, tokens: null, assignment: null, traceId: run.traceId });
+        this.failed(i, code, reason);
+      } catch { /* tracing must never break the hot path */ }
     },
     // note: additive debug metadata on one attempt (spec 034 probe state, spec 035 cycles).
     // Best-effort JSON only; never affects routing or the run status.

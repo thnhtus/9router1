@@ -52,7 +52,7 @@ describe("antigravity retry (429=3, 503=3)", () => {
 
 describe("OpenCode Free endpoint routing", () => {
   // Live free-tier models that upstream serves from /responses (recommended_api).
-  const RESPONSES_IDS = ["subq-savant-1.4-free", "muse-ember-1.1-free"];
+  const RESPONSES_IDS = ["muse-ember-1.1-free"];
 
   it("declares the Responses format only on the Responses-lane models", () => {
     expect(opencode.transport.format).toBeUndefined();

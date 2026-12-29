@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKOFF_CONFIG, ERROR_KIND } from "../../open-sse/config/errorConfig.js";
 import { checkFallbackError } from "../../open-sse/services/accountFallback.js";
-import { handleComboChat } from "../../open-sse/services/combo.js";
+import { handleComboChat, __resetGlobalComboMemberState, purgeComboHealth } from "../../open-sse/services/combo.js";
 
 const db = vi.hoisted(() => ({
   getProviderConnections: vi.fn(),
@@ -16,8 +16,14 @@ vi.mock("@/sse/utils/logger.js", () => ({ debug: vi.fn(), info: vi.fn(), warn: v
 
 const { markAccountUnavailable } = await import("../../src/sse/services/auth.js");
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks();
+  // Named combos persist member bench/fail state in the shared test sqlite (kv scope
+  // "comboFairness"); without reset+purge, leaked state from prior runs demotes the first
+  // member before dispatch and reorders the mocked fallback sequence.
+  __resetGlobalComboMemberState();
+  await purgeComboHealth("blocked-combo");
+  await purgeComboHealth("malformed-combo");
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-10-22T00:00:00.000Z"));
   vi.spyOn(console, "error").mockImplementation(() => {});

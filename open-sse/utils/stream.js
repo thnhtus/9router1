@@ -129,10 +129,18 @@ export function createSSEStream(options = {}) {
   let accumulatedContent = "";
   let accumulatedThinking = "";
   let hasToolCalls = false;
+  let terminalFinishReason = null;
   let ttftAt = null;
 
   const markToolSignal = (obj) => {
-    if (hasToolCalls || !obj || typeof obj !== "object") return;
+    if (!obj || typeof obj !== "object") return;
+    // Additive: remember the terminal finish/stop reason for completion logging.
+    // Captured before the hasToolCalls early-return; does not alter translation.
+    const _terminalReason = obj.choices?.[0]?.finish_reason
+      || (obj.type === "message_delta" ? obj.delta?.stop_reason : null)
+      || (obj.type === "response.completed" ? obj.response?.status : null);
+    if (_terminalReason) terminalFinishReason = _terminalReason;
+    if (hasToolCalls) return;
     if (Array.isArray(obj.choices?.[0]?.delta?.tool_calls) && obj.choices[0].delta.tool_calls.length > 0) { hasToolCalls = true; return; }
     if (obj.choices?.[0]?.finish_reason === "tool_calls") { hasToolCalls = true; return; }
     if (obj.type === "content_block_start" && obj.content_block?.type === "tool_use") { hasToolCalls = true; return; }
@@ -201,6 +209,7 @@ export function createSSEStream(options = {}) {
         thinking: accumulatedThinking,
         hasToolCalls: hasToolCalls || seenToolCallIds.size > 0,
         aborted: degenerationTripped,
+        finishReason: state?.finishReason || terminalFinishReason || null,
       }, finalUsage, ttftAt);
     }
   };

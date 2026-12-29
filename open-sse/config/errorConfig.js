@@ -92,6 +92,11 @@ export const ERROR_RULES = [
   { text: "credit balance is too low", backoff: true, kind: ERROR_KIND.QUOTA },
   { text: "capacity",                 backoff: true, kind: ERROR_KIND.QUOTA },
   { text: "overloaded",               backoff: true, kind: ERROR_KIND.QUOTA },
+  // DeepSeek/OpenAI-compatible capacity terminal surfaced in an error/message body.
+  // Structural 200-empty handling lives in emptyFailover; this classifies the text/error path.
+  { text: "insufficient_system_resource", backoff: true, kind: ERROR_KIND.QUOTA },
+  { text: "insufficient system resource", backoff: true, kind: ERROR_KIND.QUOTA },
+  { text: "resource exhausted",       backoff: true, kind: ERROR_KIND.QUOTA },
   { text: "had not started to answer", backoff: true, cooldownBaseOverride: 60 * 1000, kind: ERROR_KIND.QUOTA },
   { text: "priority credit",          backoff: true, cooldownBaseOverride: 60 * 1000, kind: ERROR_KIND.QUOTA },
   // Explicit model deprecation/decommission (OpenCode 410 ModelDeprecated, Groq 400

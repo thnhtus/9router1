@@ -181,7 +181,16 @@ function isSuspiciousEchoPrefix(text) {
     if (!rest) return true;
     // Line 2 must be starting `/?range:...`; if line 2 is normal prose, release immediately
     if (/^\/?(?:r(?:a(?:n(?:g(?:e)?)?)?)?)?$/i.test(rest) || /^\/?\s*range\s*:/i.test(rest)) {
-      return !rest.includes("\n");
+      // The echoed harness compaction header is `/workspace: … / range: m… / summary: …`
+      // and may also carry a trailing <system-reminder> block. The previous
+      // `!rest.includes("\n")` released the hold as soon as the range line's terminating
+      // newline arrived — before the summary/reminder (or the [DONE]/EOF settle) let
+      // isEchoedContextResponse classify the block. A multi-line SSE echo was then committed
+      // as ordinary content, delivered/auto-continued instead of blocked, and its SSE failure
+      // never reached the combo echo bench (JSON echo #1 + SSE echo #2 -> bench). The prefix is
+      // highly specific and length-capped (the >1200 release at the top); the authoritative
+      // echo check each read and the EOF decision settle it as echo, so keep holding.
+      return true;
     }
     return false;
   }

@@ -1,5 +1,6 @@
 import { FORMATS } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
+import { isRetryableAbnormalFinish } from "../../translator/schema/finishReasons.js";
 import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../utils/stream.js";
 import { pipeWithDisconnect } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
@@ -168,6 +169,29 @@ export function buildOnStreamComplete({ provider, model, connectionId, sessionId
       } catch { /* fail-open */ }
     }
 
+    // Terminal classification for evidence/logging (spec 044 FR-009/FR-011). The wire-level
+    // abort/stall error frame is already emitted by pipeWithDisconnect(onAbortTerminal); here we
+    // only decide the persisted status/fields. Fail-open: never let logging break the stream.
+    const terminalFinishReason = contentObj?.finishReason || null;
+    const terminalAborted = Boolean(contentObj?.aborted);
+    const terminalHasToolCalls = Boolean(contentObj?.hasToolCalls);
+    const abnormalTerminal = terminalAborted || isRetryableAbnormalFinish(terminalFinishReason);
+    const terminalStatus = abnormalTerminal ? "error" : "success";
+    const terminalResponse = {
+      content: safeContent,
+      thinking: safeThinking,
+      type: "streaming",
+      finishReason: terminalFinishReason,
+      aborted: terminalAborted,
+      hasToolCalls: terminalHasToolCalls,
+    };
+    if (abnormalTerminal) {
+      terminalResponse.error = terminalAborted
+        ? "stream aborted before completion"
+        : `upstream ended with abnormal terminal: ${terminalFinishReason || "unknown"}`;
+      terminalResponse.status = 502;
+    }
+
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, sessionId,
       latency,
@@ -175,10 +199,10 @@ export function buildOnStreamComplete({ provider, model, connectionId, sessionId
       request: extractRequestConfig(body, stream),
       providerRequest: finalBody || translatedBody || null,
       providerResponse: safeContent,
-      response: { content: safeContent, thinking: safeThinking, type: "streaming" },
+      response: terminalResponse,
       pxpipe,
       tokenSavers,
-      status: "success"
+      status: terminalStatus
     }, { id: streamDetailId })).catch(err => {
       console.error("[RequestDetail] Failed to update streaming content:", err.message);
     });

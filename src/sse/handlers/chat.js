@@ -660,6 +660,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
 
+  // Additive (session-affinity WIP / spec 044 failover path): handleSingleModelChat has no
+  // sessionId parameter, and the combo branch's nestedSessionId is block-scoped inside the
+  // comboModels block above. Resolve the client session for the direct provider path from the
+  // same identity source (mirrors the combo branch and the eval-schedule call site) so the
+  // getSessionAffinity/setSessionAffinity block below has a defined value instead of throwing
+  // ReferenceError: sessionId is not defined.
+  const sessionId = resolveSessionIdentity({ headers: clientRawRequest?.headers, body })?.sessionId || null;
+
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
   let lastError = null;

@@ -36,7 +36,6 @@ function hasValidOpencodeVersion(ua) {
 // 2026-12-09 against `recommended_api` in https://opencode.ai/zen/v1/models).
 // isMuseSparkModel() still keeps future/passthrough Muse Spark ids on the same lane.
 const RESPONSES_MODELS = new Set([
-  "subq-savant-1.4-free",
   "muse-ember-1.1-free",
 ]);
 
