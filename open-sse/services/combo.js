@@ -7,16 +7,17 @@ import { ERROR_KIND } from "../config/errorConfig.js";
 import { unavailableResponse } from "../utils/error.js";
 import { noticeTextFromBody, echoedContextFromBody, isEchoedContextResponse, stripSystemReminders, summarizeNotice, detectInternalEchoMarker, noticeResetMs } from "./responseNormalize.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { resolveFallback, filterPoolForRole, isGroupingEnabled, computeFingerprint } from "../../src/lib/modelGroups.js";
 import { parseModel } from "./model.js";
 import { applyContextLimitPrecheck, learnPromptLimitFromError } from "./contextLimitPrecheck.js";
 import { normalizeRequestForModel, registerShapeConstraint, parseMaxTokensCapFromError } from "./requestShape.js";
-import { startComboTrace } from "./comboTrace.js";
+import { startComboTrace, recordComboThinking } from "./comboTrace.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
 import { isRetryableAbnormalFinish } from "../translator/schema/finishReasons.js"; // spec 044 additive
 import { continueOnLength, continueJsonOnLength } from "./lengthContinuation.js";
-import { SKIP_RESPONSE_CACHE } from "./responseCache.js";
+import { SKIP_RESPONSE_CACHE, COMBO_THINKING_META } from "./responseCache.js";
 import { wallResetMs, parseResetMs } from "./quota/wall.js";
 import {
   getStickyComboModel,
@@ -29,6 +30,7 @@ import {
 } from "./systemoneRouter.js";
 import { makeKv } from "../../src/lib/db/helpers/kvStore.js";
 import { getComboByName, getCombos, updateCombo } from "../../src/lib/db/repos/combosRepo.js";
+import { thinkingMapForModel } from "../../src/lib/db/repos/comboThinking.js";
 import { acquire, releaseOnBodyEnd } from "./modelSemaphore.js";
 import { recordBreakerEvent } from "../../src/lib/jevLogs.js";
 import { fireAgentAutomation } from "../../src/lib/agentRunner/automations.js";
@@ -104,6 +106,130 @@ export const normalizeLevel = (v) => {
 export const canonicalLevelSource = (v) => (LEVEL_SOURCES.includes(v) ? v : "heuristic");
 // Re-export getTaskLevel for tests / callers
 export { getTaskLevel };
+
+
+// --- Per-member thinking (spec 047) ---
+const MEMBER_THINKING_WRAPPED = Symbol("memberThinkingWrapped");
+const THINKING_FIELDS_TO_CLEAR = [
+  "thinking",
+  "enable_thinking",
+  "thinking_budget",
+  "thinkingConfig",
+  "output_config",
+  "reasoning",
+  "reasoning_effort",
+];
+
+function clearThinkingFields(body) {
+  if (!body || typeof body !== "object") return body;
+  const next = { ...body };
+  for (const field of THINKING_FIELDS_TO_CLEAR) delete next[field];
+  try {
+    if (next.generationConfig && typeof next.generationConfig === "object" && !Array.isArray(next.generationConfig)) {
+      if (Object.prototype.hasOwnProperty.call(next.generationConfig, "thinkingConfig")) {
+        const gc = { ...next.generationConfig };
+        delete gc.thinkingConfig;
+        next.generationConfig = gc;
+      }
+    }
+    if (next.request && typeof next.request === "object" && !Array.isArray(next.request)) {
+      const gc = next.request.generationConfig;
+      if (gc && typeof gc === "object" && Object.prototype.hasOwnProperty.call(gc, "thinkingConfig")) {
+        const ngc = { ...gc };
+        delete ngc.thinkingConfig;
+        next.request = { ...next.request, generationConfig: ngc };
+      }
+    }
+    if (next.params && typeof next.params === "object" && !Array.isArray(next.params)) {
+      if ("reasoning_effort" in next.params || "thinking" in next.params) {
+        const p = { ...next.params };
+        delete p.reasoning_effort;
+        delete p.thinking;
+        next.params = p;
+      }
+    }
+  } catch { /* fail-open */ }
+  return next;
+}
+
+function applyPerMemberThinkingLevel(body, level) {
+  const next = clearThinkingFields(body);
+  next.reasoning_effort = level;
+  return next;
+}
+
+// Wrap handleSingleModel once so every dispatched member gets its own per-member
+// thinking config (set in combos.thinking[model]). Fail-open: any error leaves the
+// body unchanged. Unsupported members are stripped silently (no 4xx, no penalty).
+async function wrapHandleSingleModelForThinking(handleSingleModel, comboName, log) {
+  if (!handleSingleModel || handleSingleModel[MEMBER_THINKING_WRAPPED]) return handleSingleModel;
+  let thinkingMap = {};
+  let comboThinkingRaw = null;
+  if (comboName && typeof comboName === "string" && !comboName.includes("/")) {
+    try {
+      const combo = await getComboByName(comboName);
+      comboThinkingRaw = combo?.thinking ?? null;
+      if (combo?.thinking) thinkingMap = thinkingMapForModel(combo.models, combo.thinking);
+    } catch { /* fail-open */ }
+  }
+  const wrapped = async function handleSingleModelWithMemberThinking(body, modelStr, ...rest) {
+    let preparedBody = body;
+    let decision = { level: null, source: "inherited" };
+    try {
+      const model = typeof modelStr === "string" ? modelStr : "";
+      if (model && body && typeof body === "object") {
+        let nested = null;
+        if (!model.includes("/")) {
+          try { nested = await getComboByName(model); } catch { nested = null; }
+        }
+        if (nested) {
+          // Nested combo seat: apply outer slot level as request-level intent only;
+          // inner combo members resolve their own per-member config.
+          const seatLevel = thinkingMap[model] ?? null;
+          if (seatLevel) {
+            preparedBody = applyPerMemberThinkingLevel(body, seatLevel);
+            decision = { level: seatLevel, source: "per-member" };
+          }
+        } else {
+          const { provider, model: modelId } = parseModel(model);
+          if (provider) {
+            const levels = getThinkingLevels(provider, modelId);
+            const caps = getCapabilitiesForModel(provider, modelId);
+            const supported = Array.isArray(levels) && levels.length > 0 && caps?.reasoning !== false;
+            if (!supported) {
+              preparedBody = clearThinkingFields(body);
+              decision = { level: null, source: "stripped" };
+              console.debug(`Member ${model} has no thinking support; thinking stripped`);
+            } else {
+              const level = thinkingMap[model] ?? null;
+              if (level) {
+                preparedBody = applyPerMemberThinkingLevel(body, level);
+                decision = { level, source: "per-member" };
+              }
+            }
+          }
+        }
+      }
+    } catch { /* fail-open */ }
+    try { recordComboThinking({ ...decision, model: typeof modelStr === "string" ? modelStr : "" }); } catch { /* ignore */ }
+    try {
+      if (preparedBody && typeof preparedBody === "object") {
+        preparedBody = { ...preparedBody };
+        try {
+          Object.defineProperty(preparedBody, COMBO_THINKING_META, {
+            value: { thinking: comboThinkingRaw },
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    return handleSingleModel(preparedBody, modelStr, ...rest);
+  };
+  wrapped[MEMBER_THINKING_WRAPPED] = true;
+  return wrapped;
+}
 
 function raceSmartChoice(promise, onLate, waitMs = SMART_WAIT_MS) {
   let timer;
@@ -1041,6 +1167,7 @@ export async function handleComboChat({
   probeThreshold = 0,        // spec 034: combo size at which bounded parallel probing starts (0 = off)
   probeMaxParallel = 0,      // spec 034: max concurrent probe attempts
 }) {
+  handleSingleModel = await wrapHandleSingleModelForThinking(handleSingleModel, comboName, log);
   // Round-robin spreads load, so cap in-flight requests per member; a full member throws
   // SEMAPHORE_BUSY into the catch below and the loop cascades to the next model.
   if (comboStrategy === "round-robin" && maxConcurrency > 0) {
@@ -2284,6 +2411,7 @@ const errInfo = async (res) => {
 };
 
 export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, dropFails = COMBO_DROP_FAILS, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
+  handleSingleModel = await wrapHandleSingleModelForThinking(handleSingleModel, comboName, log);
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
     return new Response(
@@ -2632,6 +2760,7 @@ async function summarizeLargeToolResults(body, handleSingleModel, model, log, se
  * @param {Object} options - same shape as handleFusionChat; plannerModel falls back to models[0]
  */
 export async function handleOrchestrateChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, profiles, sessionId = null, dropFails = COMBO_DROP_FAILS, assign = null, pickPlanner = null, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
+  handleSingleModel = await wrapHandleSingleModelForThinking(handleSingleModel, comboName, log);
   const workers = Array.isArray(models) ? models.filter(Boolean) : [];
   // Auto planner: only when the combo names none. `pickPlanner` is injected by the caller
   // (open-sse never imports src/), and returning null keeps today's workers[0].
@@ -3011,6 +3140,7 @@ function bodyCorrelationTag(body) {
 }
 
 export async function handlePlanExecuteChat({ body, models, handleSingleModel, log, comboName, plannerModel, tuning, dropFails = COMBO_DROP_FAILS, signal = null, attemptTimeoutMs = 0, hedgeDelayMs = 0, midStreamRecovery = false }) {
+  handleSingleModel = await wrapHandleSingleModelForThinking(handleSingleModel, comboName, log);
   const members = Array.isArray(models) ? models.filter(Boolean) : [];
   const explicitPlanner = plannerModel && plannerModel.trim() ? plannerModel.trim() : null;
   let planner = explicitPlanner || (members.includes("brain") ? "brain" : members[0]);

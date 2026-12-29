@@ -181,6 +181,21 @@ export function summarizeAttemptWaste(runs = listComboTraces()) {
 }
 export function getCurrentCombo() { const ctx = als.getStore(); return ctx?.run?.combo || null; }
 
+/** Record the effective per-member thinking decision on the current attempt (spec 047 FR-009). */
+export function recordComboThinking(decision) {
+  try {
+    const ctx = als.getStore();
+    if (!ctx?.run) return;
+    const a = ctx.run.attempts?.[ctx.i];
+    if (!a) return;
+    a.thinking = {
+      model: decision?.model ?? a.model ?? null,
+      level: decision?.level ?? null,
+      source: decision?.source ?? "inherited",
+    };
+  } catch { /* fail-open */ }
+}
+
 /** Spec 041 US4: traceId of the combo run (request) whose ALS context is active, or null. */
 export function getCurrentTraceId() { const ctx = als.getStore(); return ctx?.run?.traceId || null; }
 

@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { parseComboThinking } from "./comboThinking.js";
 
 function rowToCombo(row) {
   if (!row) return null;
@@ -9,6 +10,7 @@ function rowToCombo(row) {
     name: row.name,
     kind: row.kind,
     models: parseJson(row.models, []),
+    thinking: parseComboThinking(parseJson(row.thinking, null)),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -35,17 +37,19 @@ export async function getComboByName(name) {
 export async function createCombo(data) {
   const db = await getAdapter();
   const now = new Date().toISOString();
+  const thinking = parseComboThinking(data.thinking);
   const combo = {
     id: uuidv4(),
     name: data.name,
     kind: data.kind || null,
     models: data.models || [],
+    thinking,
     createdAt: now,
     updatedAt: now,
   };
   db.run(
-    `INSERT INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.createdAt, combo.updatedAt]
+    `INSERT INTO combos(id, name, kind, models, thinking, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), thinking ? stringifyJson(thinking) : null, combo.createdAt, combo.updatedAt]
   );
   return combo;
 }
@@ -57,9 +61,12 @@ export async function updateCombo(id, data) {
     const row = db.get(`SELECT * FROM combos WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToCombo(row), ...data, updatedAt: new Date().toISOString() };
+    if (Object.prototype.hasOwnProperty.call(data, "thinking")) {
+      merged.thinking = parseComboThinking(data.thinking);
+    }
     db.run(
-      `UPDATE combos SET name = ?, kind = ?, models = ?, updatedAt = ? WHERE id = ?`,
-      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.updatedAt, id]
+      `UPDATE combos SET name = ?, kind = ?, models = ?, thinking = ?, updatedAt = ? WHERE id = ?`,
+      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.thinking ? stringifyJson(merged.thinking) : null, merged.updatedAt, id]
     );
     result = merged;
   });

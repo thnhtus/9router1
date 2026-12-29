@@ -43,7 +43,11 @@ export async function PUT(request, { params }) {
     
     // Capture previous name to invalidate rotation state on rename
     const prev = await getComboById(id);
-    const combo = await updateCombo(id, body);
+    const updates = { ...body };
+    if (Object.prototype.hasOwnProperty.call(body, "thinking")) {
+      updates.thinking = body.thinking ?? null;
+    }
+    const combo = await updateCombo(id, updates);
     
     if (!combo) {
       return NextResponse.json({ error: "Combo not found" }, { status: 404 });

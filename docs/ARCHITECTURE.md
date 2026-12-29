@@ -239,6 +239,14 @@ flowchart TD
 
 Fallback decisions are driven by `open-sse/services/accountFallback.js` using status codes and error-message heuristics.
 
+### Per-member combo thinking config (spec 047)
+
+- `combos.thinking` (nullable `TEXT` JSON column, migration `018-combo-thinking-config.js`) is a map `{ "<memberModel>": <level|null> }` (`null`/`"auto"`/absent = inherit the request-level thinking setting). `combos.models` remains `string[]`.
+- Resolution helpers live in `src/lib/db/repos/comboThinking.js` (`parseComboThinking`, `thinkingMapForModel`). `src/app/api/combos` POST/PUT accepts and returns the `thinking` map; the dashboard combo editor (`src/app/(dashboard)/dashboard/combos/page.js`) renders a per-member picker from `getThinkingLevels(provider, model)`.
+- At dispatch (`open-sse/services/combo.js`, shared wrapper used by `handleComboChat`/fusion/orchestrate/plan-execute), each member gets a cloned body: a specific per-member level sets `reasoning_effort = level` and clears conflicting request-level thinking fields so `captureThinking()`→`applyThinking()` formats it per provider (overrides request-level, even when disabled). `auto`/null inherits request-level. Nested combo seats pass the outer slot level as request-level intent only; inner members keep their own configs.
+- Unsupported members (`getThinkingLevels(provider, model)` null / `reasoning: false`) are stripped of thinking fields and logged at debug (`Member <model> has no thinking support; thinking stripped`) with no 4xx, cooldown or penalty. Each attempt resolves its own member config (failover rotates to the backup member's level).
+- Applied decisions are recorded on combo trace attempts (`open-sse/services/comboTrace.js` `recordComboThinking`). The response-cache key includes the per-member thinking hash (`open-sse/services/responseCache.js` `comboThinkingCacheHash` / `buildKeyEnvelope`); no per-member config uses the `thinking_inherit` marker.
+
 ## OAuth Onboarding and Token Refresh Lifecycle
 
 ```mermaid
@@ -355,6 +363,7 @@ erDiagram
       string id
       string name
       string[] models
+      json thinking
     }
 
     API_KEY {

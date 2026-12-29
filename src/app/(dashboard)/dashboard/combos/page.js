@@ -12,6 +12,8 @@ import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { resolveProviderId, AI_PROVIDERS } from "@/shared/constants/providers";
 import FallbackChainCard from "./FallbackChainCard";
+import { thinkingOptionsForModel, modelLabelWithLevel, reconcileThinkingForModel } from "./comboThinking";
+import { parseModel } from "open-sse/services/model.js";
 
 // Validate combo name: only a-z, A-Z, 0-9, -, _
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
@@ -651,6 +653,7 @@ export default function CombosPage() {
           onClose={() => setShowCreateModal(false)}
           onSave={handleCreate}
           activeProviders={activeProviders}
+          getCaps={getCaps}
         />
       )}
 
@@ -663,6 +666,7 @@ export default function CombosPage() {
           onSave={(data) => handleUpdate(editingCombo.id, data)}
           health={comboHealth[editingCombo.name] || {}}
           activeProviders={activeProviders}
+          getCaps={getCaps}
         />
       )}
 
@@ -771,7 +775,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
               ) : (
                 combo.models.slice(0, 3).map((model, index) => (
                   <code key={index} className="inline-flex items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 font-mono text-xs text-muted-foreground dark:bg-white/5">
-                    <span>{model}</span>
+                    <span>{modelLabelWithLevel(model, combo.thinking?.[model])}</span>
                     {health[model]?.failStreak > 0 && (
                       <span
                         className="rounded bg-red-500/15 px-1 text-[10px] font-medium text-red-600 dark:text-red-400"
@@ -1389,7 +1393,7 @@ function modelEvalMap(models = []) {
   }));
 }
 
-function ModelItem({ id, index, model, info, isFirst, isLast, onEdit, onMoveUp, onMoveDown, onRemove }) {
+function ModelItem({ id, index, model, info, isFirst, isLast, onEdit, onMoveUp, onMoveDown, onRemove, thinking = null, thinkingOptions = null, onThinkingChange }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useSortable({ id });
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -1455,6 +1459,32 @@ function ModelItem({ id, index, model, info, isFirst, isLast, onEdit, onMoveUp, 
         </div>
       )}
 
+      {/* Per-member thinking picker */}
+      {(thinkingOptions) ? (
+        <select
+          data-testid="member-thinking-select"
+          value={thinking || "Auto"}
+          onChange={(e) => onThinkingChange?.(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          className="shrink-0 rounded border border-black/10 bg-white px-1 py-0.5 text-[10px] text-foreground outline-none dark:border-white/10 dark:bg-black/20"
+          title="Thinking level for this member"
+        >
+          {thinkingOptions.map((opt) => (
+            <option key={opt} value={opt}>{opt}</option>
+          ))}
+        </select>
+      ) : (
+        <select
+          data-testid="member-thinking-select"
+          disabled
+          value="—"
+          title="Thinking not supported by this model"
+          className="shrink-0 rounded border border-black/10 bg-white px-1 py-0.5 text-[10px] text-muted-foreground opacity-60 outline-none dark:border-white/10 dark:bg-black/20"
+        >
+          <option value="—">—</option>
+        </select>
+      )}
+
       {info && (
         <span className="hidden shrink-0 items-center gap-1 text-xs text-muted-foreground sm:flex" title="Estimated from llm-stats.com">
           <span className={`rounded px-1 ${TIER_CLS[info.tier] || ""}`}>{info.tier}</span>
@@ -1495,10 +1525,11 @@ function ModelItem({ id, index, model, info, isFirst, isLast, onEdit, onMoveUp, 
   );
 }
 
-function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindFilter = null, health = {} }) {
+function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindFilter = null, health = {}, getCaps = null }) {
   // Initialize state with combo values - key prop on parent handles reset on remount
   const [name, setName] = useState(combo?.name || "");
   const [models, setModels] = useState(combo?.models || []);
+  const [thinking, setThinking] = useState(() => (combo?.thinking && typeof combo.thinking === "object" ? { ...combo.thinking } : {}));
   const [showModelSelect, setShowModelSelect] = useState(false);
   const [saving, setSaving] = useState(false);
   const [nameError, setNameError] = useState("");
@@ -1511,7 +1542,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   );
 
   // Use stable index-based IDs so duplicates and similar names are handled correctly
-  const modelItems = models.map((model, i) => ({ uid: `item-${i}`, model }));
+  const modelItems = models.map((model, i) => ({ uid: `item-${i}`, model, thinking: thinking[model] ?? null }));
 
   const handleDragEnd = (event) => {
     const { active, over } = event;
@@ -1562,6 +1593,15 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
     else setNameError("");
   };
 
+  const setMemberThinking = (modelStr, level) => {
+    setThinking((prev) => {
+      const next = { ...prev };
+      if (!level || level === "Auto" || level === "auto") delete next[modelStr];
+      else next[modelStr] = level;
+      return next;
+    });
+  };
+
   const handleAddModel = (model) => {
     if (!models.includes(model.value)) {
       setModels([...models, model.value]);
@@ -1573,7 +1613,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   };
 
   const handleRemoveModel = (index) => {
-    setModels(models.filter((_, i) => i !== index));
+    const removed = models[index];
+    const nextModels = models.filter((_, i) => i !== index);
+    setModels(nextModels);
+    if (!nextModels.includes(removed)) setMemberThinking(removed, null);
   };
 
   const handleMoveUp = (index) => {
@@ -1593,7 +1636,12 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   const handleSave = async () => {
     if (!validateName(name)) return;
     setSaving(true);
-    await onSave({ name: name.trim(), models });
+    const cleanThinking = {};
+    for (const m of models) {
+      const lv = thinking[m];
+      if (lv && lv !== "Auto" && lv !== "auto") cleanThinking[m] = lv;
+    }
+    await onSave({ name: name.trim(), models, thinking: cleanThinking });
     setSaving(false);
   };
 
@@ -1643,12 +1691,26 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
                       id={uid}
                       index={index}
                       model={model}
+                      thinking={thinking[model] ?? null}
+                      thinkingOptions={thinkingOptionsForModel(model, getCaps)}
+                      onThinkingChange={(level) => setMemberThinking(model, level)}
                       isFirst={index === 0}
                       isLast={index === modelItems.length - 1}
                       onEdit={(newVal) => {
+                        const prevLevel = thinking[model] ?? null;
+                        let parsed = { provider: null, model: newVal };
+                        try { parsed = parseModel(newVal); } catch { /* ignore */ }
+                        const kept = reconcileThinkingForModel(prevLevel, parsed?.provider, parsed?.model);
                         const updated = [...models];
                         updated[index] = newVal;
                         setModels(updated);
+                        setThinking((prev) => {
+                          const next = { ...prev };
+                          if (!updated.includes(model)) delete next[model];
+                          if (kept) next[newVal] = kept;
+                          else delete next[newVal];
+                          return next;
+                        });
                       }}
                       onMoveUp={() => handleMoveUp(index)}
                       onMoveDown={() => handleMoveDown(index)}

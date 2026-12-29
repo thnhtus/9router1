@@ -300,7 +300,33 @@ export function resolveCacheIdentity(credentials) {
   return "anon";
 }
 
-function buildKeyEnvelope({ scope, provider, model, sourceFormat, identity, body, sessionId, ignoreFields, maskPatterns }) {
+export const COMBO_THINKING_META = Symbol.for("9router.comboThinkingMeta");
+
+// Normalized per-member combo thinking hash for cache keys (spec 047 FR-007).
+// Null/empty map (or all inherit) -> "thinking_inherit" marker; otherwise MD5 over
+// entries sorted by member model string.
+export function comboThinkingCacheHash(comboThinking) {
+  try {
+    const map = comboThinking && typeof comboThinking === "object" && !Array.isArray(comboThinking) ? comboThinking : null;
+    if (!map) return "thinking_inherit";
+    const normalized = new Map();
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v !== "string" || v === "auto" || v === "Auto" || v === "") continue;
+      // A thinking suffix embedded in the model id is overridden by the per-member
+      // config (EC-002), so it must not fragment the cache key.
+      const normKey = String(k).replace(/\([^()]+\)\s*$/, "").trim();
+      if (normKey) normalized.set(normKey, v);
+    }
+    const keys = [...normalized.keys()].sort();
+    if (!keys.length) return "thinking_inherit";
+    const entries = keys.map((k) => ({ [k]: normalized.get(k) }));
+    return crypto.createHash("md5").update(JSON.stringify(entries)).digest("hex");
+  } catch {
+    return "thinking_inherit";
+  }
+}
+
+function buildKeyEnvelope({ scope, provider, model, sourceFormat, identity, body, sessionId, ignoreFields, maskPatterns, comboThinking }) {
   const isCrossProvider = scope === "cross-provider" || scope === "global";
   const isGlobal = scope === "global";
   const envelope = {
@@ -312,10 +338,11 @@ function buildKeyEnvelope({ scope, provider, model, sourceFormat, identity, body
     body: normalizeBody(body, ignoreFields, { stripModel: isGlobal, maskPatterns }),
   };
   if (sessionId) envelope.session = String(sessionId);
+  if (comboThinking !== undefined) envelope.thinking = comboThinkingCacheHash(comboThinking);
   return envelope;
 }
 
-export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body, endpoint = "", sessionId = "" }) {
+export function buildResponseCacheKey({ provider, model, sourceFormat, credentials, body, endpoint = "", sessionId = "", comboThinking = undefined }) {
   try {
     const policy = resolveEffectiveCachePolicy({ provider, model, endpoint });
     if (!policy.enabled) return null;
@@ -333,6 +360,7 @@ export function buildResponseCacheKey({ provider, model, sourceFormat, credentia
       sessionId,
       ignoreFields: policy.ignoreFields,
       maskPatterns: policy.maskPatterns,
+      comboThinking,
     });
     const json = safeJson(envelope);
     if (!json) return null;

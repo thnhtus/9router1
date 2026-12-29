@@ -44,6 +44,7 @@ import { resolveSessionId, resolveCacheSessionId } from "../utils/sessionManager
 import {
   buildResponseCacheKey,
   SKIP_RESPONSE_CACHE,
+  COMBO_THINKING_META,
   shouldBypassResponseCache,
   noteCacheBypass,
   getCachedResponseAsync,
@@ -123,7 +124,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInstructionIds, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, contextBudgetEnabled, contextBudgetTokens, contextBudgetKeepToolResults, contextBudgetFoldCap, contextBudgetFoldHistory, contextBudgetHistoryCap, contextBudgetKeepHistory, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, promptInstructionIds, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, contextBudgetEnabled, contextBudgetTokens, contextBudgetKeepToolResults, contextBudgetFoldCap, contextBudgetFoldHistory, contextBudgetHistoryCap, contextBudgetKeepHistory, sourceFormatOverride, providerThinking, providerOverrides, comboThinking }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -532,7 +533,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       log?.debug?.("RESPONSE_CACHE", `bypass reason=${cacheBypass.reason} provider=${provider} model=${model}`);
     }
   }
-  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint, sessionId: resolveCacheSessionId({ headers: clientRawRequest?.headers, body, scope: provider }) });
+  const comboThinkingMeta = body?.[COMBO_THINKING_META];
+  const effectiveComboThinking = comboThinkingMeta ? comboThinkingMeta.thinking : comboThinking;
+  const cacheKey = cacheBypass.bypass ? null : buildResponseCacheKey({ provider, model, sourceFormat, credentials, body: cacheBody, endpoint: cacheEndpoint, sessionId: resolveCacheSessionId({ headers: clientRawRequest?.headers, body, scope: provider }), comboThinking: effectiveComboThinking });
   const cacheTenantId = resolveCacheIdentity(credentials) || "anon";
   const cachePromptText = effectiveCachePolicy.semanticEnabled ? extractPromptText(cacheBody) : "";
   const cacheSystemHash = effectiveCachePolicy.semanticEnabled ? extractSystemHash(cacheBody) : "";

@@ -12,6 +12,7 @@ import { getSettings } from "@/lib/localDb";
 import { selectPromptInstructions } from "@/lib/promptInstructions";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { COMBO_THINKING_META } from "open-sse/services/responseCache.js";
 import { continueOnLength, continueJsonOnLength } from "open-sse/services/lengthContinuation.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
@@ -781,6 +782,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     } catch {}
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
+      comboThinking: body?.[COMBO_THINKING_META]?.thinking,
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
       log,
