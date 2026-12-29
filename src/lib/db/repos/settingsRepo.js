@@ -87,6 +87,8 @@ const DEFAULT_SETTINGS = {
   // Auto-continue a single-model answer cut off by the output limit (length/max_tokens/max_output_tokens).
   // Mirrors combo length continuation, but for direct model requests.
   autoContinueOnLength: true,
+  // Prompt-cache hit-rate warning threshold (ratio 0..1; default 10%).
+  promptCacheHitRateWarnThreshold: 0.10,
   // Mirror real chat requests into the Model agents view (source "chat").
   // Off by default: tracking writes one row per chat request, no extra model tokens.
   modelAgentAutoTrack: false,

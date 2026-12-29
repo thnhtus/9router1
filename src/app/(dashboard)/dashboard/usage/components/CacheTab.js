@@ -54,7 +54,11 @@ function buildRows(stats, dimension) {
     const cachedTokens = item.cachedTokens || 0;
     const cacheCreationTokens = item.cacheCreationTokens || 0;
     const uncachedInput = Math.max(0, promptTokens - cachedTokens - cacheCreationTokens);
-    const hitRate = promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0;
+    const hitRate = item.hitRate?.value !== undefined
+      ? item.hitRate.value * 100
+      : (promptTokens > 0 ? (cachedTokens / promptTokens) * 100 : 0);
+    const hitWarn = item.hitRate?.warn === true;
+    const savings = item.savings;
 
     return {
       key,
@@ -66,8 +70,11 @@ function buildRows(stats, dimension) {
       cacheCreationTokens,
       uncachedInput,
       hitRate,
+      hitWarn,
+      unamortized: savings?.unamortized === true,
+      pricingFallback: savings?.pricingFallback === true,
       cost: item.cost || 0,
-      promptCacheSavings: item.promptCacheSavings || 0,
+      promptCacheSavings: savings?.net ?? item.promptCacheSavings ?? 0,
     };
   });
 }
@@ -80,6 +87,16 @@ export default function CacheTab({ period }) {
   const [sortBy, setSortBy] = useState("cachedTokens");
   const [sortDir, setSortDir] = useState("desc");
   const [chartDim, setChartDim] = useState("model");
+  const [diagnostics, setDiagnostics] = useState({ total: 0, byEvent: {}, byProviderModelReason: {} });
+
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/usage/request-logs?diagnostics=1&period=${encodeURIComponent(period || "today")}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data) => { if (active) setDiagnostics(data || { total: 0, byEvent: {}, byProviderModelReason: {} }); })
+      .catch(() => { if (active) setDiagnostics({ total: 0, byEvent: {}, byProviderModelReason: {} }); });
+    return () => { active = false; };
+  }, [period]);
 
   useEffect(() => {
     let active = true;
@@ -104,7 +121,13 @@ export default function CacheTab({ period }) {
   const totalCached = stats?.totalCachedTokens || 0;
   const totalCacheCreate = stats?.totalCacheCreationTokens || 0;
   const totalUncached = Math.max(0, totalInput - totalCached - totalCacheCreate);
-  const overallHitRate = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
+  const overallHitRate = stats?.hitRate?.value !== undefined
+    ? stats.hitRate.value * 100
+    : (totalInput > 0 ? (totalCached / totalInput) * 100 : 0);
+  const overallWarn = stats?.hitRate?.warn === true;
+  const savings = stats?.savings;
+  const unamortized = savings?.unamortized === true;
+  const pricingFallback = savings?.pricingFallback === true;
   const createRate = totalInput > 0 ? (totalCacheCreate / totalInput) * 100 : 0;
   const uncachedRate = totalInput > 0 ? (totalUncached / totalInput) * 100 : 0;
 
@@ -140,10 +163,10 @@ export default function CacheTab({ period }) {
 
   const summaryCards = [
     { label: "Cache Read Tokens", value: fmt(totalCached), tone: "text-info", note: "Prompt cache hits" },
-    { label: "Cache Hit Rate", value: `${overallHitRate.toFixed(1)}%`, tone: "text-success", note: "Share of total input" },
+    { label: "Cache Hit Rate", value: `${overallHitRate.toFixed(1)}%${overallWarn ? " ⚠" : ""}`, tone: overallWarn ? "text-warning" : "text-success", note: overallWarn ? "Below warning threshold" : "Share of total input" },
     { label: "Cache Write Tokens", value: fmt(totalCacheCreate), tone: "text-warning", note: "cache_creation_input_tokens" },
     { label: "Uncached Input", value: fmt(totalUncached), tone: "text-primary", note: "Billed at full input rate" },
-    { label: "Prompt Cache Saved", value: fmtCost(stats?.totalPromptCacheSavings || 0), tone: "text-success", note: `${fmt(totalInput)} input · ${fmt(stats?.totalRequests || 0)} reqs` },
+    { label: "Prompt Cache Saved", value: fmtCost(savings?.net ?? stats?.totalPromptCacheSavings ?? 0), tone: unamortized ? "text-warning" : "text-success", note: `${unamortized ? "Not yet amortized" : "Net savings"}${pricingFallback ? " · pricing fallback" : ""} · ${fmt(totalInput)} input · ${fmt(stats?.totalRequests || 0)} reqs` },
   ];
 
   return (
@@ -219,6 +242,22 @@ export default function CacheTab({ period }) {
           </Card>
         </div>
       )}
+
+      {/* Cache diagnostics (marker budget overflow etc.) */}
+      <Card title="Cache Diagnostics" subtitle={`Skipped cache-marker reasons in this window (${fmt(diagnostics?.total || 0)} events)`} padding="sm" className="min-w-0">
+        {Object.keys(diagnostics?.byEvent || {}).length === 0 ? (
+          <div className="py-2 text-xs text-muted-foreground">No cache diagnostic events in this window.</div>
+        ) : (
+          <div className="flex flex-wrap gap-3">
+            {Object.entries(diagnostics.byEvent).map(([event, count]) => (
+              <div key={event} className="rounded-md border border-border px-3 py-1.5 text-xs">
+                <span className="font-medium text-foreground">{event}</span>
+                <span className="ml-2 tabular-nums text-muted-foreground">{fmt(count)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
 
       {/* Detailed breakdown table */}
       <Card
@@ -317,12 +356,15 @@ export default function CacheTab({ period }) {
                             style={{ width: `${Math.min(100, Math.max(0, r.hitRate))}%` }}
                           />
                         </span>
-                        <span className="w-11 text-right font-medium">{r.hitRate.toFixed(1)}%</span>
+                        <span className={`w-11 text-right font-medium ${r.hitWarn ? "text-warning" : ""}`}>{r.hitRate.toFixed(1)}%{r.hitWarn ? " ⚠" : ""}</span>
                       </div>
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{fmtCost(r.cost)}</td>
                     <td className="px-3 py-2 text-right font-medium tabular-nums text-success">
                       {r.promptCacheSavings !== 0 ? fmtCost(r.promptCacheSavings) : "—"}
+                      {(r.unamortized || r.pricingFallback) && (
+                        <span className="ml-1 text-[10px] text-warning">{r.unamortized ? "unamortized" : "fallback"}</span>
+                      )}
                     </td>
                   </tr>
                 ))

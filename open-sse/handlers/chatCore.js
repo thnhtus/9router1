@@ -497,6 +497,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     format: finalFormat,
     sessionSeed,
     policy: promptCachePolicy,
+    onDiagnostic: (event) => {
+      try { appendRequestLog({ ...event, status: "CACHE_DIAG" }).catch(() => {}); } catch {}
+    },
   });
 
   const executor = getExecutor(provider);

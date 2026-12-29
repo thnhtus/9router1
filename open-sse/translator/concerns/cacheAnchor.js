@@ -78,8 +78,9 @@ function countMarkers(body, format) {
  * Apply the provider's prompt-cache policy to a request body.
  *
  * @param {object} body   final request body (after translation + token savers)
- * @param {object} ctx    { provider, model, format, sessionSeed, policy }
+ * @param {object} ctx    { provider, model, format, sessionSeed, policy, onDiagnostic }
  *                        policy = { enabled, capability } (see resolvePromptCachePolicy)
+ *                        onDiagnostic(event) is a fire-and-forget sink; errors are swallowed
  * @returns {object} the same body, mutated
  */
 export function applyPromptCachePolicy(body, ctx = {}) {
@@ -109,7 +110,20 @@ export function applyPromptCachePolicy(body, ctx = {}) {
 
     const limit = typeof capability.markerLimit === "number" ? capability.markerLimit : Infinity;
     const clientMarkers = countMarkers(body, format);
-    if (clientMarkers >= limit) return body; // client spent the budget: fill nothing
+    if (clientMarkers >= limit) {
+      // Client spent the budget: fill nothing. Fire a diagnostic (never fails the request).
+      try {
+        ctx.onDiagnostic?.({
+          event: "marker_budget_exhausted",
+          provider: ctx.provider,
+          model: ctx.model,
+          clientMarkerCount: clientMarkers,
+          limit: Number.isFinite(limit) ? limit : null,
+          ts: Date.now(),
+        });
+      } catch {}
+      return body;
+    }
 
     if (marker === "cache-key") {
       if (sessionSeed && !body.prompt_cache_key) body.prompt_cache_key = sessionSeed;

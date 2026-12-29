@@ -11,14 +11,17 @@ export default function OverviewCards({ stats }) {
   const promptTotal = stats.totalPromptTokens || 0;
   const cachedTotal = stats.totalCachedTokens || 0;
   const cacheCreateTotal = stats.totalCacheCreationTokens || 0;
-  const hitRate = promptTotal > 0 ? (cachedTotal / promptTotal) * 100 : 0;
-  const cacheNote = `${hitRate.toFixed(1)}% of input${cacheCreateTotal > 0 ? ` · +${fmt(cacheCreateTotal)} write` : ""}`;
+  const hitRate = stats.hitRate?.value !== undefined ? stats.hitRate.value * 100 : (promptTotal > 0 ? (cachedTotal / promptTotal) * 100 : 0);
+  const warn = stats.hitRate?.warn === true;
+  const savings = stats.savings;
+  const cacheNote = `${hitRate.toFixed(1)}% of input${cacheCreateTotal > 0 ? ` · +${fmt(cacheCreateTotal)} write` : ""}${warn ? " · ⚠ low hit rate" : ""}`;
 
   const items = [
     { label: "Total Requests", value: fmt(stats.totalRequests) },
     { label: "Total Input Tokens", value: fmt(stats.totalPromptTokens), tone: "text-primary" },
-    { label: "Cached Tokens", value: fmt(stats.totalCachedTokens), tone: "text-info", note: cacheNote },
+    { label: "Cached Tokens", value: fmt(stats.totalCachedTokens), tone: warn ? "text-warning" : "text-info", note: cacheNote },
     { label: "Output Tokens", value: fmt(stats.totalCompletionTokens), tone: "text-success" },
+    { label: "Cache Saved", value: `~${fmtCost(savings?.net ?? stats.totalPromptCacheSavings ?? 0)}`, tone: (savings?.unamortized ? "text-warning" : "text-success"), note: savings?.unamortized ? "Not yet amortized" : (savings?.pricingFallback ? "Est. pricing fallback" : "Estimated net savings") },
     { label: "Est. Cost", value: `~${fmtCost(stats.totalCost)}`, tone: "text-warning", note: "Estimated, not actual billing" },
   ];
 

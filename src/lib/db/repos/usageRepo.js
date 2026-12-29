@@ -14,6 +14,35 @@ function maskApiKey(key) {
   return trimmed.slice(0, 8) + "***" + trimmed.slice(-4);
 }
 
+// Pure helpers for prompt-cache accounting (spec 045).
+export function computeCacheSavings({ cachedTokens = 0, cacheCreationTokens = 0, inputRate = 0, cachedRate, writeRate, cost = 0 } = {}) {
+  const cached = Math.max(0, Number(cachedTokens) || 0);
+  const created = Math.max(0, Number(cacheCreationTokens) || 0);
+  const inRate = Math.max(0, Number(inputRate) || 0);
+  const hasCachedRate = cachedRate !== undefined && cachedRate !== null;
+  const hasWriteRate = writeRate !== undefined && writeRate !== null;
+  const cRate = hasCachedRate ? Math.max(0, Number(cachedRate) || 0) : inRate;
+  const wRate = hasWriteRate ? Math.max(0, Number(writeRate) || 0) : inRate;
+  const pricingFallback = (cached > 0 && !hasCachedRate) || (created > 0 && !hasWriteRate);
+  const netRaw = (cached * (inRate - cRate) - created * Math.max(0, wRate - inRate)) / 1_000_000;
+  const net = Number.isFinite(netRaw) ? netRaw : 0;
+  const gross = Number(cost) > 0 ? Number(cost) : 0;
+  const rate = gross > 0 ? Math.max(0, Math.min(1, net / gross)) : 0;
+  const hasActivity = cached > 0 || created > 0;
+  const unamortized = hasActivity ? net <= 0 : false;
+  return { net, rate, unamortized, pricingFallback };
+}
+
+export function computeHitRate({ cachedTokens = 0, cacheCreationTokens = 0, freshInputTokens = 0, threshold = 0.10 } = {}) {
+  const cached = Math.max(0, Number(cachedTokens) || 0);
+  const created = Math.max(0, Number(cacheCreationTokens) || 0);
+  const fresh = Math.max(0, Number(freshInputTokens) || 0);
+  const denom = cached + created + fresh;
+  const value = denom > 0 ? cached / denom : 0;
+  const warn = denom > 0 && value < Number(threshold || 0);
+  return { value, threshold: Number(threshold || 0), warn };
+}
+
 const PENDING_TIMEOUT_MS = 60 * 1000;
 const RING_CAP = 50;
 const CONN_CACHE_TTL_MS = 30 * 1000;
@@ -172,7 +201,7 @@ async function calculateCost(provider, model, tokens) {
 // A successful usage row: status absent, or neither a failure, an error, nor a
 // pending placeholder. Mirrors the predicate used by getConnectionLastSuccessAt /
 // the daily stats queries so every usage aggregate counts the same rows.
-const SUCCESS_ROW_SQL = `(status IS NULL OR (UPPER(status) NOT LIKE '%FAIL%' AND UPPER(status) NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%PENDING%'))`;
+const SUCCESS_ROW_SQL = `(status IS NULL OR (UPPER(status) NOT LIKE '%FAIL%' AND UPPER(status) NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%PENDING%' AND UPPER(status) NOT LIKE '%CACHE_DIAG%'))`;
 
 function usageMetaJson(entry) {
   const meta = { ...(entry.agent ? { agent: entry.agent } : {}) };
@@ -498,7 +527,7 @@ export async function getConnectionLastSuccessAt(connectionId) {
       const res = await pgQuery(
         `SELECT MAX(timestamp) AS ts FROM "usageHistory"
           WHERE "connectionId" = $1
-            AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%'))`,
+            AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%CACHE_DIAG%'))`,
         [connectionId]
       );
       if (res?.rows?.[0]) return res.rows[0].ts || null;
@@ -510,7 +539,7 @@ export async function getConnectionLastSuccessAt(connectionId) {
   const row = db.get(
     `SELECT MAX(timestamp) AS ts FROM usageHistory
       WHERE connectionId = ?
-        AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%'))`,
+        AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%CACHE_DIAG%'))`,
     [connectionId],
   );
   return row?.ts || null;
@@ -817,7 +846,7 @@ export async function getUsageStats(period = "all") {
       cutoff = new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
     }
     const filtered = db.all(
-      `SELECT timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ? AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%'))`,
+      `SELECT timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ? AND (status IS NULL OR (status NOT LIKE '%FAIL%' AND status NOT LIKE '%ERROR%' AND UPPER(status) NOT LIKE '%CACHE_DIAG%'))`,
       [cutoff]
     );
 
@@ -925,7 +954,7 @@ export async function getUsageStats(period = "all") {
     startOfDay.setHours(0, 0, 0, 0);
     const dayCutoff = startOfDay.toISOString();
     const dayRows = db.all(
-      `SELECT status FROM usageHistory WHERE timestamp >= ? AND status NOT LIKE '%PENDING%'`,
+      `SELECT status FROM usageHistory WHERE timestamp >= ? AND status NOT LIKE '%PENDING%' AND UPPER(status) NOT LIKE '%CACHE_DIAG%'`,
       [dayCutoff]
     );
     let done = 0;
@@ -952,6 +981,14 @@ export async function getUsageStats(period = "all") {
 async function attachPromptCacheSavings(stats) {
   try {
     const { getPricingForModel } = await import("./pricingRepo.js");
+    let threshold = 0.10;
+    try {
+      const { getSettings } = await import("./settingsRepo.js");
+      const settings = await getSettings();
+      if (Number.isFinite(Number(settings?.promptCacheHitRateWarnThreshold))) {
+        threshold = Number(settings.promptCacheHitRateWarnThreshold);
+      }
+    } catch {}
     const pricingCache = new Map();
     const getPricing = async (provider, model) => {
       const k = `${provider || ""}|${model || ""}`;
@@ -978,23 +1015,72 @@ async function attachPromptCacheSavings(stats) {
       return Number.isFinite(savings) ? savings : 0;
     };
 
+    const computeRowAccounting = async (row) => {
+      const pricing = await getPricing(row.provider, row.rawModel || row.model || "");
+      const cachedTokens = Number(row.cachedTokens) || 0;
+      const cacheCreationTokens = Number(row.cacheCreationTokens) || 0;
+      const promptTokens = Number(row.promptTokens) || 0;
+      const freshInputTokens = Math.max(0, promptTokens - cachedTokens - cacheCreationTokens);
+      const inputRate = Number(pricing?.input) || 0;
+      const cachedRate = pricing?.cached !== undefined ? Number(pricing.cached) : undefined;
+      const writeRate = pricing?.cache_creation !== undefined ? Number(pricing.cache_creation) : undefined;
+      const savings = computeCacheSavings({
+        cachedTokens, cacheCreationTokens, inputRate, cachedRate, writeRate,
+        cost: Number(row.cost) || 0,
+      });
+      // If no pricing entry exists the savings computation is a fallback estimate too.
+      if (!pricing && (cachedTokens > 0 || cacheCreationTokens > 0)) savings.pricingFallback = true;
+      row.promptCacheSavings = savings.net;
+      row.savings = savings;
+      row.hitRate = computeHitRate({ cachedTokens, cacheCreationTokens, freshInputTokens, threshold });
+      row.cacheWriteTokens = cacheCreationTokens;
+    };
+
     const providerTotals = {};
+    const providerFlags = {};
     for (const m of Object.values(stats.byModel || {})) {
-      const s = await computeSavings(m.provider, m.rawModel, m.cachedTokens, m.cacheCreationTokens);
-      m.promptCacheSavings = s;
+      await computeRowAccounting(m);
       const pKey = m.provider || "unknown";
-      providerTotals[pKey] = (providerTotals[pKey] || 0) + s;
+      providerTotals[pKey] = (providerTotals[pKey] || 0) + (m.promptCacheSavings || 0);
+      providerFlags[pKey] = providerFlags[pKey] || m.savings?.pricingFallback;
     }
 
     for (const [prov, p] of Object.entries(stats.byProvider || {})) {
       p.promptCacheSavings = providerTotals[prov] || 0;
+      await computeRowAccounting(p);
+      p.savings.pricingFallback = Boolean(providerFlags[prov]);
+      p.promptCacheSavings = p.savings.net;
     }
 
     for (const dim of ["byAccount", "byApiKey", "byEndpoint", "byCombo"]) {
       for (const item of Object.values(stats[dim] || {})) {
-        item.promptCacheSavings = await computeSavings(item.provider, item.rawModel, item.cachedTokens, item.cacheCreationTokens);
+        await computeRowAccounting(item);
       }
     }
+
+    // Global scope.
+    const globalFresh = Math.max(0, (stats.totalPromptTokens || 0) - (stats.totalCachedTokens || 0) - (stats.totalCacheCreationTokens || 0));
+    let globalNet = 0;
+    let globalFallback = false;
+    for (const m of Object.values(stats.byModel || {})) {
+      globalNet += m.promptCacheSavings || 0;
+      globalFallback = globalFallback || Boolean(m.savings?.pricingFallback);
+    }
+    stats.savings = {
+      net: Number.isFinite(globalNet) ? globalNet : 0,
+      rate: 0,
+      unamortized: (stats.totalCachedTokens > 0 || stats.totalCacheCreationTokens > 0) ? globalNet <= 0 : false,
+      pricingFallback: globalFallback,
+    };
+    stats.savings.rate = (stats.totalCost > 0 && stats.savings.net > 0)
+      ? Math.max(0, Math.min(1, stats.savings.net / stats.totalCost))
+      : 0;
+    stats.hitRate = computeHitRate({
+      cachedTokens: stats.totalCachedTokens || 0,
+      cacheCreationTokens: stats.totalCacheCreationTokens || 0,
+      freshInputTokens: globalFresh,
+      threshold,
+    });
 
     stats.totalPromptCacheSavings = Object.values(stats.byModel || {}).reduce(
       (sum, m) => sum + (m.promptCacheSavings || 0),
@@ -1002,6 +1088,39 @@ async function attachPromptCacheSavings(stats) {
     );
   } catch {
     stats.totalPromptCacheSavings = 0;
+  }
+}
+
+export async function getCacheDiagnostics(period = "24h") {
+  try {
+    const db = await getAdapter();
+    let cutoff;
+    if (period === "today") {
+      const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
+      cutoff = startOfDay.toISOString();
+    } else if (period === "7d" || period === "30d" || period === "60d") {
+      const days = { "7d": 7, "30d": 30, "60d": 60 }[period] || 7;
+      cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    } else if (period === "all") {
+      cutoff = new Date(0).toISOString();
+    } else {
+      cutoff = new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
+    }
+    const rows = db.all(`SELECT timestamp, provider, model, status, meta FROM usageHistory WHERE timestamp >= ? AND UPPER(status) LIKE '%CACHE_DIAG%' ORDER BY id DESC LIMIT 1000`, [cutoff]);
+    const counts = {};
+    const reasons = {};
+    let total = 0;
+    for (const r of rows) {
+      const meta = parseJson(r.meta, {}) || {};
+      const event = meta.event || "unknown";
+      counts[event] = (counts[event] || 0) + 1;
+      total++;
+      const key = `${r.provider || "-"}|${r.model || "-"}|${event}`;
+      reasons[key] = (reasons[key] || 0) + 1;
+    }
+    return { total, byEvent: counts, byProviderModelReason: reasons };
+  } catch {
+    return { total: 0, byEvent: {}, byProviderModelReason: {} };
   }
 }
 
@@ -1207,8 +1326,9 @@ export async function appendRequestLog(entry = {}) {
     });
     // Persist failed attempts to DB (successes go through saveRequestUsage) so
     // day-session failed counts survive restarts and aren't limited to the ring.
+    const isDiag = /cache_diag/i.test(status) || (e.event && typeof e.event === "string");
     const isFailed = /fail|error/i.test(status);
-    if (isFailed) {
+    if (isFailed || isDiag) {
       const db = await getAdapter();
       db.run(
         `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, traceId)
@@ -1224,7 +1344,7 @@ export async function appendRequestLog(entry = {}) {
           0, 0, 0,
           status,
           "{}",
-          stringifyJson(agent ? { agent } : {}),
+          stringifyJson({ ...(agent ? { agent } : {}), ...(isDiag ? { event: e.event || status, provider: e.provider || null, model: e.model || null, clientMarkerCount: e.clientMarkerCount, limit: e.limit, sessionId: e.sessionId || null, from: e.from || null, to: e.to || null, reason: e.reason || null } : {}) }),
           e.traceId || getCurrentTraceId() || null,
         ]
       );

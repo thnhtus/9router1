@@ -38,7 +38,8 @@ import {
   isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
+import { resolveSessionIdentity, getSessionAffinity, setSessionAffinity } from "open-sse/utils/sessionManager.js";
+import { appendRequestLog } from "@/lib/usageDb.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -669,7 +670,28 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const confusedState = { retries: 0 };
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const preferredConnectionId = sessionId ? getSessionAffinity(provider, sessionId)?.connectionId || null : null;
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, preferredConnectionId });
+
+    // Pin the session to the first chosen target (retain the key on fallback).
+    if (sessionId && credentials?.connectionId) {
+      if (preferredConnectionId && credentials.connectionId !== preferredConnectionId) {
+        try {
+          appendRequestLog({
+            event: "session_affinity_fallback",
+            provider,
+            model,
+            sessionId,
+            from: preferredConnectionId,
+            to: credentials.connectionId,
+            reason: "preferred_target_unavailable",
+            status: "CACHE_DIAG",
+          }).catch(() => {});
+        } catch {}
+      } else if (!preferredConnectionId) {
+        setSessionAffinity(provider, sessionId, credentials.connectionId, model);
+      }
+    }
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {

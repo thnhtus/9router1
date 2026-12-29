@@ -82,6 +82,7 @@ export function clearSessionStore() {
     runtimeSessionStore.clear();
     assistantSessionStore.clear();
     continuationStore.clear();
+    sessionAffinityStore.clear();
 }
 
 // Conversation-stable session store: Key = hash(scope+assistant text), Value = { sessionId, lastUsed }
@@ -155,6 +156,55 @@ function extractClientSessionId(headers, body, scope = "") {
         normalizeSessionId(body?.conversation_id) ||
         (scope === "kiro" ? null : normalizeSessionId(body?.metadata?.user_id));
     return fromBody || null;
+}
+
+const SESSION_AFFINITY_TTL_MS = 30 * 60_000;
+const MAX_SESSION_AFFINITIES = 10_000;
+const sessionAffinityStore = new Map();
+
+let affinitySweepTimer = null;
+function scheduleAffinitySweep() {
+    if (affinitySweepTimer) return;
+    affinitySweepTimer = setTimeout(() => {
+        affinitySweepTimer = null;
+        const now = Date.now();
+        for (const [key, entry] of sessionAffinityStore) {
+            if (now - entry.lastUsedAt > SESSION_AFFINITY_TTL_MS) sessionAffinityStore.delete(key);
+        }
+        if (sessionAffinityStore.size >= MAX_SESSION_AFFINITIES) {
+            for (const [key, entry] of sessionAffinityStore) {
+                if (sessionAffinityStore.size < MAX_SESSION_AFFINITIES) break;
+                if (now - entry.lastUsedAt > SESSION_AFFINITY_TTL_MS) sessionAffinityStore.delete(key);
+            }
+        }
+    }, SESSION_AFFINITY_TTL_MS / 2);
+    affinitySweepTimer?.unref?.();
+}
+
+export function getSessionAffinity(provider, sessionId) {
+    if (!sessionId) return null;
+    const key = `${provider}:${sessionId}`;
+    const entry = sessionAffinityStore.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.lastUsedAt > SESSION_AFFINITY_TTL_MS) {
+        sessionAffinityStore.delete(key);
+        return null;
+    }
+    entry.lastUsedAt = Date.now();
+    return { connectionId: entry.connectionId, model: entry.model };
+}
+
+export function setSessionAffinity(provider, sessionId, connectionId, model) {
+    if (!sessionId || !connectionId) return;
+    const key = `${provider}:${sessionId}`;
+    const now = Date.now();
+    sessionAffinityStore.set(key, { connectionId, model: model || null, lastUsedAt: now });
+    scheduleAffinitySweep();
+}
+
+export function clearSessionAffinity(provider, sessionId) {
+    if (!sessionId) return;
+    sessionAffinityStore.delete(`${provider}:${sessionId}`);
 }
 
 function requestMessages(body) {
