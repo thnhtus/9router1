@@ -66,11 +66,14 @@ export async function POST(request) {
         lastVerifiedAt: null,
       };
 
-      // Upsert
+      // Upsert. addedAt is server-authoritative: a brand-new entry gets now;
+      // an existing entry keeps its original date even if the client sends one.
       const idx = providers.findIndex((p) => p.id === newEntry.id);
       if (idx >= 0) {
-        providers[idx] = { ...providers[idx], ...newEntry };
+        const prevAddedAt = providers[idx].addedAt ?? null;
+        providers[idx] = { ...providers[idx], ...newEntry, addedAt: prevAddedAt };
       } else {
+        newEntry.addedAt = new Date().toISOString();
         providers.unshift(newEntry);
       }
 

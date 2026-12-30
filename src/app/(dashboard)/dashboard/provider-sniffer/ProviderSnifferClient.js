@@ -67,6 +67,7 @@ function compare(a, b, key) {
     if (key === "status") return p.status || "";
     if (key === "free") return p.freeCheck?.freeUsable || "unknown";
     if (key === "models") return modelCount(p);
+    if (key === "addedAt") return p.addedAt ? Date.parse(p.addedAt) : 0;
     if (key === "verified") return p.lastVerifiedAt ? Date.parse(p.lastVerifiedAt) : 0;
     if (key === "source") return (p.discoveredFrom || "").toLowerCase();
     return "";
@@ -77,19 +78,33 @@ function compare(a, b, key) {
   return String(x).localeCompare(String(y));
 }
 
+// POST helper for the orchestrated scan job (toast-driven, no alert spam).
+async function apiPostJson(body) {
+  const res = await fetch("/api/provider-sniffer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  return json;
+}
+
 export default function ProviderSnifferClient() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
   const [freeFilter, setFreeFilter] = useState("any");
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState({ key: "name", dir: 1 });
+  const [sort, setSort] = useState({ key: "addedAt", dir: -1 });
   const [detailId, setDetailId] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [testKey, setTestKey] = useState("");
   const [draftModal, setDraftModal] = useState({ open: false, code: "", filename: "", provider: null });
   const [addModal, setAddModal] = useState(false);
   const [forceBusy, setForceBusy] = useState(false);
+  // Combined Scan → Logos → Check-free job; null = toast hidden, active = running.
+  const [scanJob, setScanJob] = useState(null);
 
   // Form for manual add
   const [newProv, setNewProv] = useState({
@@ -131,10 +146,7 @@ export default function ProviderSnifferClient() {
       });
       const json = await res.json();
       if (res.ok) {
-        if (action === "scan") {
-          alert(`Scanned ${json.scanned} providers from Free-LLM catalog — ${json.added} new candidate(s) added.`);
-          await loadData();
-        } else if (action === "crawlLogos") {
+        if (action === "crawlLogos") {
           alert(`Logos: ${json.fetched} fetched, ${json.skipped} already present, ${json.failed} failed.`);
           await loadData();
         } else if (action === "install") {
@@ -180,6 +192,97 @@ export default function ProviderSnifferClient() {
     await handleAction("add", null, { providerData: newProv });
     setAddModal(false);
     setNewProv({ id: "", name: "", baseUrl: "", validateUrl: "", format: "openai", notice: "", noAuth: false });
+  };
+
+  // One-click Scan Free-LLM: catalog scan → logo crawl → free-tier check. The
+  // free check runs per provider (not the all-in-one batch) so the toast shows
+  // real progress and every verdict is persisted immediately; the batch endpoint
+  // writes once at the end and loses all verdicts on a mid-run timeout/EPIPE.
+  const runScanAll = async () => {
+    if (scanJob?.active) return;
+    setScanJob({
+      active: true, error: null,
+      scanStatus: "running", scanText: "Đang tải catalog free-llm.com…",
+      logosStatus: "pending", logosText: "",
+      freeStatus: "pending", freeText: "",
+      index: 0, total: 0, current: "",
+      checked: 0, skipped: 0, yes: 0, no: 0, unknown: 0,
+    });
+
+    // 1) Catalog scan — adds new candidates + backfills date-added.
+    try {
+      const r = await apiPostJson({ action: "scan" });
+      setScanJob((prev) => ({ ...prev, scanStatus: "done", scanText: `+${r.added ?? 0} mới · ${r.scanned ?? 0} providers trong catalog` }));
+    } catch (e) {
+      setScanJob((prev) => ({ ...prev, scanStatus: "error", scanText: e.message }));
+    }
+
+    // 2) Crawl logos (backend skips files already on disk).
+    setScanJob((prev) => ({ ...prev, logosStatus: "running", logosText: "Đang tải favicon/logo…" }));
+    try {
+      const lr = await apiPostJson({ action: "crawlLogos" });
+      setScanJob((prev) => ({ ...prev, logosStatus: "done", logosText: `${lr.fetched ?? 0} tải mới · ${lr.skipped ?? 0} có sẵn · ${lr.failed ?? 0} lỗi` }));
+    } catch (e) {
+      setScanJob((prev) => ({ ...prev, logosStatus: "error", logosText: e.message }));
+    }
+
+    // Fresh list: scan added rows and preserved freeCheck/addedAt.
+    let list = [];
+    try {
+      const g = await fetch("/api/provider-sniffer");
+      const gj = await g.json();
+      list = gj.providers || [];
+    } catch (e) {
+      setScanJob((prev) => ({ ...prev, active: false, error: e.message, freeStatus: "error", freeText: `Không tải được danh sách provider: ${e.message}` }));
+      await loadData();
+      return;
+    }
+
+    // 3) Check free, sequentially, with per-provider progress + durable writes.
+    const total = list.length;
+    let index = 0, checked = 0, skipped = 0, yes = 0, no = 0, unknown = 0;
+    // Snapshot primitives at call time so functional updates never read a
+    // later-mutated value through the shared closure.
+    const snap = (extra = {}) => {
+      const values = { index, checked, skipped, yes, no, unknown, ...extra };
+      setScanJob((prev) => ({ ...prev, ...values }));
+    };
+    setScanJob((prev) => ({ ...prev, freeStatus: "running", freeText: "", total, index: 0, current: "" }));
+
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      const name = p.name || p.id;
+      index = i + 1;
+
+      // Match checkFreeAll batch semantics: already-confirmed free providers are skipped.
+      if (p.freeCheck?.freeUsable === "yes") {
+        skipped++;
+        snap({ current: name });
+        continue;
+      }
+
+      snap({ current: name, freeStatus: "running" });
+      try {
+        const jr = await apiPostJson({ action: "checkFree", id: p.id });
+        const v = jr?.verdict?.freeUsable;
+        checked++;
+        if (v === "yes") yes++;
+        else if (v === "no") no++;
+        else unknown++;
+      } catch {
+        // One provider failing must not abort the rest of the run.
+        checked++;
+        unknown++;
+      }
+      snap({ current: name });
+    }
+
+    setScanJob((prev) => ({
+      ...prev, active: false, freeStatus: "done", current: "",
+      index, checked, skipped, yes, no, unknown,
+      freeText: `Xong: ${yes} free · ${no} cần billing · ${unknown} chưa rõ · ${skipped} đã free (bỏ qua)`,
+    }));
+    await loadData();
   };
 
   const providers = useMemo(() => data?.providers || [], [data]);
@@ -285,19 +388,19 @@ export default function ProviderSnifferClient() {
           <Button variant="outline" size="sm" onClick={() => loadData()}>
             <span className="material-symbols-outlined text-sm">refresh</span> Refresh
           </Button>
-          <Button variant="outline" size="sm" disabled={busyId === "scan"} onClick={() => handleAction("scan")}>
-            <span className={`material-symbols-outlined text-sm ${busyId === "scan" ? "animate-spin" : ""}`}>
-              {busyId === "scan" ? "sync" : "travel_explore"}
+          <Button variant="outline" size="sm" disabled={busyId === "scan" || scanJob?.active} onClick={runScanAll}>
+            <span className={`material-symbols-outlined text-sm ${busyId === "scan" || scanJob?.active ? "animate-spin" : ""}`}>
+              {busyId === "scan" || scanJob?.active ? "sync" : "travel_explore"}
             </span>{" "}
             Scan Free-LLM
           </Button>
-          <Button variant="outline" size="sm" disabled={busyId === "crawlLogos"} onClick={() => handleAction("crawlLogos")}>
+          <Button variant="outline" size="sm" disabled={busyId === "crawlLogos" || scanJob?.active} onClick={() => handleAction("crawlLogos")}>
             <span className={`material-symbols-outlined text-sm ${busyId === "crawlLogos" ? "animate-spin" : ""}`}>
               {busyId === "crawlLogos" ? "sync" : "image"}
             </span>{" "}
             Crawl Logos
           </Button>
-          <Button variant="outline" size="sm" disabled={busyId === "checkFreeAll"} onClick={() => handleAction("checkFreeAll")}>
+          <Button variant="outline" size="sm" disabled={busyId === "checkFreeAll" || scanJob?.active} onClick={() => handleAction("checkFreeAll")}>
             <span className={`material-symbols-outlined text-sm ${busyId === "checkFreeAll" ? "animate-spin" : ""}`}>
               {busyId === "checkFreeAll" ? "sync" : "savings"}
             </span>{" "}
@@ -402,13 +505,14 @@ export default function ProviderSnifferClient() {
       <div className="relative max-h-[calc(100vh-19rem)] min-h-[22rem] overflow-auto rounded-xl border border-border bg-card">
         <table className="w-full min-w-[64rem] table-fixed text-sm">
           <colgroup>
-            <col className="w-[24%]" />
-            <col className="w-[9%]" />
-            <col className="w-[12%]" />
-            <col className="w-[17%]" />
-            <col className="w-[7%]" />
-            <col className="w-[10%]" />
             <col className="w-[21%]" />
+            <col className="w-[8%]" />
+            <col className="w-[11%]" />
+            <col className="w-[15%]" />
+            <col className="w-[6%]" />
+            <col className="w-[10%]" />
+            <col className="w-[9%]" />
+            <col className="w-[20%]" />
           </colgroup>
           <thead className="sticky top-0 z-10 bg-card">
             <tr className="border-b">
@@ -418,6 +522,7 @@ export default function ProviderSnifferClient() {
                 ["free", "Free check", "text-left"],
                 ["source", "Source", "text-left"],
                 ["models", "Models", "text-right"],
+                ["addedAt", "Added", "text-left"],
                 ["verified", "Verified", "text-left"],
               ].map(([key, label, align]) => (
                 <th key={key} scope="col" className={`px-3 py-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground ${align}`}>
@@ -441,7 +546,7 @@ export default function ProviderSnifferClient() {
           <tbody>
             {filtered.length === 0 && (
               <tr>
-                  <td colSpan={7} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                  <td colSpan={8} className="px-3 py-10 text-center text-sm text-muted-foreground">
                     <div className="flex flex-col items-center gap-2">
                       <span className="material-symbols-outlined text-3xl text-muted-foreground">search_off</span>
                       No providers match this filter.
@@ -494,6 +599,9 @@ export default function ProviderSnifferClient() {
                   </td>
                   <td className="px-3 py-2.5 text-right text-[12px] tabular-nums text-muted-foreground">
                     {modelCount(p) || "—"}
+                  </td>
+                  <td className="px-3 py-2.5 text-[12px] text-muted-foreground tabular-nums" title={fmtTime(p.addedAt)}>
+                    {shortTime(p.addedAt)}
                   </td>
                   <td className="px-3 py-2.5 text-[12px] text-muted-foreground tabular-nums" title={fmtTime(p.lastVerifiedAt)}>
                     {shortTime(p.lastVerifiedAt)}
@@ -637,6 +745,7 @@ export default function ProviderSnifferClient() {
             <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-xs md:grid-cols-4">
               {[
                 ["Source", detail.discoveredFrom || "—"],
+                ["Date added", fmtTime(detail.addedAt)],
                 ["Latency", detail.latencyMs ? `${detail.latencyMs} ms` : "—"],
                 ["Verified at", fmtTime(detail.lastVerifiedAt)],
                 ["Installed at", fmtTime(detail.installedAt)],
@@ -927,6 +1036,131 @@ export default function ProviderSnifferClient() {
           </div>
         </Modal>
       )}
+
+      {scanJob && <ScanJobToast job={scanJob} onClose={() => setScanJob(null)} />}
+    </div>
+  );
+}
+
+// Fixed bottom-right progress card for the combined Scan → Logos → Free-check job.
+// Driven by the flat `scanJob` state; the close button is hidden while `active`.
+function ScanJobToast({ job, onClose }) {
+  const stepIcon = (status) => {
+    if (status === "running") {
+      return <span className="material-symbols-outlined animate-spin text-[16px] leading-5 text-primary">sync</span>;
+    }
+    if (status === "done") {
+      return <span className="material-symbols-outlined text-[16px] leading-5 text-success">check_circle</span>;
+    }
+    if (status === "error") {
+      return <span className="material-symbols-outlined text-[16px] leading-5 text-danger">error</span>;
+    }
+    return <span className="material-symbols-outlined text-[16px] leading-5 text-muted-foreground/40">radio_button_unchecked</span>;
+  };
+
+  const pct = job.total > 0 ? Math.min(100, Math.round((job.index / job.total) * 100)) : 0;
+  const headerWarn = !!job.error || job.freeStatus === "error";
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 right-4 z-[60] w-[23rem] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-4 shadow-xl"
+    >
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+          {job.active ? (
+            <span className="material-symbols-outlined animate-spin text-[18px] text-primary">travel_explore</span>
+          ) : headerWarn ? (
+            <span className="material-symbols-outlined text-[18px] text-warning">warning</span>
+          ) : (
+            <span className="material-symbols-outlined text-[18px] text-success">task_alt</span>
+          )}
+          Scan Free-LLM
+        </div>
+        {!job.active && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Đóng thông báo"
+            className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <span className="material-symbols-outlined text-[18px]">close</span>
+          </button>
+        )}
+      </div>
+
+      <div className="space-y-2.5 text-xs">
+        {/* Step 1 — catalog scan */}
+        <div className="flex items-start gap-2">
+          <span className="mt-0.5 shrink-0">{stepIcon(job.scanStatus)}</span>
+          <div className="min-w-0">
+            <div className="font-medium text-foreground">Scan catalog free-llm.com</div>
+            {job.scanText && (
+              <div className={`truncate ${job.scanStatus === "error" ? "text-danger" : "text-muted-foreground"}`} title={job.scanText}>
+                {job.scanText}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Step 2 — logos */}
+        <div className="flex items-start gap-2">
+          <span className="mt-0.5 shrink-0">{stepIcon(job.logosStatus)}</span>
+          <div className="min-w-0">
+            <div className="font-medium text-foreground">Crawl logos</div>
+            {job.logosText && (
+              <div className={`truncate ${job.logosStatus === "error" ? "text-danger" : "text-muted-foreground"}`} title={job.logosText}>
+                {job.logosText}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Step 3 — free check with real per-provider progress */}
+        <div className="flex items-start gap-2">
+          <span className="mt-0.5 shrink-0">{stepIcon(job.freeStatus)}</span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">Check free all (Jev)</span>
+              {job.total > 0 && (
+                <span className="shrink-0 tabular-nums text-muted-foreground">{job.index}/{job.total}</span>
+              )}
+            </div>
+
+            {job.freeStatus === "pending" && (
+              <div className="mt-0.5 text-muted-foreground/60">Chờ các bước trước…</div>
+            )}
+
+            {job.freeStatus === "running" && (
+              <div className="mt-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div className="h-full rounded-full bg-primary transition-all duration-300" style={{ width: `${pct}%` }} />
+                </div>
+                <div className="mt-1 truncate text-muted-foreground" title={job.current}>
+                  {job.current ? `Đang chấm: ${job.current}` : "Đang bắt đầu…"}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 tabular-nums text-[11px]">
+                  <span className="text-success">✓ {job.yes} free</span>
+                  <span className="text-danger">✗ {job.no} billing</span>
+                  <span className="text-warning">? {job.unknown}</span>
+                  <span className="text-muted-foreground">⏭ {job.skipped} skip</span>
+                </div>
+              </div>
+            )}
+
+            {(job.freeStatus === "done" || job.freeStatus === "error") && job.freeText && (
+              <div className={`mt-0.5 ${job.freeStatus === "error" ? "text-danger" : "text-muted-foreground"}`}>
+                {job.freeText}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {job.error && (
+          <div className="rounded-md border border-border bg-muted/60 p-2 text-danger">{job.error}</div>
+        )}
+      </div>
     </div>
   );
 }

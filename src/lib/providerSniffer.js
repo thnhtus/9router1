@@ -147,6 +147,26 @@ export const READ_SNIFFER_SETTINGS = async () => (await kv.get("settings")) || {
 export const WRITE_SNIFFER_SETTINGS = async (val) => await kv.set("settings", val);
 
 /**
+ * Date a provider was first added to the sniffer (`addedAt`). Rows created before
+ * the field existed have no real discovery timestamp: the only genuine one-time
+ * "this became a kept, installed registry entry" event we stored is installedAt.
+ * Batch free-check stamps (freeCheck.checkedAt) and scan stamps (updatedAt) are
+ * NOT discovery dates — a checkFreeAll/scan run marks hundreds of rows with the
+ * same instant — so they are deliberately never used as the add date.
+ * Mutates `providers` in place; returns the number of rows stamped. Idempotent.
+ */
+export function backfillAddedAt(providers) {
+  let stamped = 0;
+  for (const p of providers || []) {
+    if (!p.addedAt && p.installedAt) {
+      p.addedAt = p.installedAt;
+      stamped++;
+    }
+  }
+  return stamped;
+}
+
+/**
  * Verify a candidate provider by pinging its validateUrl or baseUrl.
  * Accepts optional apiKey for authenticated free-tier endpoints.
  */
@@ -495,6 +515,9 @@ export async function scanFreeLlmCatalog() {
 
   const providers = (await READ_SNIFFER_PROVIDERS()) || [];
   const byId = new Map(providers.map((p) => [p.id, p]));
+  // Legacy rows predate addedAt: stamp the one real install date we have before
+  // refreshing the catalog. Idempotent; only touches rows missing addedAt.
+  backfillAddedAt(providers);
   let added = 0;
 
   for (const src of catalog.providers || []) {
@@ -523,9 +546,12 @@ export async function scanFreeLlmCatalog() {
     };
 
     if (existing) {
-      // Keep local verification state; only refresh descriptive fields.
+      // Keep local verification state and the original addedAt (the refresh
+      // `entry` deliberately omits addedAt, so Object.assign preserves it);
+      // only descriptive fields are overwritten.
       Object.assign(existing, { ...entry, status: existing.status });
     } else {
+      entry.addedAt = new Date().toISOString();
       byId.set(id, entry);
       providers.push(entry);
       added++;
@@ -641,6 +667,11 @@ export async function seedInitialCandidatesIfEmpty() {
       ]
     }
   ];
+
+  // Brand-new install: date the built-in seeds at first run so the Added column
+  // is populated from the start (existing stores are backfilled on next scan).
+  const seededAt = new Date().toISOString();
+  for (const s of initial) if (!s.addedAt) s.addedAt = seededAt;
 
   await WRITE_SNIFFER_PROVIDERS(initial);
   return initial;
