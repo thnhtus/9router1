@@ -2,7 +2,10 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { ACTIVE_RUN_STATUS_SQL, queryRunSummary } from "../helpers/runSummary.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
-import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
+import { supabaseEnabled } from "../supabaseRest.js";
+import { isOffloadEnabled, markBackendError, markBackendSuccess, resolveBackend } from "../storage/resolver.js";
+import { enqueueOutbox, registerOutboxHandler } from "../storage/outbox.js";
+import { supaDelete, supaGet, supaPatch, supaUpsert } from "../storage/remote.js";
 import { WORKFLOW_DEFAULTS, WORKFLOW_RUN_STATUSES, capText, clampInt, normalizeWorkflowConfig } from "../../agentRunner/workflowConfig.js";
 import { isValidCron5, getNextCronRunAt } from "../../agentRunner/workflowScheduler.js";
 
@@ -11,7 +14,8 @@ const RUNS_TABLE = "agentWorkflowRuns";
 const now = () => new Date().toISOString();
 
 function safeParseJson(text, fallback) {
-  if (!text) return fallback;
+  if (text == null) return fallback;
+  if (typeof text === "object") return text;
   try {
     return JSON.parse(text);
   } catch {
@@ -134,37 +138,14 @@ function normalizeWorkflowWrite(data = {}, existing = null) {
   };
 }
 
+// Workflow/automation definitions stay on SQLite (small, transactional).
 export async function listWorkflows() {
-  if (isPostgresEnabled()) {
-    try {
-      const res = await pgQuery(`SELECT * FROM "${WORKFLOWS_TABLE}" ORDER BY "createdAt" DESC`);
-      if (res?.rows) return res.rows.map(rowToWorkflow);
-    } catch { /* fall through */ }
-  }
-  if (supabaseEnabled()) {
-    try {
-      const rows = await supabaseGet(WORKFLOWS_TABLE, `select=*&order=createdAt.desc`);
-      if (Array.isArray(rows)) return rows.map(rowToWorkflow);
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   const rows = db.all(`SELECT * FROM ${WORKFLOWS_TABLE} ORDER BY createdAt DESC`);
   return rows.map(rowToWorkflow);
 }
 
 export async function getWorkflow(id) {
-  if (isPostgresEnabled()) {
-    try {
-      const res = await pgQuery(`SELECT * FROM "${WORKFLOWS_TABLE}" WHERE id = $1`, [id]);
-      if (res?.rows?.[0]) return rowToWorkflow(res.rows[0]);
-    } catch { /* fall through */ }
-  }
-  if (supabaseEnabled()) {
-    try {
-      const rows = await supabaseGet(WORKFLOWS_TABLE, `select=*&id=eq.${encodeURIComponent(id)}`);
-      if (Array.isArray(rows) && rows[0]) return rowToWorkflow(rows[0]);
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   return rowToWorkflow(db.get(`SELECT * FROM ${WORKFLOWS_TABLE} WHERE id = ?`, [id]));
 }
@@ -172,12 +153,6 @@ export async function getWorkflow(id) {
 export async function getWorkflowByNameOrId(nameOrId) {
   const key = String(nameOrId || "").trim();
   if (!key) return null;
-  if (isPostgresEnabled()) {
-    try {
-      const res = await pgQuery(`SELECT * FROM "${WORKFLOWS_TABLE}" WHERE id = $1 OR LOWER(name) = LOWER($2) LIMIT 1`, [key, key]);
-      if (res?.rows?.[0]) return rowToWorkflow(res.rows[0]);
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM ${WORKFLOWS_TABLE} WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1`, [key, key]);
   return rowToWorkflow(row);
@@ -187,32 +162,12 @@ export async function createWorkflow(data) {
   const id = uuidv4();
   const t = now();
   const w = normalizeWorkflowWrite(data, null);
-
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(
-        `INSERT INTO "${WORKFLOWS_TABLE}"(id, name, description, "triggerType", "chatFilter", "autoSelect", "scheduleCron", "scheduleTimezone", enabled, "cooldownSeconds", "maxStepTimeoutMs", "maxRunTimeoutMs", "maxRetries", "concurrencyPolicy", "stepsJson", "lastFiredAt", "lastRunStatus", "nextRunAt", "createdAt", "updatedAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19,$20)`,
-        [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, null, null, w.nextRunAt, t, t],
-      );
-      return getWorkflow(id);
-    } catch { /* fall through */ }
-  }
-
   const db = await getAdapter();
   db.run(
     `INSERT INTO ${WORKFLOWS_TABLE}(id, name, description, triggerType, chatFilter, autoSelect, scheduleCron, scheduleTimezone, enabled, cooldownSeconds, maxStepTimeoutMs, maxRunTimeoutMs, maxRetries, concurrencyPolicy, stepsJson, lastFiredAt, lastRunStatus, nextRunAt, createdAt, updatedAt)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled ? 1 : 0, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, null, null, w.nextRunAt, t, t],
   );
-  if (supabaseEnabled()) {
-    void supabaseInsert("agentWorkflows", [{
-      id, name: w.name, description: w.description, triggerType: w.triggerType, chatFilter: w.chatFilter, autoSelect: w.autoSelect ? 1 : 0,
-      scheduleCron: w.scheduleCron, scheduleTimezone: w.scheduleTimezone, enabled: w.enabled ? 1 : 0, cooldownSeconds: w.cooldownSeconds,
-      maxStepTimeoutMs: w.maxStepTimeoutMs, maxRunTimeoutMs: w.maxRunTimeoutMs, maxRetries: w.maxRetries, concurrencyPolicy: w.concurrencyPolicy,
-      stepsJson: w.stepsJson, lastFiredAt: null, lastRunStatus: null, nextRunAt: w.nextRunAt, createdAt: t, updatedAt: t,
-    }]).catch(() => {});
-  }
   return getWorkflow(id);
 }
 
@@ -220,17 +175,6 @@ export async function updateWorkflow(id, data) {
   const existing = await getWorkflow(id);
   if (!existing) return null;
   const w = normalizeWorkflowWrite(data, existing);
-
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(
-        `UPDATE "${WORKFLOWS_TABLE}" SET name=$2, description=$3, "triggerType"=$4, "chatFilter"=$5, "autoSelect"=$6, "scheduleCron"=$7, "scheduleTimezone"=$8, enabled=$9, "cooldownSeconds"=$10, "maxStepTimeoutMs"=$11, "maxRunTimeoutMs"=$12, "maxRetries"=$13, "concurrencyPolicy"=$14, "stepsJson"=$15::jsonb, "nextRunAt"=$16, "updatedAt"=$17 WHERE id=$1`,
-        [id, w.name, w.description, w.triggerType, w.chatFilter, w.autoSelect ? 1 : 0, w.scheduleCron, w.scheduleTimezone, w.enabled, w.cooldownSeconds, w.maxStepTimeoutMs, w.maxRunTimeoutMs, w.maxRetries, w.concurrencyPolicy, w.stepsJson, w.nextRunAt, now()],
-      );
-      return getWorkflow(id);
-    } catch { /* fall through */ }
-  }
-
   const db = await getAdapter();
   db.run(
     `UPDATE ${WORKFLOWS_TABLE} SET name=?, description=?, triggerType=?, chatFilter=?, autoSelect=?, scheduleCron=?, scheduleTimezone=?, enabled=?, cooldownSeconds=?, maxStepTimeoutMs=?, maxRunTimeoutMs=?, maxRetries=?, concurrencyPolicy=?, stepsJson=?, nextRunAt=?, updatedAt=? WHERE id=?`,
@@ -240,26 +184,11 @@ export async function updateWorkflow(id, data) {
 }
 
 export async function setWorkflowLastFiredAt(id, ts = now()) {
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(`UPDATE "${WORKFLOWS_TABLE}" SET "lastFiredAt"=$2, "updatedAt"=$3 WHERE id=$1`, [id, ts, now()]);
-      return;
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   db.run(`UPDATE ${WORKFLOWS_TABLE} SET lastFiredAt=?, updatedAt=? WHERE id=?`, [ts, now(), id]);
 }
 
 export async function setWorkflowRunMeta(id, patch = {}) {
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(
-        `UPDATE "${WORKFLOWS_TABLE}" SET "lastRunStatus"=COALESCE($2,"lastRunStatus"), "nextRunAt"=$3, "lastFiredAt"=COALESCE($4,"lastFiredAt"), "updatedAt"=$5 WHERE id=$1`,
-        [id, patch.lastRunStatus ?? null, patch.nextRunAt !== undefined ? patch.nextRunAt : null, patch.lastFiredAt ?? null, now()],
-      );
-      return;
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   const existing = await getWorkflow(id);
   if (!existing) return;
@@ -270,12 +199,6 @@ export async function setWorkflowRunMeta(id, patch = {}) {
 }
 
 export async function deleteWorkflow(id) {
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(`DELETE FROM "${WORKFLOWS_TABLE}" WHERE id = $1`, [id]);
-      return;
-    } catch { /* fall through */ }
-  }
   const db = await getAdapter();
   db.run(`DELETE FROM ${WORKFLOWS_TABLE} WHERE id = ?`, [id]);
 }
@@ -283,34 +206,88 @@ export async function deleteWorkflow(id) {
 export async function duplicateWorkflow(id) {
   const existing = await getWorkflow(id);
   if (!existing) return null;
-  const copyName = `${existing.name}-copy`;
-  return createWorkflow({
-    ...existing,
-    name: copyName,
-    enabled: false,
-    lastFiredAt: null,
-    lastRunStatus: null,
-    nextRunAt: null,
-  });
+  return createWorkflow({ ...existing, name: `${existing.name}-copy`, enabled: false, lastFiredAt: null, lastRunStatus: null, nextRunAt: null });
+}
+
+const RUNS_ENTITY = "agentWorkflowRuns";
+const ACTIVE_STATUSES = ["queued", "running"];
+function runsRemoteEnv() { return isOffloadEnabled() && (isPostgresEnabled() || supabaseEnabled()); }
+function runsRemote() { return runsRemoteEnv() && resolveBackend(RUNS_ENTITY) !== "sqlite"; }
+
+async function sendRunRemote(row) {
+  if (isPostgresEnabled()) {
+    try {
+      const res = await pgQuery(
+        `INSERT INTO "${RUNS_TABLE}"(id, "workflowId", "workflowName", "triggerType", "triggerEventId", status, "skipReason", "currentStepIndex", "attemptCount", "inputJson", "stepResultsJson", error, "startedAt", "endedAt", "createdAt")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15)`,
+        [row.id, row.workflowId, row.workflowName, row.triggerType, row.triggerEventId ?? null, row.status, row.skipReason ?? null, row.currentStepIndex ?? 0, row.attemptCount ?? 0, row.inputJson ?? "{}", row.stepResultsJson ?? "[]", row.error ?? null, row.startedAt ?? null, row.endedAt ?? null, row.createdAt],
+      );
+      if (!res) throw new Error("postgres workflow run insert failed");
+      markBackendSuccess(RUNS_ENTITY, "postgres");
+      return;
+    } catch (e) {
+      markBackendError(RUNS_ENTITY, "postgres", e);
+      if (!supabaseEnabled()) throw e;
+    }
+  }
+  if (supabaseEnabled()) {
+    await supaUpsert(RUNS_ENTITY, [{
+      id: row.id, workflowId: row.workflowId, workflowName: row.workflowName, triggerType: row.triggerType,
+      triggerEventId: row.triggerEventId ?? null, status: row.status, skipReason: row.skipReason ?? null,
+      currentStepIndex: row.currentStepIndex ?? 0, attemptCount: row.attemptCount ?? 0,
+      inputJson: safeParseJson(row.inputJson, {}), stepResultsJson: safeParseJson(row.stepResultsJson, []),
+      error: row.error ?? null, startedAt: row.startedAt ?? null, endedAt: row.endedAt ?? null, createdAt: row.createdAt,
+    }], { onConflict: "id", resolution: "merge-duplicates" });
+    return;
+  }
+  throw new Error("no remote backend configured");
+}
+registerOutboxHandler(RUNS_ENTITY, async (payload) => { await sendRunRemote(payload.row); });
+
+function writeRunSqlite(db, row) {
+  db.run(
+    `INSERT INTO ${RUNS_TABLE}(id, workflowId, workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, createdAt)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET workflowId=excluded.workflowId, workflowName=excluded.workflowName, triggerType=excluded.triggerType, triggerEventId=excluded.triggerEventId, status=excluded.status, skipReason=excluded.skipReason, currentStepIndex=excluded.currentStepIndex, attemptCount=excluded.attemptCount, inputJson=excluded.inputJson, stepResultsJson=excluded.stepResultsJson, error=excluded.error, startedAt=excluded.startedAt, endedAt=excluded.endedAt, createdAt=excluded.createdAt`,
+    [row.id, row.workflowId, row.workflowName, row.triggerType, row.triggerEventId ?? null, row.status, row.skipReason ?? null, row.currentStepIndex ?? 0, row.attemptCount ?? 0, row.inputJson ?? "{}", row.stepResultsJson ?? "[]", row.error ?? null, row.startedAt ?? null, row.endedAt ?? null, row.createdAt],
+  );
 }
 
 export async function listWorkflowRuns(limit = 50, filters = {}) {
   const lim = Math.min(Math.max(Number(limit) || 50, 1), 500);
   const where = [];
   const params = [];
-  const pgWhere = [];
-  const pgParams = [];
-  if (filters.workflowId) { where.push("workflowId = ?"); params.push(filters.workflowId); pgWhere.push(`"workflowId" = $${pgParams.length + 1}`); pgParams.push(filters.workflowId); }
-  if (filters.status) { where.push("status = ?"); params.push(filters.status); pgWhere.push(`status = $${pgParams.length + 1}`); pgParams.push(filters.status); }
-  if (filters.triggerType) { where.push("triggerType = ?"); params.push(filters.triggerType); pgWhere.push(`"triggerType" = $${pgParams.length + 1}`); pgParams.push(filters.triggerType); }
+  if (filters.workflowId) { where.push("workflowId = ?"); params.push(filters.workflowId); }
+  if (filters.status) { where.push("status = ?"); params.push(filters.status); }
+  if (filters.triggerType) { where.push("triggerType = ?"); params.push(filters.triggerType); }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const pgWhereSql = pgWhere.length ? `WHERE ${pgWhere.join(" AND ")}` : "";
-
-  if (isPostgresEnabled()) {
+  if (runsRemote()) {
     try {
-      const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" ${pgWhereSql} ORDER BY "createdAt" DESC LIMIT $${pgParams.length + 1}`, [...pgParams, lim]);
-      if (res?.rows) return res.rows.map(rowToWorkflowRun);
-    } catch { /* fall through */ }
+      if (isPostgresEnabled()) {
+        const pgWhere = where.length ? `WHERE ${where.join(" AND ")}` : "";
+        // values are simple identifiers; use parameterized names via pgQuery below when filters set
+        if (!where.length) {
+          const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" ORDER BY "createdAt" DESC LIMIT $1`, [lim]);
+          if (res?.rows?.length) { markBackendSuccess(RUNS_ENTITY, "postgres"); return res.rows.map(rowToWorkflowRun); }
+        } else {
+          const conds = [];
+          const vals = [];
+          if (filters.workflowId) { vals.push(filters.workflowId); conds.push(`"workflowId" = $${vals.length}`); }
+          if (filters.status) { vals.push(filters.status); conds.push(`status = $${vals.length}`); }
+          if (filters.triggerType) { vals.push(filters.triggerType); conds.push(`"triggerType" = $${vals.length}`); }
+          const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" WHERE ${conds.join(" AND ")} ORDER BY "createdAt" DESC LIMIT $${vals.length + 1}`, [...vals, lim]);
+          if (res?.rows?.length) { markBackendSuccess(RUNS_ENTITY, "postgres"); return res.rows.map(rowToWorkflowRun); }
+        }
+      }
+      if (supabaseEnabled()) {
+        const qs = ["select=*", "order=created_at.desc", `limit=${lim}`];
+        if (filters.workflowId) qs.push(`workflow_id=eq.${encodeURIComponent(filters.workflowId)}`);
+        if (filters.status) qs.push(`status=eq.${encodeURIComponent(filters.status)}`);
+        if (filters.triggerType) qs.push(`trigger_type=eq.${encodeURIComponent(filters.triggerType)}`);
+        const rows = await supaGet(RUNS_ENTITY, qs.join("&"));
+        if (Array.isArray(rows) && rows.length) return rows.map(rowToWorkflowRun);
+      }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
   const rows = db.all(`SELECT * FROM ${RUNS_TABLE} ${whereSql} ORDER BY createdAt DESC LIMIT ?`, [...params, lim]);
@@ -318,22 +295,34 @@ export async function listWorkflowRuns(limit = 50, filters = {}) {
 }
 
 export async function getWorkflowRun(id) {
-  if (isPostgresEnabled()) {
+  if (runsRemote()) {
     try {
-      const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" WHERE id = $1`, [id]);
-      if (res?.rows?.[0]) return rowToWorkflowRun(res.rows[0]);
-    } catch { /* fall through */ }
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" WHERE id = $1`, [id]);
+        if (res?.rows?.[0]) return rowToWorkflowRun(res.rows[0]);
+      }
+      if (supabaseEnabled()) {
+        const rows = await supaGet(RUNS_ENTITY, `select=*&id=eq.${encodeURIComponent(id)}&limit=1`);
+        if (rows?.[0]) return rowToWorkflowRun(rows[0]);
+      }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
   return rowToWorkflowRun(db.get(`SELECT * FROM ${RUNS_TABLE} WHERE id = ?`, [id]));
 }
 
 export async function hasActiveWorkflowRun(workflowId) {
-  if (isPostgresEnabled()) {
+  if (runsRemote()) {
     try {
-      const res = await pgQuery(`SELECT id FROM "${RUNS_TABLE}" WHERE "workflowId" = $1 AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`, [workflowId]);
-      return !!(res?.rows?.[0]);
-    } catch { /* fall through */ }
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(`SELECT id FROM "${RUNS_TABLE}" WHERE "workflowId" = $1 AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`, [workflowId]);
+        if (res?.rows) return !!res.rows[0];
+      }
+      if (supabaseEnabled()) {
+        const rows = await supaGet(RUNS_ENTITY, `select=id&workflow_id=eq.${encodeURIComponent(workflowId)}&status=in.(queued,running)&limit=1`);
+        if (Array.isArray(rows)) return rows.length > 0;
+      }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
   const row = db.get(`SELECT id FROM ${RUNS_TABLE} WHERE workflowId = ? AND status IN (${ACTIVE_RUN_STATUS_SQL}) LIMIT 1`, [workflowId]);
@@ -341,11 +330,17 @@ export async function hasActiveWorkflowRun(workflowId) {
 }
 
 export async function countActiveWorkflowRuns() {
-  if (isPostgresEnabled()) {
+  if (runsRemote()) {
     try {
-      const res = await pgQuery(`SELECT COUNT(*)::int AS c FROM "${RUNS_TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL})`);
-      return Number(res?.rows?.[0]?.c || 0);
-    } catch { /* fall through */ }
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(`SELECT COUNT(*)::int AS c FROM "${RUNS_TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL})`);
+        if (res?.rows) return Number(res.rows[0]?.c || 0);
+      }
+      if (supabaseEnabled()) {
+        const rows = await supaGet(RUNS_ENTITY, "select=id&status=in.(queued,running)&limit=1000");
+        if (Array.isArray(rows)) return rows.length;
+      }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
   const row = db.get(`SELECT COUNT(*) as c FROM ${RUNS_TABLE} WHERE status IN (${ACTIVE_RUN_STATUS_SQL})`);
@@ -355,92 +350,111 @@ export async function countActiveWorkflowRuns() {
 export async function createWorkflowRun(data) {
   const id = data.id || `wrun-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const t = now();
-  const triggerType = data.triggerType || "manual";
-  const status = data.status || WORKFLOW_RUN_STATUSES.QUEUED;
-  const currentStepIndex = data.currentStepIndex ?? 0;
-  const inputJson = JSON.stringify(data.input || {});
-  const stepResultsJson = JSON.stringify(data.stepResults || []);
-  const error = data.error || null;
-  const skipReason = data.skipReason || null;
-  const triggerEventId = data.triggerEventId || null;
-  const attemptCount = Number(data.attemptCount ?? 0);
-  const startedAt = data.startedAt || null;
-  const endedAt = data.endedAt || null;
-
-  if (isPostgresEnabled()) {
-    try {
-      await pgQuery(
-        `INSERT INTO "${RUNS_TABLE}"(id, "workflowId", "workflowName", "triggerType", "triggerEventId", status, "skipReason", "currentStepIndex", "attemptCount", "inputJson", "stepResultsJson", error, "startedAt", "endedAt", "createdAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15)`,
-        [id, data.workflowId, data.workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, t],
-      );
-      return getWorkflowRun(id);
-    } catch { /* fall through */ }
+  const row = {
+    id,
+    workflowId: data.workflowId, workflowName: data.workflowName,
+    triggerType: data.triggerType || "manual", triggerEventId: data.triggerEventId || null,
+    status: data.status || WORKFLOW_RUN_STATUSES.QUEUED, skipReason: data.skipReason || null,
+    currentStepIndex: data.currentStepIndex ?? 0, attemptCount: Number(data.attemptCount ?? 0),
+    inputJson: JSON.stringify(data.input || {}), stepResultsJson: JSON.stringify(data.stepResults || []),
+    error: data.error || null, startedAt: data.startedAt || null, endedAt: data.endedAt || null, createdAt: t,
+  };
+  if (runsRemoteEnv()) {
+    const fallback = async (err) => {
+      if (err) markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", err);
+      const db = await getAdapter();
+      writeRunSqlite(db, row);
+      await enqueueOutbox({ entity: RUNS_ENTITY, op: "upsert", rowKey: row.id, payload: { row: { ...row, inputJson: safeParseJson(row.inputJson, {}), stepResultsJson: safeParseJson(row.stepResultsJson, []) } } }).catch(() => {});
+    };
+    if (!runsRemote()) { await fallback(null); return rowToWorkflowRun(row); }
+    try { await sendRunRemote(row); return rowToWorkflowRun(row); } catch (e) { await fallback(e); return rowToWorkflowRun(row); }
   }
-
   const db = await getAdapter();
-  db.run(
-    `INSERT INTO ${RUNS_TABLE}(id, workflowId, workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, createdAt)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, data.workflowId, data.workflowName, triggerType, triggerEventId, status, skipReason, currentStepIndex, attemptCount, inputJson, stepResultsJson, error, startedAt, endedAt, t],
-  );
-  return getWorkflowRun(id);
+  writeRunSqlite(db, row);
+  return rowToWorkflowRun(row);
 }
 
 export async function updateWorkflowRun(id, patch) {
-  if (isPostgresEnabled()) {
-    try {
-      const res = await pgQuery(`SELECT * FROM "${RUNS_TABLE}" WHERE id = $1`, [id]);
-      const existing = res?.rows?.[0];
-      if (existing) {
-        const existingSteps = typeof existing.stepResultsJson === "string" ? existing.stepResultsJson : JSON.stringify(existing.stepResultsJson || []);
-        const merged = {
-          status: patch.status ?? existing.status,
-          triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existing.triggerEventId,
-          skipReason: patch.skipReason !== undefined ? patch.skipReason : existing.skipReason,
-          currentStepIndex: patch.currentStepIndex ?? existing.currentStepIndex,
-          attemptCount: patch.attemptCount ?? existing.attemptCount ?? 0,
-          stepResultsJson: patch.stepResults !== undefined ? JSON.stringify(patch.stepResults) : existingSteps,
-          error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existing.error,
-          startedAt: patch.startedAt !== undefined ? patch.startedAt : existing.startedAt,
-          endedAt: patch.endedAt !== undefined ? patch.endedAt : existing.endedAt,
-        };
-        await pgQuery(
+  const existing = runsRemote() ? await getWorkflowRun(id) : null;
+  if (runsRemoteEnv()) {
+    const existingRow = existing || await getWorkflowRun(id);
+    if (!existingRow) return null;
+    const merged = {
+      status: patch.status ?? existingRow.status,
+      triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existingRow.triggerEventId,
+      skipReason: patch.skipReason !== undefined ? patch.skipReason : existingRow.skipReason,
+      currentStepIndex: patch.currentStepIndex ?? existingRow.currentStepIndex,
+      attemptCount: patch.attemptCount ?? existingRow.attemptCount ?? 0,
+      stepResultsJson: patch.stepResults !== undefined ? patch.stepResults : existingRow.stepResults,
+      error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existingRow.error,
+      startedAt: patch.startedAt !== undefined ? patch.startedAt : existingRow.startedAt,
+      endedAt: patch.endedAt !== undefined ? patch.endedAt : existingRow.endedAt,
+    };
+    const apply = async () => {
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(
           `UPDATE "${RUNS_TABLE}" SET status=$2, "triggerEventId"=$3, "skipReason"=$4, "currentStepIndex"=$5, "attemptCount"=$6, "stepResultsJson"=$7::jsonb, error=$8, "startedAt"=$9, "endedAt"=$10 WHERE id=$1`,
-          [id, merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt],
+          [id, merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, JSON.stringify(merged.stepResultsJson ?? []), merged.error, merged.startedAt, merged.endedAt],
         );
-        return getWorkflowRun(id);
+        if (!res) throw new Error("postgres workflow run update failed");
+        markBackendSuccess(RUNS_ENTITY, "postgres");
+        return;
       }
-    } catch { /* fall through */ }
+      if (supabaseEnabled()) {
+        await supaPatch(RUNS_ENTITY, `id=eq.${encodeURIComponent(id)}`, {
+          status: merged.status, triggerEventId: merged.triggerEventId, skipReason: merged.skipReason,
+          currentStepIndex: merged.currentStepIndex, attemptCount: merged.attemptCount,
+          stepResultsJson: merged.stepResultsJson, error: merged.error, startedAt: merged.startedAt, endedAt: merged.endedAt,
+        });
+        return;
+      }
+      throw new Error("no remote backend configured");
+    };
+    try {
+      if (!runsRemote()) throw new Error("backoff");
+      await apply();
+      return getWorkflowRun(id);
+    } catch (e) {
+      markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e);
+      const db = await getAdapter();
+      const row = { ...existingRow, ...merged, stepResultsJson: JSON.stringify(merged.stepResultsJson ?? []), inputJson: JSON.stringify(existingRow.input || {}), createdAt: existingRow.createdAt };
+      db.run(`UPDATE ${RUNS_TABLE} SET status=?, triggerEventId=?, skipReason=?, currentStepIndex=?, attemptCount=?, stepResultsJson=?, error=?, startedAt=?, endedAt=? WHERE id=?`,
+        [row.status, row.triggerEventId ?? null, row.skipReason ?? null, row.currentStepIndex ?? 0, row.attemptCount ?? 0, row.stepResultsJson, row.error ?? null, row.startedAt ?? null, row.endedAt ?? null, id]);
+      await enqueueOutbox({ entity: RUNS_ENTITY, op: "upsert", rowKey: id, payload: { row: { id, workflowId: existingRow.workflowId, workflowName: existingRow.workflowName, triggerType: existingRow.triggerType, triggerEventId: row.triggerEventId, status: row.status, skipReason: row.skipReason, currentStepIndex: row.currentStepIndex, attemptCount: row.attemptCount, inputJson: safeParseJson(row.inputJson, {}), stepResultsJson: merged.stepResultsJson, error: row.error, startedAt: row.startedAt, endedAt: row.endedAt, createdAt: existingRow.createdAt } } }).catch(() => {});
+      return getWorkflowRun(id);
+    }
   }
-
   const db = await getAdapter();
-  const existing = db.get(`SELECT * FROM ${RUNS_TABLE} WHERE id = ?`, [id]);
-  if (!existing) return null;
+  const existingRow = db.get(`SELECT * FROM ${RUNS_TABLE} WHERE id = ?`, [id]);
+  if (!existingRow) return null;
   const merged = {
-    status: patch.status ?? existing.status,
-    triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existing.triggerEventId,
-    skipReason: patch.skipReason !== undefined ? patch.skipReason : existing.skipReason,
-    currentStepIndex: patch.currentStepIndex ?? existing.currentStepIndex,
-    attemptCount: patch.attemptCount ?? existing.attemptCount ?? 0,
-    stepResultsJson: patch.stepResults !== undefined ? JSON.stringify(patch.stepResults) : existing.stepResultsJson,
-    error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existing.error,
-    startedAt: patch.startedAt !== undefined ? patch.startedAt : existing.startedAt,
-    endedAt: patch.endedAt !== undefined ? patch.endedAt : existing.endedAt,
+    status: patch.status ?? existingRow.status,
+    triggerEventId: patch.triggerEventId !== undefined ? patch.triggerEventId : existingRow.triggerEventId,
+    skipReason: patch.skipReason !== undefined ? patch.skipReason : existingRow.skipReason,
+    currentStepIndex: patch.currentStepIndex ?? existingRow.currentStepIndex,
+    attemptCount: patch.attemptCount ?? existingRow.attemptCount ?? 0,
+    stepResultsJson: patch.stepResults !== undefined ? JSON.stringify(patch.stepResults) : existingRow.stepResultsJson,
+    error: patch.error !== undefined ? (patch.error ? capText(patch.error, WORKFLOW_DEFAULTS.outputCapChars) : patch.error) : existingRow.error,
+    startedAt: patch.startedAt !== undefined ? patch.startedAt : existingRow.startedAt,
+    endedAt: patch.endedAt !== undefined ? patch.endedAt : existingRow.endedAt,
   };
-  db.run(
-    `UPDATE ${RUNS_TABLE} SET status=?, triggerEventId=?, skipReason=?, currentStepIndex=?, attemptCount=?, stepResultsJson=?, error=?, startedAt=?, endedAt=? WHERE id=?`,
-    [merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt, id],
-  );
+  db.run(`UPDATE ${RUNS_TABLE} SET status=?, triggerEventId=?, skipReason=?, currentStepIndex=?, attemptCount=?, stepResultsJson=?, error=?, startedAt=?, endedAt=? WHERE id=?`,
+    [merged.status, merged.triggerEventId, merged.skipReason, merged.currentStepIndex, merged.attemptCount, merged.stepResultsJson, merged.error, merged.startedAt, merged.endedAt, id]);
   return getWorkflowRun(id);
 }
 
 export async function deleteWorkflowRun(id) {
-  if (isPostgresEnabled()) {
+  if (runsRemoteEnv()) {
     try {
-      await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE id = $1`, [id]);
+      if (!runsRemote()) throw new Error("backoff");
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE id = $1`, [id]);
+        if (!res) throw new Error("postgres workflow run delete failed");
+      } else if (supabaseEnabled()) {
+        await supaDelete(RUNS_ENTITY, `id=eq.${encodeURIComponent(id)}`);
+      } else throw new Error("no remote backend");
       return;
-    } catch { /* fall through */ }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
   db.run(`DELETE FROM ${RUNS_TABLE} WHERE id = ?`, [id]);
@@ -448,20 +462,22 @@ export async function deleteWorkflowRun(id) {
 
 export async function markInterruptedWorkflowRuns() {
   const t = now();
-  if (isPostgresEnabled()) {
+  if (runsRemoteEnv()) {
     try {
-      await pgQuery(
-        `UPDATE "${RUNS_TABLE}" SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), "endedAt"=COALESCE("endedAt",$1) WHERE status IN ('queued','running')`,
-        [t],
-      );
-      return;
-    } catch { /* fall through */ }
+      if (!runsRemote()) throw new Error("backoff");
+      if (isPostgresEnabled()) {
+        const res = await pgQuery(`UPDATE "${RUNS_TABLE}" SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), "endedAt"=COALESCE("endedAt",$1) WHERE status IN ('queued','running')`, [t]);
+        if (!res) throw new Error("postgres markInterrupted failed");
+        return;
+      }
+      if (supabaseEnabled()) {
+        await supaPatch(RUNS_ENTITY, "status=in.(queued,running)", { status: "interrupted", error: "Interrupted by server restart", endedAt: t });
+        return;
+      }
+    } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
   const db = await getAdapter();
-  db.run(
-    `UPDATE ${RUNS_TABLE} SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), endedAt=COALESCE(endedAt,?) WHERE status IN ('queued','running')`,
-    [t],
-  );
+  db.run(`UPDATE ${RUNS_TABLE} SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), endedAt=COALESCE(endedAt,?) WHERE status IN ('queued','running')`, [t]);
 }
 
 export async function pruneWorkflowRuns({ maxRuns = WORKFLOW_DEFAULTS.runRetentionMax, maxAgeDays = WORKFLOW_DEFAULTS.runRetentionDays } = {}) {
@@ -471,6 +487,14 @@ export async function pruneWorkflowRuns({ maxRuns = WORKFLOW_DEFAULTS.runRetenti
     try {
       await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE "createdAt" < $1 AND status NOT IN (${ACTIVE_RUN_STATUS_SQL})`, [cutoff]);
       await pgQuery(`DELETE FROM "${RUNS_TABLE}" WHERE id IN (SELECT id FROM "${RUNS_TABLE}" WHERE status NOT IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY "createdAt" DESC OFFSET $1)`, [keep]);
+      return;
+    } catch { /* fall through */ }
+  }
+  if (runsRemote() && supabaseEnabled()) {
+    try {
+      await supaDelete(RUNS_ENTITY, `created_at=lt.${encodeURIComponent(cutoff)}&status=not.in.(queued,running)`);
+      const old = await supaGet(RUNS_ENTITY, `select=id&status=not.in.(queued,running)&order=created_at.desc&offset=${keep}&limit=1000`);
+      for (const r of old || []) await supaDelete(RUNS_ENTITY, `id=eq.${encodeURIComponent(r.id)}`);
       return;
     } catch { /* fall through */ }
   }
@@ -485,17 +509,31 @@ export async function summarizeWorkflowRuns(cutoffIso = null) {
     try {
       const period = cutoffIso ? `"createdAt" >= $1` : "1=1";
       const res = await pgQuery(
-        `SELECT
-           COALESCE(SUM(CASE WHEN ${period} THEN 1 ELSE 0 END), 0) AS total,
-           COALESCE(SUM(CASE WHEN status IN (${ACTIVE_RUN_STATUS_SQL}) THEN 1 ELSE 0 END), 0) AS active,
-           COALESCE(SUM(CASE WHEN ${period} AND status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded,
-           COALESCE(SUM(CASE WHEN ${period} AND status IN ('failed','timeout','error') THEN 1 ELSE 0 END), 0) AS failed
-         FROM "${RUNS_TABLE}"`,
-        cutoffIso ? [cutoffIso] : [],
-      );
+        `SELECT COALESCE(SUM(CASE WHEN ${period} THEN 1 ELSE 0 END),0) AS total,
+                COALESCE(SUM(CASE WHEN status IN (${ACTIVE_RUN_STATUS_SQL}) THEN 1 ELSE 0 END),0) AS active,
+                COALESCE(SUM(CASE WHEN ${period} AND status='succeeded' THEN 1 ELSE 0 END),0) AS succeeded,
+                COALESCE(SUM(CASE WHEN ${period} AND status IN ('failed','timeout','error') THEN 1 ELSE 0 END),0) AS failed
+         FROM "${RUNS_TABLE}"`, cutoffIso ? [cutoffIso] : []);
       if (res?.rows?.[0]) {
         const r = res.rows[0];
         return { total: Number(r.total) || 0, active: Number(r.active) || 0, succeeded: Number(r.succeeded) || 0, failed: Number(r.failed) || 0 };
+      }
+    } catch { /* fall through */ }
+  }
+  if (runsRemote() && supabaseEnabled()) {
+    try {
+      const qs = ["select=status,created_at", "limit=10000"];
+      if (cutoffIso) qs.push(`created_at=gte.${encodeURIComponent(cutoffIso)}`);
+      const rows = await supaGet(RUNS_ENTITY, qs.join("&"));
+      if (Array.isArray(rows) && rows.length) {
+        const out = { total: 0, active: 0, succeeded: 0, failed: 0 };
+        for (const r of rows) {
+          out.total++;
+          if (ACTIVE_STATUSES.includes(r.status)) out.active++;
+          if (r.status === "succeeded") out.succeeded++;
+          if (["failed", "timeout", "error"].includes(r.status)) out.failed++;
+        }
+        return out;
       }
     } catch { /* fall through */ }
   }
@@ -506,14 +544,16 @@ export async function summarizeWorkflowRuns(cutoffIso = null) {
 export async function listActiveWorkflowRuns() {
   if (isPostgresEnabled()) {
     try {
-      const res = await pgQuery(
-        `SELECT id, "workflowName", status, "startedAt", "createdAt" FROM "${RUNS_TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY "createdAt" DESC`,
-      );
+      const res = await pgQuery(`SELECT id, "workflowName", status, "startedAt", "createdAt" FROM "${RUNS_TABLE}" WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY "createdAt" DESC`);
       if (res?.rows) return res.rows;
     } catch { /* fall through */ }
   }
+  if (runsRemote() && supabaseEnabled()) {
+    try {
+      const rows = await supaGet(RUNS_ENTITY, "select=id,workflow_name,status,started_at,created_at&status=in.(queued,running)&order=created_at.desc&limit=500");
+      if (Array.isArray(rows)) return rows.map((r) => ({ id: r.id, workflowName: r.workflowName ?? r.workflow_name, status: r.status, startedAt: r.startedAt ?? r.started_at, createdAt: r.createdAt ?? r.created_at }));
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
-  return db.all(
-    `SELECT id, workflowName, status, startedAt, createdAt FROM ${RUNS_TABLE} WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY createdAt DESC`,
-  ) || [];
+  return db.all(`SELECT id, workflowName, status, startedAt, createdAt FROM ${RUNS_TABLE} WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY createdAt DESC`) || [];
 }

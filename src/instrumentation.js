@@ -12,6 +12,13 @@ export async function register() {
     startModelCatalogSync();
 
     try {
+      const { startStorageWorker } = await import("@/lib/db/storage/worker.js");
+      startStorageWorker();
+    } catch (e) {
+      console.warn("[StorageWorker] Failed to start", e?.message || e);
+    }
+
+    try {
       const { getSettings } = await import("@/lib/localDb");
       const { applyResponseCacheSettings } = await import("open-sse/config/responseCacheConfig.js");
       const { applyActiveResponseCacheStore } = await import("@/lib/cache/selectResponseCacheStore.js");
@@ -44,6 +51,7 @@ export async function register() {
       } catch (e) {
         console.warn('[WorkflowScheduler] Failed to start', e?.message || e);
       }
+
     } catch {}
   }
 }

@@ -1,7 +1,10 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
-import { supabaseEnabled, supabaseInsert, supabaseGet } from "../supabaseRest.js";
+import { supabaseEnabled } from "../supabaseRest.js";
+import { isHeavyOffloadEnabled, isOffloadEnabled, markBackendError, resolveBackend } from "../storage/resolver.js";
+import { enqueueObservability } from "../storage/observabilityQueue.js";
+import { supaDelete, supaGet, supaGetWithCount, supaUpsert } from "../storage/remote.js";
 
 const DEFAULT_MAX_RECORDS = 200;
 const DEFAULT_BATCH_SIZE = 20;
@@ -107,12 +110,13 @@ function buildRecord(item, config) {
 async function writeBatchPg(items, config) {
   for (const item of items) {
     const record = buildRecord(item, config);
-    await pgQuery(
+    const res = await pgQuery(
       `INSERT INTO "requestDetails"(id, timestamp, provider, model, "connectionId", status, data)
        VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7::jsonb)
        ON CONFLICT(id) DO UPDATE SET timestamp=EXCLUDED.timestamp, provider=EXCLUDED.provider, model=EXCLUDED.model, "connectionId"=EXCLUDED."connectionId", status=EXCLUDED.status, data=EXCLUDED.data`,
       [record.id, record.timestamp, record.provider, record.model, record.connectionId, record.status, stringifyJson(record)]
     );
+    if (!res) throw new Error("postgres requestDetails insert failed");
   }
   const cnt = await pgQuery(`SELECT COUNT(*)::int as c FROM "requestDetails"`);
   const c = cnt?.rows?.[0]?.c || 0;
@@ -140,33 +144,73 @@ function writeBatch(db, items, config) {
   });
 }
 
+async function pruneRequestDetailsSupa(maxRecords) {
+  const rows = await supaGet("requestDetails", `select=id&order=timestamp.asc&limit=5000`);
+  if (!Array.isArray(rows) || rows.length <= maxRecords) return;
+  const old = rows.slice(0, rows.length - maxRecords).map((r) => r.id).filter(Boolean);
+  for (let i = 0; i < old.length; i += 100) {
+    const batch = old.slice(i, i + 100).map((id) => encodeURIComponent(id)).join(",");
+    await supaDelete("requestDetails", `id=in.(${batch})`);
+  }
+}
+
+async function writeBatchSupa(items, config) {
+  const records = items.map((item) => buildRecord(item, config));
+  // Large request payloads (avg ~400KB, max ~6MB): send one row per REST request
+  // so a 20-row batch cannot exceed the 15s Supabase request timeout.
+  for (const r of records) {
+    await supaUpsert("requestDetails", [{
+      id: r.id, timestamp: r.timestamp, provider: r.provider, model: r.model,
+      connectionId: r.connectionId, status: r.status, data: r,
+    }], { onConflict: "id", resolution: "merge-duplicates" });
+  }
+  await pruneRequestDetailsSupa(Number(config.maxRecords) || DEFAULT_MAX_RECORDS);
+}
+
+function remoteEnvConfigured() {
+  return isOffloadEnabled() && isHeavyOffloadEnabled("requestDetails") && (isPostgresEnabled() || supabaseEnabled());
+}
+function remoteConfigured() {
+  return remoteEnvConfigured() && resolveBackend("requestDetails") !== "sqlite";
+}
+
+async function sendRemoteBatch(items, config) {
+  if (resolveBackend("requestDetails") === "sqlite") throw new Error("remote backend in configuration backoff");
+  if (isPostgresEnabled()) {
+    try {
+      await writeBatchPg(items, config);
+      await import("../storage/resolver.js").then((m) => m.markBackendSuccess("requestDetails", "postgres")).catch(() => {});
+      return;
+    } catch (e) {
+      markBackendError("requestDetails", "postgres", e);
+      if (!supabaseEnabled()) throw e;
+    }
+  }
+  if (supabaseEnabled()) {
+    await writeBatchSupa(items, config);
+    return;
+  }
+  throw new Error("no remote backend configured");
+}
+
 async function flushToDatabase() {
   if (isFlushing) return;
   if (writeBuffer.length === 0) return;
   isFlushing = true;
   try {
-    // Drain entire buffer (loop in case more pushed during await)
     while (writeBuffer.length > 0) {
       const items = writeBuffer.splice(0, writeBuffer.length);
       const config = await getObservabilityConfig();
-      if (isPostgresEnabled()) {
+      if (remoteEnvConfigured()) {
         try {
-          await writeBatchPg(items, config);
-          continue;
+          await sendRemoteBatch(items, config);
         } catch (e) {
-          console.error("[requestDetailsRepo] PG batch write failed, fallback sqlite:", e?.message || e);
+          console.error("[requestDetailsRepo] remote batch write failed, queued:", e?.message || e);
+          enqueueObservability("requestDetails", { items, config: { maxRecords: config.maxRecords, maxJsonSize: config.maxJsonSize } }, async (payload) => {
+            await sendRemoteBatch(payload.items, payload.config);
+          });
         }
-      }
-      if (supabaseEnabled()) {
-        try {
-          await supabaseInsert("requestDetails", items.map((d) => ({
-            id: d.id, timestamp: d.timestamp, provider: d.provider, model: d.model,
-            connectionId: d.connectionId, status: d.status, data: d.data,
-          })), { onConflict: "id", resolution: "merge-duplicates" });
-          continue;
-        } catch (e) {
-          console.error("[requestDetailsRepo] Supabase batch write failed, fallback sqlite:", e?.message || e);
-        }
+        continue;
       }
       const db = await getAdapter();
       writeBatch(db, items, config);
@@ -175,6 +219,74 @@ async function flushToDatabase() {
     console.error("[requestDetailsRepo] Batch write failed:", e);
   } finally {
     isFlushing = false;
+  }
+}
+
+
+
+function rowData(row) { return row?.data && typeof row.data === "object" ? row.data : parseJson(row?.data, {}); }
+
+async function remoteRequestDetails(filter) {
+  if (!remoteConfigured()) return null;
+  try {
+    // Lightweight metadata from both stores, then hydrate only the requested page.
+    const qs = ["select=id,timestamp,provider,model,connection_id,status", "order=timestamp.desc"];
+    if (filter.provider) qs.push(`provider=eq.${encodeURIComponent(filter.provider)}`);
+    if (filter.model) qs.push(`model=eq.${encodeURIComponent(filter.model)}`);
+    if (filter.connectionId) qs.push(`connection_id=eq.${encodeURIComponent(filter.connectionId)}`);
+    if (filter.status) qs.push(`status=eq.${encodeURIComponent(filter.status)}`);
+    if (filter.startDate) qs.push(`timestamp=gte.${encodeURIComponent(new Date(filter.startDate).toISOString())}`);
+    if (filter.endDate) qs.push(`timestamp=lte.${encodeURIComponent(new Date(filter.endDate).toISOString())}`);
+    const remoteLight = await supaGetAll("requestDetails", qs.join("&"), { pageSize: 1000, maxRows: 100000 });
+    const byId = new Map();
+    for (const r of remoteLight) byId.set(r.id, { id: r.id, timestamp: r.timestamp, provider: r.provider, model: r.model });
+    const db = await getAdapter();
+    const conds = []; const params = [];
+    if (filter.provider) { conds.push("provider = ?"); params.push(filter.provider); }
+    if (filter.model) { conds.push("model = ?"); params.push(filter.model); }
+    if (filter.connectionId) { conds.push("connectionId = ?"); params.push(filter.connectionId); }
+    if (filter.status) { conds.push("status = ?"); params.push(filter.status); }
+    if (filter.startDate) { conds.push("timestamp >= ?"); params.push(new Date(filter.startDate).toISOString()); }
+    if (filter.endDate) { conds.push("timestamp <= ?"); params.push(new Date(filter.endDate).toISOString()); }
+    const legacy = db.all(`SELECT id, timestamp, provider, model FROM requestDetails ${conds.length ? `WHERE ${conds.join(" AND ")}` : ""} ORDER BY timestamp DESC`, params);
+    for (const r of legacy) if (!byId.has(r.id)) byId.set(r.id, { id: r.id, timestamp: r.timestamp, provider: r.provider, model: r.model });
+    const all = [...byId.values()].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+    const total = all.length;
+    if (!total) return null;
+    const page = filter.page || 1;
+    const pageSize = filter.pageSize || 50;
+    const offset = (page - 1) * pageSize;
+    const pageIds = all.slice(offset, offset + pageSize).map((r) => r.id);
+    if (!pageIds.length) return { details: [], pagination: { page, pageSize, totalItems: total, totalPages: Math.ceil(total / pageSize), hasNext: false, hasPrev: page > 1 } };
+    const idList = pageIds.map((id) => encodeURIComponent(id)).join(",");
+    const detailMap = new Map();
+    let remoteRows = [];
+    try { remoteRows = await supaGet("requestDetails", `select=*&id=in.(${idList})&limit=${pageIds.length}`); } catch { remoteRows = []; }
+    for (const r of remoteRows || []) detailMap.set(r.id, rowData(r));
+    const legacyFull = db.all(`SELECT id, data FROM requestDetails WHERE id IN (${pageIds.map(() => "?").join(",")})`, pageIds);
+    for (const r of legacyFull) if (!detailMap.has(r.id) && r.data != null) detailMap.set(r.id, parseJson(r.data, {}));
+    const details = pageIds.map((id) => detailMap.get(id)).filter(Boolean);
+    const totalPages = Math.ceil(total / pageSize);
+    return { details, pagination: { page, pageSize, totalItems: total, totalPages, hasNext: page < totalPages, hasPrev: page > 1 } };
+  } catch (e) {
+    console.warn("[requestDetailsRepo] remote read failed, trying legacy SQLite:", e?.message || e);
+    return null;
+  }
+}
+
+async function remoteRecentHarnessRows(limit) {
+  if (!remoteConfigured()) return null;
+  try {
+    const rows = await supaGet("requestDetails", `select=*&provider=like.harness%3A*&order=timestamp.desc&limit=${limit}`);
+    const remote = Array.isArray(rows) ? rows.map(rowData) : [];
+    const db = await getAdapter();
+    const legacy = db.all(`SELECT data FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp DESC LIMIT ?`, [limit]).map((r) => parseJson(r.data, null));
+    const byId = new Map();
+    for (const r of [...legacy, ...remote]) if (r) byId.set(r.id || `${r.sessionId}|${r.timestamp}|${r.model}`, r);
+    return [...byId.values()].sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp))).slice(0, limit);
+  } catch (e) {
+    console.warn("[requestDetailsRepo] remote harness read failed:", e?.message || e);
+    return null;
   }
 }
 
@@ -209,6 +321,8 @@ export async function saveRequestDetail(detail) {
 }
 
 export async function getRequestDetails(filter = {}) {
+  const remote = await remoteRequestDetails(filter);
+  if (remote) return remote;
   const db = await getAdapter();
   const conds = [];
   const params = [];
@@ -244,11 +358,15 @@ export async function getRequestDetails(filter = {}) {
 // Harness turns are stored as rows with provider='harness:<name>'. Aggregate them so the
 // dashboard can show what harnesses captured and offer manual Jev evaluation.
 export async function listHarnessSessions({ limit = 50 } = {}) {
-  const db = await getAdapter();
-  const rows = db.all(`SELECT data FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp DESC LIMIT ?`, [Math.max(1, Math.min(500, limit))]);
+  const lim = Math.max(1, Math.min(500, limit));
+  let details = await remoteRecentHarnessRows(lim);
+  if (!details) {
+    const db = await getAdapter();
+    const rows = db.all(`SELECT data FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp DESC LIMIT ?`, [lim]);
+    details = rows.map((r) => parseJson(r.data, null));
+  }
   const bySession = new Map();
-  for (const r of rows) {
-    const d = parseJson(r.data, null);
+  for (const d of details) {
     if (!d?.sessionId) continue;
     let s = bySession.get(d.sessionId);
     if (!s) {
@@ -266,22 +384,38 @@ export async function listHarnessSessions({ limit = 50 } = {}) {
 }
 
 export async function getHarnessSessionDetail(sessionId, { limit = 50 } = {}) {
-  const db = await getAdapter();
-  // Filter in SQL-agnostic JS: the adapter may be sql.js, better-sqlite3, node:sqlite or D1.
-  const rows = db.all(`SELECT data FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp DESC LIMIT ?`, [Math.max(1, Math.min(500, limit))]);
-  return rows
-    .map((r) => parseJson(r.data, null))
+  const lim = Math.max(1, Math.min(500, limit));
+  let details = await remoteRecentHarnessRows(lim);
+  if (!details) {
+    const db = await getAdapter();
+    const rows = db.all(`SELECT data FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp DESC LIMIT ?`, [lim]);
+    details = rows.map((r) => parseJson(r.data, null));
+  }
+  return details
     .filter((d) => d && d.sessionId === sessionId)
     .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
 }
 
 export async function getDistinctProviders() {
+  const providers = new Set();
+  if (remoteConfigured()) {
+    try {
+      const rows = await supaGet("requestDetails", "select=provider&provider=not.is.null&order=provider.asc&limit=5000");
+      for (const r of rows || []) if (r.provider) providers.add(r.provider);
+    } catch { /* fall through to SQLite */ }
+  }
   const db = await getAdapter();
-  const rows = db.all(`SELECT DISTINCT provider FROM requestDetails WHERE provider IS NOT NULL ORDER BY provider ASC`);
-  return rows.map((r) => r.provider);
+  for (const r of db.all(`SELECT DISTINCT provider FROM requestDetails WHERE provider IS NOT NULL ORDER BY provider ASC`)) providers.add(r.provider);
+  return [...providers].sort();
 }
 
 export async function getRequestDetailById(id) {
+  if (remoteConfigured()) {
+    try {
+      const rows = await supaGet("requestDetails", `select=*&id=eq.${encodeURIComponent(id)}&limit=1`);
+      if (Array.isArray(rows) && rows[0]) return rowData(rows[0]);
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const row = db.get(`SELECT data FROM requestDetails WHERE id = ?`, [id]);
   return row ? parseJson(row.data, null) : null;

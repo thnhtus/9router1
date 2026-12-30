@@ -13,7 +13,11 @@
 
 import { getAdapter } from "../driver.js";
 import { isPostgresEnabled, pgQuery } from "../postgres.js";
-import { supabaseEnabled, supabaseGet, supabaseRpc } from "../supabaseRest.js";
+import { supabaseEnabled, supabaseGet } from "../supabaseRest.js";
+import { isBackendBackedOff, markBackendError, markBackendSuccess } from "../storage/resolver.js";
+import { enqueueOutbox, registerOutboxHandler } from "../storage/outbox.js";
+import { counterRemoteAvailable, counterRemoteEnv } from "../storage/hourlyCounter.js";
+import { supaRpc } from "../storage/remote.js";
 
 export const SOURCE_HUB = "hub";
 export const SOURCE_PROXY = "proxy";
@@ -34,48 +38,71 @@ function logFailure(where, err) {
  * @param {Map<string, number>} calls keyed `"server\ntool"` → count
  * @param {{ source?: "hub" | "proxy" }} opts
  */
+const ENTITY = "mcpCallHourly";
+async function sendRemoteInc(row) {
+  if (isPostgresEnabled() && !isBackendBackedOff(ENTITY, "postgres")) {
+    try {
+      const res = await pgQuery(
+        `INSERT INTO "mcpCallHourly"(hour, server, tool, source, calls) VALUES($1,$2,$3,$4,$5)
+         ON CONFLICT(hour, server, tool, source) DO UPDATE SET calls = "mcpCallHourly".calls + EXCLUDED.calls`,
+        [row.hour, row.server, row.tool, row.source, row.calls],
+      );
+      if (!res) throw new Error("postgres mcpCallHourly write failed");
+      markBackendSuccess(ENTITY, "postgres");
+      return;
+    } catch (err) {
+      markBackendError(ENTITY, "postgres", err);
+      if (!supabaseEnabled()) throw err;
+    }
+  }
+  if (supabaseEnabled()) {
+    await supaRpc(ENTITY, "mcp_call_hourly_inc", {
+      p_hour: row.hour, p_server: row.server, p_tool: row.tool, p_source: row.source, p_calls: row.calls,
+    });
+    return;
+  }
+  throw new Error("no remote backend configured");
+}
+registerOutboxHandler(ENTITY, async (payload) => { await sendRemoteInc(payload); });
+
+function writeSqliteInc(rows) {
+  return getAdapter().then((a) => {
+    a.transaction(() => {
+      for (const r of rows) {
+        a.run(
+          `INSERT INTO mcpCallHourly(hour, server, tool, source, calls) VALUES(?,?,?,?,?)
+           ON CONFLICT(hour, server, tool, source) DO UPDATE SET calls = calls + excluded.calls`,
+          [r.hour, r.server, r.tool, r.source, r.calls],
+        );
+      }
+    });
+  }).catch((err) => logFailure("sqlite", err));
+}
+
 export function bumpMcpCalls(calls, { source = SOURCE_HUB } = {}) {
   if (!calls?.size) return;
   const hour = hourOf();
   const rows = [...calls.entries()].map(([k, n]) => {
     const [server, tool = ""] = k.split("\n");
-    return [hour, server, tool, source, n];
+    return { hour, server, tool, source, calls: Number(n) || 0 };
   });
-  if (isPostgresEnabled()) {
+  if (counterRemoteEnv()) {
+    const fallback = async (err) => {
+      if (err) markBackendError(ENTITY, isPostgresEnabled() ? "postgres" : "supabase", err);
+      await writeSqliteInc(rows);
+      await Promise.all(rows.map((payload) => enqueueOutbox({
+        entity: ENTITY, op: "inc",
+        rowKey: `${hour}|${payload.server}|${payload.tool}|${payload.source}|${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        payload,
+      }).catch(() => {})));
+    };
+    if (!counterRemoteAvailable(ENTITY)) { fallback(null); return; }
     (async () => {
-      for (const [h, server, tool, src, n] of rows) {
-        await pgQuery(
-          `INSERT INTO "mcpCallHourly"(hour, server, tool, source, calls) VALUES($1,$2,$3,$4,$5)
-           ON CONFLICT(hour, server, tool, source) DO UPDATE SET calls = "mcpCallHourly".calls + EXCLUDED.calls`,
-          [h, server, tool, src, n],
-        );
-      }
-    })().catch((err) => logFailure("postgres", err));
+      for (const row of rows) await sendRemoteInc(row);
+    })().catch((err) => fallback(err));
     return;
   }
-  if (supabaseEnabled()) {
-    // Atomic increment via the mcp_call_hourly_inc RPC (see scripts/supabase/mcp-call-hourly.sql):
-    // REST upsert would overwrite `calls` with the incoming count instead of adding.
-    (async () => {
-      for (const [h, server, tool, src, n] of rows) {
-        await supabaseRpc("mcp_call_hourly_inc", {
-          p_hour: h, p_server: server, p_tool: tool, p_source: src, p_calls: n,
-        });
-      }
-    })().catch((err) => logFailure("supabase", err));
-    return;
-  }
-  getAdapter().then((a) => {
-    a.transaction(() => {
-      for (const [h, server, tool, src, n] of rows) {
-        a.run(
-          `INSERT INTO mcpCallHourly(hour, server, tool, source, calls) VALUES(?,?,?,?,?)
-           ON CONFLICT(hour, server, tool, source) DO UPDATE SET calls = calls + excluded.calls`,
-          [h, server, tool, src, n],
-        );
-      }
-    });
-  }).catch((err) => logFailure("sqlite", err));
+  writeSqliteInc(rows);
 }
 
 /**

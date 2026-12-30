@@ -207,6 +207,20 @@ const DDL = [
   )`,
   // Additive for deployments whose usageHistory predates the traceId column (spec 041 US4).
   `ALTER TABLE "usageHistory" ADD COLUMN IF NOT EXISTS traceId TEXT`,
+  `ALTER TABLE "usageHistory" ADD COLUMN IF NOT EXISTS dedupe_key TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_uh_dedupe ON "usageHistory"(dedupe_key) WHERE dedupe_key IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS "agentWorkflowTriggerEvents" (
+    id TEXT PRIMARY KEY, "workflowId" TEXT, "workflowName" TEXT,
+    "triggerType" TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+    "runId" TEXT, "inputSummary" TEXT, "metaJson" JSONB NOT NULL DEFAULT '{}'::jsonb,
+    "createdAt" TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_pg_awte_created ON "agentWorkflowTriggerEvents"("createdAt" DESC)`,
+  `ALTER TABLE "agentWorkflowRuns" ADD COLUMN IF NOT EXISTS "triggerEventId" TEXT`,
+  `ALTER TABLE "agentWorkflowRuns" ADD COLUMN IF NOT EXISTS "skipReason" TEXT`,
+  `ALTER TABLE "agentWorkflowRuns" ADD COLUMN IF NOT EXISTS "attemptCount" INTEGER NOT NULL DEFAULT 0`,
+  `CREATE INDEX IF NOT EXISTS idx_pg_ar_created ON "agentRuns"("createdAt" DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_pg_mar_created ON "modelAgentRuns"("createdAt" DESC)`,
 ];
 
 export async function initPostgres() {
@@ -263,6 +277,31 @@ export async function pgQuery(text, params = []) {
     globalState.healthy = false;
     globalState.error = err?.message || String(err);
     return null;
+  }
+}
+
+// Run a function with a checked-out Postgres client inside BEGIN/COMMIT.
+// Fail-open: returns null when the data plane is disabled/unavailable or the
+// transaction fails (after rollback), so callers can fall back to SQLite.
+export async function pgTransaction(fn) {
+  if (!isPostgresEnabled()) return null;
+  let client = null;
+  try {
+    const pool = await getPgPool();
+    if (!pool) return null;
+    if (!globalState.initialized) await initPostgres();
+    if (!globalState.healthy) return null;
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try { if (client) await client.query("ROLLBACK"); } catch {}
+    globalState.error = err?.message || String(err);
+    return null;
+  } finally {
+    try { client?.release(); } catch {}
   }
 }
 

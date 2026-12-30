@@ -4,6 +4,36 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
+// Standalone server.js does not call Next's loadEnvConfig, so env vars kept
+// only in repo .env/.env.local (e.g. JEV_SUPABASE_URL) vanish when launched
+// from `npm run start:standalone`. Load them here without overriding vars
+// already present in the real process environment.
+function loadDotEnvFiles() {
+  const initialKeys = new Set(Object.keys(process.env));
+  const dirs = [...new Set([
+    process.cwd(),
+    __dirname,
+    path.resolve(__dirname, "../.."),
+  ])].filter((dir) => fs.existsSync(dir));
+  const files = [".env", ".env.production", ".env.local", ".env.production.local"];
+  for (const name of files) {
+    for (const dir of dirs) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) continue;
+      for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+        if (!m || initialKeys.has(m[1])) continue;
+        let value = m[2].trim();
+        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+          value = value.slice(1, -1);
+        }
+        process.env[m[1]] = value;
+      }
+    }
+  }
+}
+loadDotEnvFiles();
+
 const origCreate = http.createServer.bind(http);
 
 // Per-process secret proving x-9r-real-ip was stamped below rather than sent by the client.

@@ -30,7 +30,7 @@ export function headers(extra = {}) {
   };
 }
 
-const TIMEOUT_MS = 15000;
+const TIMEOUT_MS = Math.max(5000, Number(process.env.SUPABASE_REST_TIMEOUT_MS || 30000));
 
 async function doFetch(path, init = {}) {
   const url = `${baseUrl()}${path}`;
@@ -101,5 +101,20 @@ export async function supabaseDelete(table, filter) {
   return true;
 }
 
-const supabaseRest = { supabaseEnabled, baseUrl, headers, supabaseGet, supabaseInsert, supabaseRpc, supabasePatch, supabaseDelete };
+// HEAD exact row count by filter (0 response body bytes)
+export async function supabaseCount(table, filter = "") {
+  if (!supabaseEnabled()) return null;
+  const qs = filter ? `?${filter}` : "";
+  const res = await doFetch(`/rest/v1/${table}${qs}`, {
+    method: "HEAD",
+    headers: { Prefer: "count=exact" },
+  });
+  if (!res.ok) throw new Error(`Supabase COUNT ${table}: HTTP ${res.status}`);
+  const range = String(res.headers.get("content-range") || "");
+  const totalPart = range.split("/").pop();
+  const n = Number(totalPart);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+const supabaseRest = { supabaseEnabled, baseUrl, headers, supabaseGet, supabaseCount, supabaseInsert, supabaseRpc, supabasePatch, supabaseDelete };
 export default supabaseRest;

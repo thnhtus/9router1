@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 18;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -673,7 +673,7 @@ export const TABLES = {
   },
   comboTraces: {
     columns: {
-      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      id: "TEXT PRIMARY KEY",
       combo: "TEXT NOT NULL",
       strategy: "TEXT NOT NULL",
       status: "TEXT NOT NULL",
@@ -685,6 +685,45 @@ export const TABLES = {
       levelSource: "TEXT",
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_ct_started ON comboTraces(startedAt DESC)"],
+  },
+  storage_outbox: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      entity: "TEXT NOT NULL",
+      op: "TEXT NOT NULL",
+      row_key: "TEXT NOT NULL DEFAULT ''",
+      payload: "TEXT NOT NULL",
+      attempts: "INTEGER NOT NULL DEFAULT 0",
+      next_retry_at: "TEXT NOT NULL",
+      last_error: "TEXT",
+      created_at: "TEXT NOT NULL",
+      updated_at: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_outbox_key ON storage_outbox(entity, op, row_key)",
+      "CREATE INDEX IF NOT EXISTS idx_storage_outbox_due ON storage_outbox(next_retry_at)",
+    ],
+  },
+  storage_archives: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      bucket: "TEXT NOT NULL",
+      object_path: "TEXT NOT NULL UNIQUE",
+      entity: "TEXT NOT NULL",
+      row_count: "INTEGER NOT NULL DEFAULT 0",
+      min_ts: "TEXT",
+      max_ts: "TEXT",
+      raw_bytes: "INTEGER NOT NULL DEFAULT 0",
+      gz_bytes: "INTEGER NOT NULL DEFAULT 0",
+      sha256: "TEXT NOT NULL",
+      encrypted: "INTEGER NOT NULL DEFAULT 0",
+      redacted: "INTEGER NOT NULL DEFAULT 0",
+      local_pruned: "INTEGER NOT NULL DEFAULT 0",
+      created_at: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_storage_archives_entity_ts ON storage_archives(entity, max_ts DESC)",
+    ],
   },
 };
 export function buildCreateTableSql(name, def) {

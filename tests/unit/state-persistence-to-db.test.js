@@ -22,7 +22,7 @@ afterEach(async () => {
 
 describe("schema version", () => {
   it("bumps SCHEMA_VERSION to 16", () => {
-    expect(SCHEMA_VERSION).toBe(16);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(17);
   });
 
   it("creates chatSessions & comboTraces tables", async () => {

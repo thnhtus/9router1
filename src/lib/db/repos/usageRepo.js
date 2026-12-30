@@ -4,7 +4,12 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
 import { recordComboCost, getCurrentCombo, getCurrentTraceId } from "open-sse/services/comboTrace.js";
 import { getAgentTag } from "open-sse/services/agentTag.js";
-import { isPostgresEnabled, pgQuery } from "../postgres.js";
+import { isPostgresEnabled, pgQuery, pgTransaction } from "../postgres.js";
+import { supabaseEnabled } from "../supabaseRest.js";
+import { isOffloadEnabled, markBackendError, markBackendSuccess, resolveBackend } from "../storage/resolver.js";
+import { enqueueOutbox, registerOutboxHandler } from "../storage/outbox.js";
+import { supaGet, supaGetAll, supaRpc } from "../storage/remote.js";
+import { usageDedupeKey } from "../storage/mapping.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -95,7 +100,7 @@ function addToCounter(target, key, values) {
   if (values.meta) Object.assign(target[key], values.meta);
 }
 
-function aggregateEntryToDay(day, entry) {
+export function aggregateEntryToDay(day, entry) {
   const promptTokens = entry.tokens?.prompt_tokens || entry.tokens?.input_tokens || 0;
   const completionTokens = entry.tokens?.completion_tokens || entry.tokens?.output_tokens || 0;
   const cachedTokens = entry.tokens?.cached_tokens || entry.tokens?.cache_read_input_tokens || 0;
@@ -142,6 +147,7 @@ function aggregateEntryToDay(day, entry) {
   const endpoint = entry.endpoint || "Unknown";
   const epKey = `${endpoint}|${entry.model}|${entry.provider || "unknown"}`;
   addToCounter(day.byEndpoint, epKey, { ...vals, meta: { endpoint, rawModel: entry.model, provider: entry.provider } });
+  return day;
 }
 
 function pushToRing(entry) {
@@ -314,58 +320,114 @@ export async function getActiveRequests() {
   return { activeRequests, recentRequests, errorProvider };
 }
 
-async function saveRequestUsagePg(entry, promptTokens, completionTokens, tokens) {
-  const existing = await pgQuery(
-    `SELECT id, endpoint FROM "usageHistory"
-      WHERE timestamp = $1::timestamptz
-        AND COALESCE(provider, '') = COALESCE($2, '')
-        AND COALESCE(model, '') = COALESCE($3, '')
-        AND COALESCE("connectionId", '') = COALESCE($4, '')
-        AND COALESCE("apiKey", '') = COALESCE($5, '')
-        AND "promptTokens" = $6 AND "completionTokens" = $7
-      ORDER BY id DESC LIMIT 1`,
-    [entry.timestamp, entry.provider || null, entry.model || null, entry.connectionId || null, entry.apiKey || null, promptTokens, completionTokens]
-  );
-  if (!existing) return null;
-  if (existing.rows?.[0]) {
-    if (!existing.rows[0].endpoint && entry.endpoint) {
-      await pgQuery(`UPDATE "usageHistory" SET endpoint = $1 WHERE id = $2`, [entry.endpoint, existing.rows[0].id]);
-    }
-    return true;
-  }
-
-  const ins = await pgQuery(
-    `INSERT INTO "usageHistory"(timestamp, provider, model, combo, "connectionId", "apiKey", endpoint, "promptTokens", "completionTokens", cost, status, tokens, meta, traceId)
-     VALUES($1::timestamptz,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14)`,
-    [
-      entry.timestamp, entry.provider || null, entry.model || null,
-      getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
-      promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-      stringifyJson(tokens), usageMetaJson(entry), entry.traceId || null,
-    ]
-  );
-  if (!ins) return null;
-
-  const dateKey = getLocalDateKey(entry.timestamp);
-  const dayRow = await pgQuery(`SELECT data FROM "usageDaily" WHERE "dateKey" = $1`, [dateKey]);
-  const day = dayRow?.rows?.[0]?.data || {
-    requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
-    byProvider: {}, byModel: {}, byCombo: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
-  };
-  aggregateEntryToDay(day, entry);
-  await pgQuery(
-    `INSERT INTO "usageDaily"("dateKey", data) VALUES($1, $2::jsonb) ON CONFLICT("dateKey") DO UPDATE SET data = EXCLUDED.data`,
-    [dateKey, stringifyJson(day)]
-  );
-
-  const cur = await pgQuery(`SELECT value FROM "appMeta" WHERE key = 'totalRequestsLifetime'`);
-  const next = (cur?.rows?.[0] ? parseInt(cur.rows[0].value, 10) : 0) + 1;
-  await pgQuery(
-    `INSERT INTO "appMeta"(key, value) VALUES('totalRequestsLifetime', $1) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value`,
-    [String(next)]
-  );
-  return true;
+function remoteEnvConfigured() {
+  return isOffloadEnabled() && (isPostgresEnabled() || supabaseEnabled());
 }
+function remoteConfigured() {
+  return remoteEnvConfigured() && resolveBackend("usageHistory") !== "sqlite";
+}
+
+function usageMetaObject(entry) {
+  const meta = { ...(entry.agent ? { agent: entry.agent } : {}) };
+  if (typeof entry.costKnown === "boolean") meta.costKnown = entry.costKnown;
+  return meta;
+}
+
+async function saveRequestUsageRemote(entry, promptTokens, completionTokens, dedupeKey, dateKey, delta) {
+  const tokens = entry.tokens || {};
+  if (isPostgresEnabled()) {
+    const result = await pgTransaction(async (client) => {
+      const existing = await client.query(`SELECT id, endpoint FROM "usageHistory" WHERE dedupe_key = $1 LIMIT 1`, [dedupeKey]);
+      if (existing.rows?.[0]) {
+        if (!existing.rows[0].endpoint && entry.endpoint) {
+          await client.query(`UPDATE "usageHistory" SET endpoint = $1 WHERE id = $2`, [entry.endpoint, existing.rows[0].id]);
+        }
+        const cur = await client.query(`SELECT value FROM "appMeta" WHERE key = 'totalRequestsLifetime'`);
+        return { inserted: false, id: existing.rows[0].id, totalRequestsLifetime: cur.rows?.[0]?.value || "0" };
+      }
+      const ins = await client.query(
+        `INSERT INTO "usageHistory"(dedupe_key, timestamp, provider, model, combo, "connectionId", "apiKey", endpoint, "promptTokens", "completionTokens", cost, status, tokens, meta, "traceId")
+         VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15) RETURNING id`,
+        [dedupeKey, entry.timestamp, entry.provider || null, entry.model || null, getCurrentCombo(), entry.connectionId || null,
+          entry.apiKey || null, entry.endpoint || null, promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
+          stringifyJson(tokens), stringifyJson(usageMetaObject(entry)), entry.traceId || null],
+      );
+      await client.query(`INSERT INTO "usageDaily"("dateKey", data) VALUES($1, $2::jsonb) ON CONFLICT("dateKey") DO UPDATE SET data = EXCLUDED.data`,
+        [dateKey, stringifyJson(delta)]);
+      const cur = await client.query(`SELECT value FROM "appMeta" WHERE key = 'totalRequestsLifetime'`);
+      const next = (cur.rows?.[0] ? parseInt(cur.rows[0].value, 10) : 0) + 1;
+      await client.query(`INSERT INTO "appMeta"(key, value) VALUES('totalRequestsLifetime', $1) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value`, [String(next)]);
+      return { inserted: true, id: ins.rows?.[0]?.id, totalRequestsLifetime: next };
+    });
+    if (result) {
+      markBackendSuccess("usageHistory", "postgres");
+      return result;
+    }
+    if (!supabaseEnabled()) throw new Error("postgres usage transaction failed");
+  }
+  if (supabaseEnabled()) {
+    const res = await supaRpc("usageHistory", "record_usage", {
+      p_dedupe_key: dedupeKey,
+      p_timestamp: entry.timestamp,
+      p_provider: entry.provider || null,
+      p_model: entry.model || null,
+      p_connection_id: entry.connectionId || null,
+      p_api_key: entry.apiKey || null,
+      p_endpoint: entry.endpoint || null,
+      p_prompt_tokens: promptTokens,
+      p_completion_tokens: completionTokens,
+      p_cost: entry.cost || 0,
+      p_status: entry.status || "ok",
+      p_tokens: tokens,
+      p_meta: usageMetaObject(entry),
+      p_combo: getCurrentCombo() || entry.combo || null,
+      p_trace_id: entry.traceId || null,
+      p_date_key: dateKey,
+      p_daily_delta: delta,
+    });
+    return res || { inserted: true };
+  }
+  throw new Error("no remote backend configured");
+}
+
+async function mirrorUsageSqlite(entry, promptTokens, completionTokens, tokens) {
+  try {
+    const db = await getAdapter();
+    db.transaction(() => {
+      const existing = db.get(
+        `SELECT id, endpoint FROM usageHistory
+         WHERE timestamp = ? AND COALESCE(provider, '') = COALESCE(?, '') AND COALESCE(model, '') = COALESCE(?, '')
+           AND COALESCE(connectionId, '') = COALESCE(?, '') AND COALESCE(apiKey, '') = COALESCE(?, '')
+           AND promptTokens = ? AND completionTokens = ? ORDER BY id DESC LIMIT 1`,
+        [entry.timestamp, entry.provider || null, entry.model || null, entry.connectionId || null, entry.apiKey || null, promptTokens, completionTokens],
+      );
+      if (existing) {
+        if (!existing.endpoint && entry.endpoint) db.run(`UPDATE usageHistory SET endpoint = ? WHERE id = ?`, [entry.endpoint, existing.id]);
+        return;
+      }
+      db.run(
+        `INSERT INTO usageHistory(timestamp, provider, model, combo, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, traceId) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [entry.timestamp, entry.provider || null, entry.model || null, getCurrentCombo(), entry.connectionId || null, entry.apiKey || null, entry.endpoint || null, promptTokens, completionTokens, entry.cost || 0, entry.status || "ok", stringifyJson(tokens), usageMetaJson(entry), entry.traceId || null],
+      );
+      const dateKey = getLocalDateKey(entry.timestamp);
+      const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
+      const day = row ? parseJson(row.data, {}) : { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0, byProvider: {}, byModel: {}, byCombo: {}, byAccount: {}, byApiKey: {}, byEndpoint: {} };
+      aggregateEntryToDay(day, entry);
+      db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
+      const cur = db.get(`SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'`);
+      const next = (cur ? parseInt(cur.value, 10) : 0) + 1;
+      db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [String(next)]);
+    });
+  } catch (e) {
+    console.warn("[usageRepo] sqlite read-cache mirror failed:", e?.message || e);
+  }
+}
+
+registerOutboxHandler("usageHistory", async (payload) => {
+  if (!remoteConfigured()) return;
+  const entry = payload.entry;
+  await saveRequestUsageRemote(entry, payload.promptTokens, payload.completionTokens, payload.dedupeKey, payload.dateKey, payload.delta);
+});
 
 export async function saveRequestUsage(entry) {
   try {
@@ -387,15 +449,29 @@ export async function saveRequestUsage(entry) {
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
 
     let inserted = false;
+    let remoteAttempted = false;
+    let outboxPayload = null;
 
-    if (isPostgresEnabled()) {
-      const pgOk = await saveRequestUsagePg(entry, promptTokens, completionTokens, tokens);
-      if (pgOk) {
-        pushToRing(entry);
-        scheduleStatsEvent("update", 250);
+    if (remoteConfigured()) {
+      remoteAttempted = true;
+      const dedupeKey = usageDedupeKey(entry, promptTokens, completionTokens);
+      const dateKey = getLocalDateKey(entry.timestamp);
+      const delta = aggregateEntryToDay({}, { ...entry, tokens, cost: entry.cost || 0 });
+      outboxPayload = {
+        entity: "usageHistory", op: "record_usage", rowKey: dedupeKey,
+        payload: { entry: { ...entry, tokens }, promptTokens, completionTokens, dedupeKey, dateKey, delta },
+      };
+      try {
+        const res = await saveRequestUsageRemote(entry, promptTokens, completionTokens, dedupeKey, dateKey, delta);
+        if (res && res.inserted !== false) {
+          pushToRing(entry);
+          scheduleStatsEvent("update", 250);
+          await mirrorUsageSqlite(entry, promptTokens, completionTokens, tokens);
+        }
         return;
+      } catch (e) {
+        markBackendError("usageHistory", isPostgresEnabled() ? "postgres" : "supabase", e);
       }
-      // fall through to SQLite on PG failure
     }
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
@@ -451,6 +527,9 @@ export async function saveRequestUsage(entry) {
       inserted = true;
     });
 
+    if (remoteAttempted && outboxPayload) {
+      await enqueueOutbox(outboxPayload).catch(() => {});
+    }
     if (inserted) {
       pushToRing(entry);
       scheduleStatsEvent("update", 250);
@@ -497,6 +576,23 @@ export async function readConnectionUsage(connectionId, since) {
       // fall through to SQLite
     }
   }
+  if (remoteConfigured() && supabaseEnabled()) {
+    try {
+      const rows = await supaGetAll("usageHistory", `select=status,prompt_tokens,completion_tokens,cost,meta&connection_id=eq.${encodeURIComponent(connectionId)}&timestamp=gte.${encodeURIComponent(since)}`);
+      let requests = 0, tokensSum = 0, costSum = 0, knownRows = 0;
+      for (const r of rows) {
+        const st = r.status == null ? "" : String(r.status).toUpperCase();
+        const ok = !(st.includes("FAIL") || st.includes("ERROR") || st.includes("PENDING"));
+        if (!ok) continue;
+        requests++;
+        tokensSum += Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
+        costSum += Number(r.cost || 0);
+        const meta = typeof r.meta === "string" ? r.meta : JSON.stringify(r.meta || {});
+        if (Number(r.cost || 0) > 0 || meta.includes('"costKnown":true')) knownRows++;
+      }
+      return { requests, tokens: tokensSum, cost: costSum, costKnown: requests > 0 && knownRows > 0 };
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const row = db.get(
     `SELECT COALESCE(SUM(${successExpr}), 0) AS requests,
@@ -535,6 +631,15 @@ export async function getConnectionLastSuccessAt(connectionId) {
       // fall through
     }
   }
+  if (remoteConfigured() && supabaseEnabled()) {
+    try {
+      const rows = await supaGet("usageHistory", `select=timestamp,status&connection_id=eq.${encodeURIComponent(connectionId)}&order=timestamp.desc&limit=5000`);
+      for (const r of rows || []) {
+        const st = r.status == null ? "" : String(r.status).toUpperCase();
+        if (!(st.includes("FAIL") || st.includes("ERROR") || st.includes("CACHE_DIAG"))) return r.timestamp || null;
+      }
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const row = db.get(
     `SELECT MAX(timestamp) AS ts FROM usageHistory
@@ -546,6 +651,20 @@ export async function getConnectionLastSuccessAt(connectionId) {
 }
 
 export async function getUsageHistory(filter = {}) {
+  if (remoteConfigured() && supabaseEnabled() && !isPostgresEnabled()) {
+    try {
+      const qs = ["select=timestamp,provider,model,connection_id,api_key,endpoint,cost,status,tokens,trace_id", "order=id.asc"];
+      if (filter.provider) qs.push(`provider=eq.${encodeURIComponent(filter.provider)}`);
+      if (filter.model) qs.push(`model=eq.${encodeURIComponent(filter.model)}`);
+      if (filter.startDate) qs.push(`timestamp=gte.${encodeURIComponent(new Date(filter.startDate).toISOString())}`);
+      if (filter.endDate) qs.push(`timestamp=lte.${encodeURIComponent(new Date(filter.endDate).toISOString())}`);
+      const rows = await supaGetAll("usageHistory", qs.join("&"));
+      return rows.map((r) => ({
+        timestamp: r.timestamp, provider: r.provider, model: r.model, connectionId: r.connectionId ?? r.connection_id,
+        apiKeyMasked: maskApiKey(r.apiKey ?? r.api_key), endpoint: r.endpoint, cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}), traceId: r.traceId ?? r.trace_id,
+      }));
+    } catch { /* fall through */ }
+  }
   const db = await getAdapter();
   const conds = [];
   const params = [];
