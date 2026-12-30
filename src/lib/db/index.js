@@ -133,6 +133,9 @@ export async function importDb(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("Invalid database payload");
   }
+  if (payload.redacted === true) {
+    throw new Error("Cannot import a redacted backup payload: credentials were stripped during export. Provide an encrypted backup with SUPABASE_BACKUP_ENC_KEY or a full local export.");
+  }
   const db = await getAdapter();
 
   db.transaction(() => {
