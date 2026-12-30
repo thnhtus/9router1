@@ -1,0 +1,14 @@
+{
+  "id": "negation-no-card-needed",
+  "tags": [
+    "truly_free",
+    "negation"
+  ],
+  "sourceUrl": "https://nocard.example/pricing",
+  "billingSignal": "yes",
+  "freeUsable": "yes",
+  "mustContain": [
+    "credit card"
+  ],
+  "mustNotForceNo": true
+}

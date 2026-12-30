@@ -1,0 +1,16 @@
+{
+  "id": "pricing-table-free-vs-pro",
+  "tags": [
+    "table",
+    "truly_free"
+  ],
+  "sourceUrl": "https://tablefree.example/pricing",
+  "billingSignal": "yes",
+  "freeUsable": "yes",
+  "mustContain": [
+    "Free",
+    "60 req/min"
+  ],
+  "mustNotForceNo": false,
+  "tableRowsExpected": 2
+}

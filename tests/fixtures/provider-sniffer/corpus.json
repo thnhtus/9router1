@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "description": "Frozen labeled offline corpus for Provider Sniffer billing evidence accuracy (spec 051).",
+  "strata": [
+    "truly_free",
+    "trial_credits",
+    "credit_card",
+    "phone",
+    "negation",
+    "playground-vs-api",
+    "table",
+    "dynamic"
+  ],
+  "cases": [
+    { "id": "truly-free-api", "strata": ["truly_free"] },
+    { "id": "negation-no-card-needed", "strata": ["truly_free", "negation"] },
+    { "id": "faq-question-card", "strata": ["truly_free", "negation"] },
+    { "id": "card-required-api", "strata": ["credit_card"] },
+    { "id": "trial-credits-require-card", "strata": ["trial_credits", "credit_card"] },
+    { "id": "playground-free-api-card", "strata": ["playground-vs-api", "credit_card"] },
+    { "id": "pricing-table-free-vs-pro", "strata": ["table", "truly_free"] },
+    { "id": "pricing-table-card-required", "strata": ["table", "credit_card"] },
+    { "id": "phone-verification-no-card", "strata": ["phone", "truly_free"] },
+    { "id": "dynamic-long-page-billing-footer", "strata": ["dynamic", "credit_card"] }
+  ]
+}

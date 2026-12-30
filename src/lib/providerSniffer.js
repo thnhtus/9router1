@@ -4,6 +4,18 @@ import { makeKv } from "@/lib/db/helpers/kvStore.js";
 import { PROVIDERS } from "open-sse/providers/index.js";
 import { loadRuntimeDep } from "open-sse/services/lazyRuntime.js";
 import { launchChromiumWithFallback, resolveSystemChromeExecutable } from "open-sse/executors/browserExecutableCheck.js";
+import { buildCatalogProfile, formatCatalogContext } from "./provider-sniffer/catalogProfile.js";
+import { collectEvidence } from "./provider-sniffer/collectEvidence.js";
+import { createEvidenceCache } from "./provider-sniffer/evidenceCache.js";
+import {
+  detectBillingSignal,
+  detectConflicts,
+  extractFacts,
+  extractQuotes,
+  htmlToText as htmlToTextImpl,
+  redactSecrets,
+  billingHeuristic as billingHeuristicImpl,
+} from "./provider-sniffer/htmlEvidence.js";
 
 
 // Repo registry source tree (resolved from cwd). The sniffer writes real
@@ -141,10 +153,48 @@ export async function crawlProviderLogos(providers) {
 
 const kv = makeKv("providerSniffer");
 
+export const DEFAULT_SNIFFER_SETTINGS = {
+  autoScan: false,
+  lastScanAt: null,
+  evidenceMode: "auto",
+  evidenceTtlHours: 12,
+  evidenceMaxSources: 6,
+  evidenceMaxChars: 12000,
+  evidenceDiscovery: true,
+  evidenceSearchDiscovery: true,
+};
+
+export function mergeSnifferSettings(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const mode = ["free", "auto", "enhanced"].includes(src.evidenceMode) ? src.evidenceMode : "auto";
+  const clamp = (val, min, max, fallback) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  return {
+    ...src,
+    autoScan: Boolean(src.autoScan),
+    lastScanAt: src.lastScanAt ?? null,
+    evidenceMode: mode,
+    evidenceTtlHours: clamp(src.evidenceTtlHours, 1, 72, 12),
+    evidenceMaxSources: clamp(src.evidenceMaxSources, 2, 10, 6),
+    evidenceMaxChars: clamp(src.evidenceMaxChars, 4000, 24000, 12000),
+    evidenceDiscovery: src.evidenceDiscovery !== undefined ? Boolean(src.evidenceDiscovery) : true,
+    evidenceSearchDiscovery: src.evidenceSearchDiscovery !== undefined ? Boolean(src.evidenceSearchDiscovery) : true,
+  };
+}
+
 export const READ_SNIFFER_PROVIDERS = async () => (await kv.get("providers")) || [];
 export const WRITE_SNIFFER_PROVIDERS = async (list) => await kv.set("providers", list);
-export const READ_SNIFFER_SETTINGS = async () => (await kv.get("settings")) || { autoScan: false, lastScanAt: null };
-export const WRITE_SNIFFER_SETTINGS = async (val) => await kv.set("settings", val);
+export const READ_SNIFFER_SETTINGS = async () => mergeSnifferSettings(await kv.get("settings"));
+export const WRITE_SNIFFER_SETTINGS = async (val) => await kv.set("settings", mergeSnifferSettings(val));
+
+// Shared in-memory evidence cache across checks within one process lifetime.
+const _evidenceCache = createEvidenceCache({ ttlHours: 12, maxEntries: 256, maxChars: 20000 });
+export function getSharedEvidenceCache() {
+  return _evidenceCache;
+}
 
 /**
  * Date a provider was first added to the sniffer (`addedAt`). Rows created before
@@ -227,25 +277,11 @@ export async function verifyCandidate(candidate, apiKey = "") {
 }
 
 /** Strip an HTML page down to readable text for Jev evidence (no parser dep). */
-export function htmlToText(html) {
-  return String(html || "")
-    .replace(/<(script|style|noscript)[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+export const htmlToText = htmlToTextImpl;
 
 // Fallback when Jev is unreachable. Billing phrases win over "no card" phrases
 // ("no card for the playground, add a payment method for API keys" → no).
-const NO_BILLING_RE = /(no credit card|without a credit card|no card required|no payment required|free forever)/i;
-const BILLING_RE = /(add (a )?(credit card|billing|payment method)|payment method required|billing required|requires? (a )?(credit card|payment method))/i;
-export function billingHeuristic(text) {
-  if (BILLING_RE.test(text)) return "no";
-  if (NO_BILLING_RE.test(text)) return "yes";
-  return "unknown";
-}
+export const billingHeuristic = billingHeuristicImpl;
 
 const BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -342,6 +378,58 @@ export const JUDGE_CHAIN = [
   "cloudflare-ai/@cf/cloudflare/clef-flash",
 ];
 
+/** Build System One judge state text with optional delimited catalog context. */
+export function buildJudgeState(candidate, evidence) {
+  const catalogBlock = formatCatalogContext(candidate?.catalogProfile);
+  return [
+    `Provider: ${candidate?.name || candidate?.id || ""}`,
+    `Website: ${candidate?.website || ""}`,
+    `API: ${candidate?.baseUrl || ""}`,
+    `Catalog note: ${candidate?.notice || ""}`,
+    ...(catalogBlock ? [catalogBlock] : []),
+    "",
+    "Evidence:",
+    evidence,
+  ].join("\n");
+}
+
+function summarizeSourceRefs(sources = []) {
+  return sources.slice(0, 6).map((s) => ({
+    url: s.url,
+    kind: s.kind,
+    via: s.via,
+    status: s.status,
+    chars: s.chars || 0,
+    fetchedAt: s.fetchedAt,
+    ...(s.error ? { error: redactSecrets(s.error).slice(0, 200) } : {}),
+  }));
+}
+
+/**
+ * Enforce the ≤ 12 KB serialized verdict budget (data-model §4) without ever
+ * dropping freeUsable / source / confidence / checkedAt.
+ */
+function enforceVerdictBudget(verdict) {
+  const size = () => JSON.stringify(verdict).length;
+  if (size() <= 12288) return verdict;
+  if (verdict.facts?.pricingSignals?.length) {
+    verdict.facts = { ...verdict.facts, pricingSignals: [] };
+  }
+  if (size() <= 12288) return verdict;
+  if (Array.isArray(verdict.quotes) && verdict.quotes.length > 1) {
+    verdict.quotes = verdict.quotes.slice(0, 1);
+  }
+  if (size() <= 12288) return verdict;
+  if (Array.isArray(verdict.sources) && verdict.sources.length > 3) {
+    verdict.sources = verdict.sources.slice(0, 3);
+  }
+  if (size() <= 12288) return verdict;
+  if (typeof verdict.evidence === "string" && verdict.evidence.length > 1500) {
+    verdict.evidence = verdict.evidence.slice(0, 1500);
+  }
+  return verdict;
+}
+
 /** One System One judge attempt. Throws when the judge is unreachable/quota-exhausted. */
 async function judgeOnce(routerModel, candidate, evidence) {
   const { handleSystemoneCore } = await import("open-sse/handlers/systemoneCore.js");
@@ -357,7 +445,7 @@ async function judgeOnce(routerModel, candidate, evidence) {
   const result = await handleSystemoneCore({
     body: {
       model,
-      state: `Provider: ${candidate.name || candidate.id}\nWebsite: ${candidate.website || ""}\nAPI: ${candidate.baseUrl || ""}\nCatalog note: ${candidate.notice || ""}\n\nEvidence:\n${evidence}`,
+      state: buildJudgeState(candidate, evidence),
       questions: {
         freeUsable: {
           type: "choice",
@@ -381,16 +469,81 @@ async function judgeOnce(routerModel, candidate, evidence) {
 
 /**
  * Is the provider usable without adding billing (card / paid plan)? Evidence = REA recon
- * text posted by the agent (opts.evidence) or a plain fetch of website + /pricing.
+ * text posted by the agent (opts.evidence) or the upgraded multi-source evidence bundle.
  * Judges are tried in order (JUDGE_CHAIN) so a Jev quota/rate-limit outage falls back to
  * another System One judge instead of dropping straight to the keyword heuristic.
- * @returns {Promise<{freeUsable:"yes"|"no"|"unknown", confidence:number|null, source:string, judgeModel:string|null, evidence:string|null, checkedAt:string, attempts?:object[], error?:string}>}
  */
 export async function checkFreeUsable(candidate, opts = {}) {
   const checkedAt = new Date().toISOString();
-  const evidence = String(opts.evidence || (await gatherBillingEvidence(candidate))).slice(0, 6000);
-  if (!evidence.trim()) return { freeUsable: "unknown", confidence: null, source: "no-evidence", evidence: null, checkedAt };
-  const base = { evidence: evidence.slice(0, 1500), evidenceSource: opts.evidence ? opts.evidenceSource || "rea" : "fetch", checkedAt };
+  const hasExplicitEvidence = typeof opts.evidence === "string" && opts.evidence.length > 0;
+  let evidence = "";
+  let additive = {};
+  let signal = null;
+
+  if (hasExplicitEvidence) {
+    evidence = redactSecrets(opts.evidence).slice(0, 12000);
+    const chunks = [{ sourceUrl: candidate?.website || "", sourceKind: "provider-page", text: evidence, containsTable: false }];
+    const facts = extractFacts(chunks, candidate?.catalogProfile || null);
+    const quotes = extractQuotes(chunks);
+    const conflicts = detectConflicts(facts, candidate?.catalogProfile || null, [detectBillingSignal(evidence).signal]);
+    signal = detectBillingSignal(evidence);
+    additive = {
+      sources: [{ url: candidate?.website || "", kind: "provider-page", via: opts.evidenceSource || "rea", status: "ok", chars: evidence.length, fetchedAt: checkedAt }],
+      quotes,
+      facts,
+      conflicts,
+      completeness: {
+        hasPricingContent: facts.pricingSignals.length > 0,
+        hasBillingStatement: Boolean(facts.billingStatement),
+        hasNoCardStatement: Boolean(facts.noCardStatement),
+        sourceCount: 1,
+        decisive: Boolean(facts.billingStatement || facts.noCardStatement),
+      },
+      cache: { enabled: false, hits: 0, misses: 0, bypassed: Boolean(opts.forceRefresh), ttlHours: 12 },
+      evidenceVersion: 1,
+    };
+  } else {
+    const bundle = await collectEvidence(candidate, {
+      mode: opts.evidenceMode || "auto",
+      maxSources: opts.evidenceMaxSources,
+      maxChars: opts.evidenceMaxChars,
+      ttlHours: opts.evidenceTtlHours,
+      discovery: opts.evidenceDiscovery,
+      forceRefresh: Boolean(opts.forceRefresh),
+      cache: opts.cache === undefined ? _evidenceCache : opts.cache,
+      renderLocalText,
+      allowGatewayRescue: opts.allowGatewayRescue,
+    });
+    evidence = String(bundle.combinedText || "").slice(0, 12000);
+    signal = detectBillingSignal(evidence);
+    additive = {
+      sources: summarizeSourceRefs(bundle.sources),
+      quotes: bundle.quotes || [],
+      facts: bundle.facts,
+      conflicts: bundle.conflicts || [],
+      completeness: bundle.completeness,
+      cache: bundle.cache,
+      evidenceVersion: 1,
+    };
+  }
+
+  if (!evidence.trim()) {
+    return enforceVerdictBudget({
+      freeUsable: "unknown",
+      confidence: null,
+      source: "no-evidence",
+      evidence: null,
+      checkedAt,
+      ...additive,
+    });
+  }
+
+  const base = {
+    evidence: evidence.slice(0, 1500),
+    evidenceSource: hasExplicitEvidence ? opts.evidenceSource || "rea" : "fetch",
+    checkedAt,
+    ...additive,
+  };
 
   const chain = opts.routerModel
     ? [opts.routerModel]
@@ -402,27 +555,52 @@ export async function checkFreeUsable(candidate, opts = {}) {
       const { choice, confidence } = await judgeOnce(routerModel, candidate, evidence);
       const primary = routerModel === JUDGE_CHAIN[0];
       const source = `${primary ? "jev" : "judge"}:${routerModel}`;
-      // An explicit billing phrase overrides any judge, so "add a credit card" is never greenlit.
-      // Low confidence is kept as-is; passesFreeGate rejects it.
-      if (choice !== "no" && billingHeuristic(evidence) === "no") {
-        return { freeUsable: "no", confidence: null, source: "heuristic", judgeChoice: choice, judgeModel: routerModel, attempts, ...base };
+      // Negation-aware override: only affirmative API-billing statements override a judge.
+      if (choice !== "no" && signal?.signal === "affirmative-card") {
+        return enforceVerdictBudget({
+          freeUsable: "no",
+          confidence: null,
+          source: "heuristic",
+          judgeChoice: choice,
+          judgeModel: routerModel,
+          attempts,
+          ...base,
+        });
       }
-      return { freeUsable: choice, confidence, source, judgeModel: routerModel, attempts, ...base };
+      // Unresolved conflict cannot produce an unsupported "free" verdict.
+      if (choice === "yes" && (additive.conflicts || []).length > 0) {
+        return enforceVerdictBudget({
+          freeUsable: "unknown",
+          confidence: null,
+          source: "conflict",
+          judgeChoice: choice,
+          judgeModel: routerModel,
+          attempts,
+          ...base,
+        });
+      }
+      return enforceVerdictBudget({ freeUsable: choice, confidence, source, judgeModel: routerModel, attempts, ...base });
     } catch (err) {
       attempts.push({ model: routerModel, error: err.message });
     }
   }
 
-  // Every judge failed (all out of quota): fall back to the keyword heuristic, never auto-green.
-  return {
-    freeUsable: billingHeuristic(evidence),
+  // Every judge failed (all out of quota): fall back to negation-aware signal (conservative).
+  const fallbackVerdict = signal?.signal === "affirmative-card"
+    ? "no"
+    : signal?.signal === "no-card"
+      ? ((additive.conflicts || []).length > 0 ? "unknown" : "yes")
+      : billingHeuristic(evidence);
+
+  return enforceVerdictBudget({
+    freeUsable: fallbackVerdict,
     confidence: null,
     source: "heuristic",
     judgeModel: null,
     attempts,
     error: attempts.map((a) => `${a.model}: ${a.error}`).join("; "),
     ...base,
-  };
+  });
 }
 
 /**
@@ -528,6 +706,7 @@ export async function scanFreeLlmCatalog() {
 
     const baseUrl = src.base_url.replace(/\/$/, "") + "/chat/completions";
     const dupe = isAlreadyInRegistry(id, baseUrl);
+    const catalogProfile = buildCatalogProfile(src, catalog.updated_at || catalog.generated_at || null);
     const entry = {
       id,
       name: src.name || id,
@@ -538,6 +717,7 @@ export async function scanFreeLlmCatalog() {
       authType: "apikey",
       hasFree: true,
       notice: [src.rate_limit, src.daily_limit].filter(Boolean).join(" · ") || null,
+      catalogProfile,
       discoveredFrom: "Free-LLM catalog",
       status: dupe.inRegistry ? "registered" : existing?.status || "candidate",
       lastVerifiedAt: existing?.lastVerifiedAt || null,

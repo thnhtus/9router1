@@ -676,6 +676,17 @@ export default function ProviderSnifferClient() {
                   variant="outline"
                   size="sm"
                   disabled={busyAction(detail)}
+                  onClick={() => handleAction("checkFree", detail.id, { forceRefresh: true })}
+                >
+                  <span className={`material-symbols-outlined text-sm ${busyAction(detail) ? "animate-spin" : ""}`}>
+                    refresh
+                  </span>{" "}
+                  Re-check fresh
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busyAction(detail)}
                   onClick={() => handleAction("verify", detail.id, { apiKey: testKey })}
                 >
                   <span className={`material-symbols-outlined text-sm ${busyAction(detail) ? "animate-spin" : ""}`}>
@@ -809,7 +820,63 @@ export default function ProviderSnifferClient() {
                   {detail.freeCheck.judgeModel && (
                     <span className="text-[11px] text-muted-foreground">via {detail.freeCheck.judgeModel}</span>
                   )}
+                  {detail.freeCheck.cache && (
+                    <Badge variant="default">
+                      cache: {detail.freeCheck.cache.bypassed ? "bypassed" : `${detail.freeCheck.cache.hits} hit / ${detail.freeCheck.cache.misses} miss`}
+                    </Badge>
+                  )}
+                  {busyAction(detail) && (
+                    <span className="text-[11px] text-muted-foreground">Gathering evidence → judging</span>
+                  )}
                 </div>
+                {detail.freeCheck.conflicts?.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {detail.freeCheck.conflicts.map((code) => (
+                      <Badge key={code} variant="warning">conflict: {code}</Badge>
+                    ))}
+                  </div>
+                )}
+                {detail.freeCheck.facts && (
+                  <div className="flex flex-wrap gap-1.5 text-[10px]">
+                    {detail.freeCheck.facts.cardRequiredForApi === true && <Badge variant="danger">card required (API)</Badge>}
+                    {detail.freeCheck.facts.cardRequiredForApi === false && <Badge variant="success">no card (API)</Badge>}
+                    {detail.freeCheck.facts.trialRequiresCard && <Badge variant="warning">trial needs card</Badge>}
+                    {detail.freeCheck.facts.cardRequiredForPlayground && <Badge variant="default">playground card only</Badge>}
+                    {detail.freeCheck.facts.catalogSignals?.freeTier && (
+                      <Badge variant="default">catalog: {detail.freeCheck.facts.catalogSignals.freeTier}</Badge>
+                    )}
+                  </div>
+                )}
+                {detail.freeCheck.quotes?.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Supporting quotes</div>
+                    {detail.freeCheck.quotes.map((q, qi) => (
+                      <div key={qi} className="rounded border border-border/70 bg-muted/40 px-2 py-1 text-[11px]">
+                        <span className="mr-1.5 font-mono text-[10px] text-muted-foreground">[{q.signal}]</span>
+                        <span className="text-foreground/90">{q.text}</span>
+                        {q.sourceUrl && (
+                          <span className="ml-1.5 break-all font-mono text-[10px] text-muted-foreground">({q.sourceUrl})</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {detail.freeCheck.sources?.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Sources</div>
+                    <div className="space-y-0.5 font-mono text-[10px] text-muted-foreground">
+                      {detail.freeCheck.sources.map((s, si) => (
+                        <div key={si} className="flex flex-wrap items-center gap-1.5">
+                          <span className={s.status === "ok" ? "text-success" : "text-warning"}>[{s.status}]</span>
+                          <span>{s.kind}</span>
+                          <span>via:{s.via}</span>
+                          <span>{s.chars || 0}c</span>
+                          <span className="break-all text-foreground/80">{s.url}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {detail.freeCheck.evidence && (
                   <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-foreground/80">{detail.freeCheck.evidence}</p>
                 )}

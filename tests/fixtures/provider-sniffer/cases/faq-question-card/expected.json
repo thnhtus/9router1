@@ -1,0 +1,14 @@
+{
+  "id": "faq-question-card",
+  "tags": [
+    "truly_free",
+    "negation"
+  ],
+  "sourceUrl": "https://faq.example/pricing",
+  "billingSignal": "yes",
+  "freeUsable": "yes",
+  "mustContain": [
+    "does not require a credit card"
+  ],
+  "mustNotForceNo": true
+}

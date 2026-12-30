@@ -1,0 +1,14 @@
+{
+  "id": "dynamic-long-page-billing-footer",
+  "tags": [
+    "dynamic",
+    "credit_card"
+  ],
+  "sourceUrl": "https://long.example/pricing",
+  "billingSignal": "no",
+  "freeUsable": "no",
+  "mustContain": [
+    "add a credit card"
+  ],
+  "mustNotForceNo": false
+}

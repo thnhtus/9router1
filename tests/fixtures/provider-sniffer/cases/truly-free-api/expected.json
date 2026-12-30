@@ -1,0 +1,13 @@
+{
+  "id": "truly-free-api",
+  "tags": [
+    "truly_free"
+  ],
+  "sourceUrl": "https://freeapi.example/pricing",
+  "billingSignal": "yes",
+  "freeUsable": "yes",
+  "mustContain": [
+    "no credit card required"
+  ],
+  "mustNotForceNo": false
+}

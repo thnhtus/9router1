@@ -1,0 +1,14 @@
+{
+  "id": "playground-free-api-card",
+  "tags": [
+    "playground-vs-api",
+    "credit_card"
+  ],
+  "sourceUrl": "https://mixed.example/pricing",
+  "billingSignal": "no",
+  "freeUsable": "no",
+  "mustContain": [
+    "payment method for api keys"
+  ],
+  "mustNotForceNo": false
+}

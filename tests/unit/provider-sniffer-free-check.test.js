@@ -9,7 +9,7 @@ vi.mock("open-sse/executors/browserExecutableCheck.js", () => ({
   launchChromiumWithFallback: async () => { throw new Error("no chromium"); },
   resolveSystemChromeExecutable: () => null,
 }));
-const { billingHeuristic, htmlToText, passesFreeGate, checkFreeUsable } = await import("../../src/lib/providerSniffer.js");
+const { billingHeuristic, htmlToText, passesFreeGate, checkFreeUsable, getSharedEvidenceCache } = await import("../../src/lib/providerSniffer.js");
 
 describe("free-without-billing check", () => {
   it("heuristic", () => {
@@ -45,6 +45,7 @@ describe("billing evidence fetch", () => {
     vi.unstubAllGlobals();
   });
   it("falls back to raw HTML when reader fails", async () => {
+    getSharedEvidenceCache().clear();
     const fetchMock = vi.fn(async (u) => (u.startsWith("https://r.jina.ai/") ? { ok: false } : ok("<p>No credit card required</p>")));
     vi.stubGlobal("fetch", fetchMock);
     const v = await checkFreeUsable({ id: "x", website: "https://x.dev" });

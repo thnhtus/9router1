@@ -1,0 +1,15 @@
+{
+  "id": "pricing-table-card-required",
+  "tags": [
+    "table",
+    "credit_card"
+  ],
+  "sourceUrl": "https://tablepaid.example/pricing",
+  "billingSignal": "no",
+  "freeUsable": "no",
+  "mustContain": [
+    "Credit card required"
+  ],
+  "mustNotForceNo": false,
+  "tableRowsExpected": 2
+}

@@ -1,0 +1,14 @@
+{
+  "id": "phone-verification-no-card",
+  "tags": [
+    "phone",
+    "truly_free"
+  ],
+  "sourceUrl": "https://phone.example/pricing",
+  "billingSignal": "yes",
+  "freeUsable": "yes",
+  "mustContain": [
+    "no credit card required"
+  ],
+  "mustNotForceNo": false
+}

@@ -1,0 +1,13 @@
+{
+  "id": "card-required-api",
+  "tags": [
+    "credit_card"
+  ],
+  "sourceUrl": "https://paid.example/pricing",
+  "billingSignal": "no",
+  "freeUsable": "no",
+  "mustContain": [
+    "add a credit card"
+  ],
+  "mustNotForceNo": false
+}

@@ -1,0 +1,14 @@
+{
+  "id": "trial-credits-require-card",
+  "tags": [
+    "trial_credits",
+    "credit_card"
+  ],
+  "sourceUrl": "https://trial.example/pricing",
+  "billingSignal": "no",
+  "freeUsable": "no",
+  "mustContain": [
+    "payment method is required"
+  ],
+  "mustNotForceNo": false
+}

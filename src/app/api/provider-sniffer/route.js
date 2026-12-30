@@ -3,6 +3,8 @@ import {
   READ_SNIFFER_PROVIDERS,
   WRITE_SNIFFER_PROVIDERS,
   READ_SNIFFER_SETTINGS,
+  WRITE_SNIFFER_SETTINGS,
+  mergeSnifferSettings,
   seedInitialCandidatesIfEmpty,
   verifyCandidate,
   checkFreeUsable,
@@ -109,10 +111,24 @@ export async function POST(request) {
         return NextResponse.json({ error: `Provider ${id} not found` }, { status: 404 });
       }
 
+      const settings = await READ_SNIFFER_SETTINGS();
       const evidence = typeof body.evidence === "string" && body.evidence.trim()
         ? body.evidence.trim()
         : undefined;
-      const verdict = await checkFreeUsable({ ...target }, { evidence, evidenceSource: body.evidenceSource });
+      const forceRefresh = Boolean(body.forceRefresh);
+      const verdict = await checkFreeUsable(
+        { ...target },
+        {
+          evidence,
+          evidenceSource: body.evidenceSource,
+          forceRefresh,
+          evidenceMode: settings.evidenceMode,
+          evidenceTtlHours: settings.evidenceTtlHours,
+          evidenceMaxSources: settings.evidenceMaxSources,
+          evidenceMaxChars: settings.evidenceMaxChars,
+          evidenceDiscovery: settings.evidenceDiscovery,
+        },
+      );
       target.freeCheck = verdict;
       if (verdict.freeUsable === "no") target.status = "ignored";
       await WRITE_SNIFFER_PROVIDERS(providers);
@@ -120,25 +136,86 @@ export async function POST(request) {
     }
 
     if (action === "checkFreeAll") {
+      const settings = await READ_SNIFFER_SETTINGS();
+      const forceRefresh = Boolean(body.forceRefresh);
       const results = { checked: 0, skipped: 0, yes: 0, no: 0, unknown: 0 };
+      const pending = [];
       for (const p of providers) {
         // Skip providers already confirmed free-usable.
         if (p.freeCheck?.freeUsable === "yes") {
           results.skipped++;
           continue;
         }
-        const verdict = await checkFreeUsable({ ...p }, {});
-        p.freeCheck = verdict;
-        results.checked++;
-        if (verdict.freeUsable === "yes") results.yes++;
-        else if (verdict.freeUsable === "no") {
-          results.no++;
-          p.status = "ignored";
-        }
-        else results.unknown++;
+        pending.push(p);
       }
-      await WRITE_SNIFFER_PROVIDERS(providers);
+
+      const BATCH_CONCURRENCY = 3;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < pending.length) {
+          const p = pending[cursor++];
+          try {
+            const verdict = await checkFreeUsable(
+              { ...p },
+              {
+                forceRefresh,
+                evidenceMode: settings.evidenceMode,
+                evidenceTtlHours: settings.evidenceTtlHours,
+                evidenceMaxSources: settings.evidenceMaxSources,
+                evidenceMaxChars: settings.evidenceMaxChars,
+                evidenceDiscovery: settings.evidenceDiscovery,
+              },
+            );
+            p.freeCheck = verdict;
+            results.checked++;
+            if (verdict.freeUsable === "yes") results.yes++;
+            else if (verdict.freeUsable === "no") {
+              results.no++;
+              p.status = "ignored";
+            } else {
+              results.unknown++;
+            }
+          } catch (err) {
+            p.freeCheck = {
+              freeUsable: "unknown",
+              confidence: null,
+              source: "error",
+              evidence: null,
+              error: String(err?.message || err).slice(0, 300),
+              checkedAt: new Date().toISOString(),
+            };
+            results.checked++;
+            results.unknown++;
+          }
+          // Persist after each completed provider so interrupted runs keep progress.
+          await WRITE_SNIFFER_PROVIDERS(providers);
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(BATCH_CONCURRENCY, pending.length) }, () => runWorker()),
+      );
       return NextResponse.json({ ok: true, results });
+    }
+
+    if (action === "updateSettings") {
+      const current = await READ_SNIFFER_SETTINGS();
+      const allowed = [
+        "evidenceMode",
+        "evidenceTtlHours",
+        "evidenceMaxSources",
+        "evidenceMaxChars",
+        "evidenceDiscovery",
+        "evidenceSearchDiscovery",
+      ];
+      const patch = {};
+      for (const key of allowed) {
+        if (Object.prototype.hasOwnProperty.call(body.settings || body, key)) {
+          patch[key] = (body.settings || body)[key];
+        }
+      }
+      const next = mergeSnifferSettings({ ...current, ...patch, lastScanAt: current.lastScanAt });
+      await WRITE_SNIFFER_SETTINGS(next);
+      return NextResponse.json({ ok: true, settings: next });
     }
 
     // Manual, evidence-backed free-tier audit. Records who checked, what was

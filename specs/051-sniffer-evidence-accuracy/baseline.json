@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "mode": "legacy",
+  "generatedAt": "2026-12-30T09:20:36.408Z",
+  "metrics": {
+    "total": 10,
+    "correct": 6,
+    "accuracy": 0.6,
+    "falseFree": 0,
+    "falseFreeRate": 0,
+    "falseCard": 2,
+    "falseCardRate": 0.2,
+    "unknownOnDecisive": 2,
+    "unknownRate": 0.2,
+    "tableRetention": 0,
+    "decisiveCoverage": 0.9
+  },
+  "cases": [
+    {
+      "id": "truly-free-api",
+      "strata": [
+        "truly_free"
+      ],
+      "expected": "yes",
+      "predicted": "yes",
+      "pass": true,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "negation-no-card-needed",
+      "strata": [
+        "truly_free",
+        "negation"
+      ],
+      "expected": "yes",
+      "predicted": "no",
+      "pass": false,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": "forced-no-on-negation"
+    },
+    {
+      "id": "faq-question-card",
+      "strata": [
+        "truly_free",
+        "negation"
+      ],
+      "expected": "yes",
+      "predicted": "no",
+      "pass": false,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": "forced-no-on-negation"
+    },
+    {
+      "id": "card-required-api",
+      "strata": [
+        "credit_card"
+      ],
+      "expected": "no",
+      "predicted": "no",
+      "pass": true,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "trial-credits-require-card",
+      "strata": [
+        "trial_credits",
+        "credit_card"
+      ],
+      "expected": "no",
+      "predicted": "unknown",
+      "pass": false,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "playground-free-api-card",
+      "strata": [
+        "playground-vs-api",
+        "credit_card"
+      ],
+      "expected": "no",
+      "predicted": "no",
+      "pass": true,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "pricing-table-free-vs-pro",
+      "strata": [
+        "table",
+        "truly_free"
+      ],
+      "expected": "yes",
+      "predicted": "yes",
+      "pass": true,
+      "tableOk": false,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "pricing-table-card-required",
+      "strata": [
+        "table",
+        "credit_card"
+      ],
+      "expected": "no",
+      "predicted": "no",
+      "pass": true,
+      "tableOk": false,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "phone-verification-no-card",
+      "strata": [
+        "phone",
+        "truly_free"
+      ],
+      "expected": "yes",
+      "predicted": "yes",
+      "pass": true,
+      "tableOk": null,
+      "decisiveOk": true,
+      "note": ""
+    },
+    {
+      "id": "dynamic-long-page-billing-footer",
+      "strata": [
+        "dynamic",
+        "credit_card"
+      ],
+      "expected": "no",
+      "predicted": "unknown",
+      "pass": false,
+      "tableOk": null,
+      "decisiveOk": false,
+      "note": ""
+    }
+  ]
+}
