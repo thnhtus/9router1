@@ -50,6 +50,9 @@ export async function GET() {
     const skillsMcp = (mcpServers || []).find(
       (srv) => srv.transport === "builtin" && srv.config?.builtinId === "9router-skills"
     );
+    const researchMcp = (mcpServers || []).find(
+      (srv) => srv.transport === "builtin" && srv.config?.builtinId === "9router-research"
+    );
 
     return NextResponse.json({
       storeDir: getSkillsStoreDir(),
@@ -77,6 +80,11 @@ export async function GET() {
         installed: Boolean(skillsMcp),
         enabled: Boolean(skillsMcp?.enabled),
         serverId: skillsMcp?.id || null,
+      },
+      researchMcp: {
+        installed: Boolean(researchMcp),
+        enabled: Boolean(researchMcp?.enabled),
+        serverId: researchMcp?.id || null,
       },
     });
   } catch (err) {

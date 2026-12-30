@@ -10,6 +10,7 @@ import {
 import { getSkillProfileBySlug, resolveProfileSkills } from "@/lib/db/repos/skillProfilesRepo.js";
 import { readSkillResourceFile, writeSkillContent } from "@/lib/skillsHub/store.js";
 import { pickSkillsEmbedding } from "@/lib/piSkills.js";
+import { RESEARCH_TOOLS, callResearchTool } from "./research/index.js";
 
 const ownerScope = (extra = {}) => ({
   ownerType: "agent",
@@ -298,6 +299,16 @@ const ADAPTERS = {
       } catch (err) {
         return fail(err.message);
       }
+    },
+  },
+  "9router-research": {
+    id: "9router-research",
+    name: "9Router Research (Feynman)",
+    async listTools() {
+      return RESEARCH_TOOLS;
+    },
+    async callTool(name, args, ctx) {
+      return callResearchTool(name, args, ctx);
     },
   },
 };

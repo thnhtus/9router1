@@ -693,6 +693,7 @@ export default function SkillsHubClient() {
         <SkillsHarnessSync
           profiles={profiles}
           mcpAdapter={status?.mcpAdapter}
+          researchMcp={status?.researchMcp}
           onChanged={() => loadAll({ silent: true })}
         />
       ) : (

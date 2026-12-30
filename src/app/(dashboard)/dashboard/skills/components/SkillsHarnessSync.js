@@ -7,6 +7,7 @@ import SkillPickStats from "../../cli-tools/components/SkillPickStats";
 export default function SkillsHarnessSync({
   profiles = [],
   mcpAdapter = { installed: false, enabled: false },
+  researchMcp = { installed: false, enabled: false },
   onChanged,
 }) {
   const [harnesses, setHarnesses] = useState([]);
@@ -29,6 +30,7 @@ export default function SkillsHarnessSync({
 
   // MCP Adapter toggle state
   const [mcpBusy, setMcpBusy] = useState(false);
+  const [researchBusy, setResearchBusy] = useState(false);
 
   const loadHarnesses = useCallback(async () => {
     try {
@@ -114,30 +116,57 @@ export default function SkillsHarnessSync({
     }).catch(() => {});
   };
 
-  const toggleMcpAdapter = async (nextEnabled) => {
-    setMcpBusy(true);
+  const toggleBuiltinAdapter = async ({
+    endpoint,
+    setBusy,
+    label,
+    enabledMessage,
+    disabledMessage,
+    nextEnabled,
+  }) => {
+    setBusy(true);
     setBanner(null);
     try {
-      const res = await fetch("/api/skills-hub/mcp-adapter", {
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to toggle 9router-skills MCP adapter");
+      if (!res.ok) throw new Error(data.error || `Failed to toggle ${label} MCP adapter`);
       setBanner({
         ok: true,
-        text: data.enabled
-          ? "Enabled 9router-skills MCP adapter in MCP Hub (tools: list_skills, search_skills, read_skill)."
-          : "Disabled 9router-skills MCP adapter.",
+        text: data.enabled ? enabledMessage : disabledMessage,
       });
       onChanged?.();
     } catch (err) {
       setBanner({ ok: false, text: err.message });
     } finally {
-      setMcpBusy(false);
+      setBusy(false);
     }
   };
+
+  const toggleMcpAdapter = (nextEnabled) =>
+    toggleBuiltinAdapter({
+      endpoint: "/api/skills-hub/mcp-adapter",
+      setBusy: setMcpBusy,
+      label: "9router-skills",
+      enabledMessage:
+        "Enabled 9router-skills MCP adapter in MCP Hub (tools: list_skills, search_skills, read_skill).",
+      disabledMessage: "Disabled 9router-skills MCP adapter.",
+      nextEnabled,
+    });
+
+  const toggleResearchAdapter = (nextEnabled) =>
+    toggleBuiltinAdapter({
+      endpoint: "/api/mcp-hub/research-adapter",
+      setBusy: setResearchBusy,
+      label: "9router-research",
+      enabledMessage:
+        "Enabled 9router-research MCP adapter in MCP Hub (8 academic databases, Hugging Face, alphaXiv + fallback).",
+      disabledMessage: "Disabled 9router-research MCP adapter.",
+      nextEnabled,
+    });
 
   const profileOptions = profiles.length
     ? profiles.map((p) => ({ value: p.slug, label: `${p.name} (${p.skillCount ?? "?"})` }))
@@ -303,6 +332,44 @@ export default function SkillsHarnessSync({
               disabled={mcpBusy}
               onChange={(v) => toggleMcpAdapter(v)}
               aria-label="Enable 9router-skills MCP adapter"
+            />
+          </div>
+        </div>
+      </Card>
+
+      {/* 2b. Built-in Research Adapter (9router-research) */}
+      <Card
+        padding="md"
+        title="2b. Scientific Research MCP Adapter (9router-research)"
+        subtitle="Opt-in Feynman research tools (arXiv, OpenAlex, Semantic Scholar, PubMed, Europe PMC, bioRxiv/medRxiv, Crossref, Hugging Face, alphaXiv)."
+        icon="science"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Badge variant={researchMcp.enabled ? "success" : "default"} size="sm">
+                {researchMcp.enabled
+                  ? "Enabled in MCP Hub"
+                  : researchMcp.installed
+                    ? "Disabled in MCP Hub"
+                    : "Not enabled"}
+              </Badge>
+              <a href="/dashboard/mcp-hub" className="text-primary hover:underline">
+                Configure optional API keys →
+              </a>
+            </div>
+            <p className="text-muted-foreground">
+              Tools: <code>science_database_search</code>, <code>hf_search</code>, <code>hf_dataset_info</code>,{" "}
+              <code>hf_repo_read_file</code>, <code>alpha_*</code>.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-muted-foreground">{researchMcp.enabled ? "On" : "Off"}</span>
+            <Toggle
+              checked={Boolean(researchMcp.enabled)}
+              disabled={researchBusy}
+              onChange={(v) => toggleResearchAdapter(v)}
+              aria-label="Enable 9router-research MCP adapter"
             />
           </div>
         </div>

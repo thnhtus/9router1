@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { Modal, Button, Input, Select, Badge } from "@/shared/components";
-import { SKILLS } from "@/shared/constants/skills";
+import { SKILLS, FEYNMAN_RESEARCH_SKILLS } from "@/shared/constants/skills";
 
 export default function ImportSkillsModal({ isOpen, onClose, existingSlugs = [], onImported }) {
   const [tab, setTab] = useState("local"); // local | url | builtin
@@ -23,9 +23,18 @@ export default function ImportSkillsModal({ isOpen, onClose, existingSlugs = [],
   const [importingUrl, setImportingUrl] = useState(false);
 
   // Built-in state
+  const [builtinPack, setBuiltinPack] = useState("core"); // core | feynman-research
   const [builtinIds, setBuiltinIds] = useState(() => new Set(SKILLS.map((s) => s.id)));
   const [overwriteBuiltin, setOverwriteBuiltin] = useState(false);
   const [importingBuiltin, setImportingBuiltin] = useState(false);
+
+  const activePackSkills = builtinPack === "feynman-research" ? FEYNMAN_RESEARCH_SKILLS : SKILLS;
+
+  const selectBuiltinPack = (packId) => {
+    setBuiltinPack(packId);
+    const list = packId === "feynman-research" ? FEYNMAN_RESEARCH_SKILLS : SKILLS;
+    setBuiltinIds(new Set(list.map((s) => s.id)));
+  };
 
   const existingSet = new Set(existingSlugs);
 
@@ -130,6 +139,7 @@ export default function ImportSkillsModal({ isOpen, onClose, existingSlugs = [],
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: "builtin",
+          pack: builtinPack,
           ids: [...builtinIds],
           overwrite: overwriteBuiltin,
         }),
@@ -287,8 +297,34 @@ export default function ImportSkillsModal({ isOpen, onClose, existingSlugs = [],
 
         {tab === "builtin" && (
           <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-border p-0.5 text-xs">
+                {[
+                  { id: "core", label: `9Router Core (${SKILLS.length})` },
+                  { id: "feynman-research", label: `Feynman Research (${FEYNMAN_RESEARCH_SKILLS.length})` },
+                ].map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => selectBuiltinPack(p.id)}
+                    className={`px-2.5 py-1 rounded-md transition-colors ${
+                      builtinPack === p.id
+                        ? "bg-primary text-primary-foreground font-medium"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {builtinPack === "feynman-research" && (
+                <span className="text-[11px] text-muted-foreground">
+                  MIT · Companion-Inc/feynman (self-contained workflows)
+                </span>
+              )}
+            </div>
             <div className="max-h-64 overflow-y-auto rounded-xl border border-border divide-y divide-border">
-              {SKILLS.map((s) => (
+              {activePackSkills.map((s) => (
                 <label key={s.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs cursor-pointer hover:bg-muted/40">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <input

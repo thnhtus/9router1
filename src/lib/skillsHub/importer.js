@@ -9,7 +9,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fetchPublic } from "@/shared/utils/ssrfGuard.js";
 import { findDuplicateSkills } from "@/shared/utils/skillDuplicates.js";
-import { SKILLS, getSkillRawUrl } from "@/shared/constants/skills.js";
+import { SKILLS, FEYNMAN_RESEARCH_SKILLS, SKILL_PACKS, getSkillRawUrl } from "@/shared/constants/skills.js";
 import { clearSkillCatalog } from "@/lib/piSkills.js";
 import {
   listHubSkills,
@@ -509,14 +509,30 @@ export async function installSkillFromUrl({
 
 export async function installBuiltin9RouterSkills({
   ids = null,
+  pack = null,
   overwrite = false,
   projectRoot = process.cwd(),
   storeDir,
   fetcher = fetchPublic,
 } = {}) {
-  const targetList = Array.isArray(ids) && ids.length > 0
-    ? SKILLS.filter((s) => ids.includes(s.id))
-    : SKILLS;
+  const normalizedPack = typeof pack === "string" && pack.trim() ? pack.trim().toLowerCase() : null;
+  if (normalizedPack && normalizedPack !== "all" && !SKILL_PACKS[normalizedPack]) {
+    throw new Error(`Invalid builtin skill pack "${pack}". Expected core, feynman-research, or all.`);
+  }
+
+  let pool;
+  if (normalizedPack === "all") {
+    pool = [...SKILLS, ...FEYNMAN_RESEARCH_SKILLS];
+  } else if (normalizedPack) {
+    pool = SKILL_PACKS[normalizedPack].skills;
+  } else if (Array.isArray(ids) && ids.length > 0) {
+    pool = [...SKILLS, ...FEYNMAN_RESEARCH_SKILLS];
+  } else {
+    pool = SKILLS;
+  }
+
+  const targetList =
+    Array.isArray(ids) && ids.length > 0 ? pool.filter((s) => ids.includes(s.id)) : pool;
 
   const installed = [];
   const skipped = [];
@@ -532,12 +548,16 @@ export async function installBuiltin9RouterSkills({
         continue;
       }
 
-      const localRepoDir = path.join(projectRoot, "skills", slug);
+      const localRepoDir = item.sourceDir
+        ? path.join(projectRoot, item.sourceDir)
+        : path.join(projectRoot, "skills", slug);
       const localSkillMd = path.join(localRepoDir, "SKILL.md");
       const destDir = path.join(resolvedStore, slug);
 
       if (fs.existsSync(localSkillMd)) {
         await copyDirDereferenced(localRepoDir, destDir);
+      } else if (item.pack === "feynman-research") {
+        throw new Error(`Missing local Feynman skill directory: ${localRepoDir}`);
       } else {
         const rawUrl = getSkillRawUrl(slug);
         const res = await fetchChecked(fetcher, rawUrl);
@@ -553,8 +573,9 @@ export async function installBuiltin9RouterSkills({
         slug,
         name: item.name || inspected.name,
         description: inspected.description || item.description,
+        ...(item.pack === "feynman-research" ? { category: "Research & Docs" } : {}),
         sourceType: "builtin",
-        sourceRef: slug,
+        sourceRef: item.pack === "feynman-research" ? `feynman-research:${slug}` : slug,
       });
       installed.push(saved);
     } catch (err) {

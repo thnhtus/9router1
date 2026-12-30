@@ -21,7 +21,7 @@ const CATEGORY_RULES = [
   [/^(impeccable|design-taste|shadcn|vercel-brand|ui-overhaul|forma|antislop|humanizer|framer|colorize)/, "Design & UI"],
   [/^(founder-|clickup)/, "Business"],
   [/^(pre-qc|qc-test|web-perf)/, "QA & Perf"],
-  [/^(graphify|last30days|use-tinyfish|document-to-ieee|find-skills|reach)/, "Research & Docs"],
+  [/^(graphify|last30days|use-tinyfish|document-to-ieee|find-skills|reach|alpha-research|autoresearch|deep-research|eli5|literature-review|ml-training-recipe|paper-code-audit|paper-writing|pdf-explore|preview|replication|research-review|session-log|session-search|source-comparison|docker)/, "Research & Docs"],
   [/^(ego-browser|browseros|playwright|reverse-engineer|rea-)/, "Browser & RE"],
   [/^(openrig|rigs|refocusing|council-mode|ponytail|pi-)/, "Agent workflow"],
 ];

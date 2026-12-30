@@ -45,6 +45,7 @@ export async function POST(request) {
     if (mode === "builtin") {
       const result = await installBuiltin9RouterSkills({
         ids: Array.isArray(body?.ids) ? body.ids : null,
+        pack: typeof body?.pack === "string" ? body.pack : null,
         overwrite: Boolean(body?.overwrite),
       });
       const skills = await listHubSkills();
