@@ -93,8 +93,8 @@ Single Next.js project: `src/`, `tests/`, `specs/` at repository root.
 
 **Goal**: Real dashboard flows covered on the running instance.
 
-- [ ] T026 Write E2E script (browser tool per project setup) against `http://127.0.0.1:20128`: registry render, import test skill, create profile with 2 skills + budget, harness dry-run sync, delete test skill
-- [ ] T027 Report failing step with selector/step detail; clean up `e2e-` prefixed skills after run
+- [x] T026 Write E2E script (browser tool per project setup) against `http://127.0.0.1:20128`: registry render, import test skill, create profile with 2 skills + budget, harness dry-run sync, delete test skill *(implemented in `scripts/e2e-skills-hub.mjs`; all 8 steps passed 2026-12-30)*
+- [x] T027 Report failing step with selector/step detail; clean up `e2e-` prefixed skills after run *(step/selector error wrapper + `finally` cleanup verified; `~/.agents/skills/` clean)*
 
 ---
 

@@ -1381,6 +1381,11 @@ docker pull decolua/9router:latest   # update to latest
 | `RESPONSE_CACHE_ENABLED`                             | `false`                                  | Opt-in automatic response cache (see `RESPONSE_CACHE_*` below)                      |
 | `DATABASE_URL`                                       | empty                                    | Optional Postgres data-plane (control-plane stays on SQLite); enables Postgres checkpoint + cache L2 |
 | `JEV_SUPABASE_URL`, `JEV_SUPABASE_SECRET_KEY`         | empty                                    | Supabase project for hybrid storage offload, agent memories and Jev metrics         |
+| `STORAGE_OFFLOAD_ENABLED`                              | `true`                                   | Rollback switch for 049 offloaded entities (false routes new offloaded tables back to SQLite) |
+| `STORAGE_CONFIG_BACKOFF_MS`                            | `60000`                                  | Backoff after missing-table/RPC config errors before retrying remote storage |
+| `STORAGE_QUEUE_CAPACITY`                               | `500`                                    | Bound for in-memory observability fallback queue (drop oldest when full) |
+| `STORAGE_WORKER_INTERVAL_MS`                           | `2000`                                   | Background drain interval for outbox/observability queue |
+| `JEV_LOGS_RETENTION_DAYS`                              | `30`                                     | Retention for raw Jev logs when offloaded |
 | `MCP_CODE_MODE_MAX_CONCURRENCY`                       | `4`                                      | Max parallel MCP calls inside one Code Mode script (1-32)                            |
 | `MCP_CODE_MODE_RUNS_PER_MIN`                          | `20`                                     | Code Mode `run_code` rate limit per profile (1-1000)                                 |
 | `MCP_CODE_MODE_MAX_CODE_CHARS`                        | `200000`                                 | Max code size accepted by `run_code` (1000-200000)                                  |
@@ -1395,6 +1400,13 @@ Notes:
 - `.env` is not baked into Docker image (`.dockerignore`); inject runtime config with `--env-file` or `-e`.
 - On Windows, `APPDATA` can be used for local storage path resolution.
 - `INSTANCE_NAME` appears in older docs/env templates, but is currently not used at runtime.
+
+
+### Heavy storage offload (spec 049)
+- Offloaded entities use direct Postgres when `DATABASE_URL` is set, else Supabase REST (canonical `snake_case` tables), else SQLite fallback. Transactional config (settings, provider connections, combos, API keys, MCP servers/profiles/OAuth, skills config, chat sessions, workflow/automation definitions) stays on SQLite.
+- Retention defaults: `requestDetails` follows `observabilityMaxRecords`; `comboTraces` keeps latest 100; workflow trigger events 14 days; completed `modelAgentRuns` 30 days (active runs never pruned); `usageHistory` 90 days (`usageDaily` aggregates retained); `jevLogs` 30 days; Gemini thought signatures 7 days TTL.
+- Durable entities (usage/hourly/workflow/history/delegation alerts) fallback to SQLite + `storage_outbox` with background resync; heavy observability (requestDetails/comboTraces/modelAgentRuns/raw Jev logs) uses a bounded in-memory queue instead of regrowing SQLite.
+- Migration/rollback: apply `scripts/supabase/049-heavy-storage.sql`; `node scripts/migrate-heavy-storage.mjs --dry-run|--migrate|--verify`; `--cleanup --backup` then `--vacuum` only in a maintenance window after verified; rollback `STORAGE_OFFLOAD_ENABLED=false` for new offloaded entities (existing agent memories Supabase config remains untouched). Duplicate Supabase table consolidation lives in `scripts/supabase/049-consolidate-legacy.sql` and requires verification/confirmation.
 
 ### Runtime Files and Storage
 

@@ -148,6 +148,14 @@ Expected: evaluation outcome recorded and visible in events.
   - `GET /api/agent-workflows/runs?limit=5` → `200`, returned recent runs (includes interrupted/succeeded combo-fail runs).
   - `GET /api/agent-workflows/events?limit=10` → `200`, returned trigger evaluation events (`chat-message` skipped-no-match/skipped-disabled reasons visible).
   - `POST /api/agent-workflows/trigger-test` for `combo-fail-triage` (`triggerType=combo-fail`, sample payload) → `200 {"ok":true,"outcome":"fired",...,"runId":"wrun-1797923799042-w8ltmr"}`.
+
+## Evidence (2026-12-30 live re-check on `:20128`)
+
+- `GET /api/agent-workflows` → `200` (7 workflows)
+- `GET /api/agent-workflows/runs?limit=5` → `200`
+- `GET /api/agent-workflows/events?limit=10` → `200`
+- `POST /api/cli-agents/hooks/task-done` (unauthenticated) → `403`
+- Playwright `/dashboard/cli-agents` → `Workflows` UI rendered with 0 pageerrors (manual run/stop/timeout UI mutation skipped to avoid polluting active standalone DB).
   - `GET /api/agent-workflows/runs/{runId}` for fired run → run visible (`running` then `stopped` after stop).
   - `POST /api/agent-workflows/runs/{runId}/stop` → `200 {"status":"stopped"...}`.
   - `POST /api/cli-agents/hooks/task-done` without auth cookie/CLI token → `403 {"error":"Local only: CLI token required"}` (protected boundary confirmed).

@@ -129,7 +129,7 @@ Single project: engine in `open-sse/`, app in `src/`, Vitest suites in `tests/un
 ## Phase 7: Polish & Cross-Cutting Concerns
 
 - [x] T022 Run the five cache suites plus `npx eslint open-sse/services/responseCache.js open-sse/config/responseCacheConfig.js open-sse/handlers/chatCore.js src/lib/db/repos/responseCacheRepo.js src/lib/cache/postgresResponseCacheStore.js "src/app/(dashboard)/dashboard/usage/components/ResponseCacheCard.js"`.
-- [ ] T023 Execute `specs/032-response-cache-session-isolation/quickstart.md` against the already-running instance on `127.0.0.1:20128` (do not start a new port), including the `x-9router-cache-bypass: 1` probe.
+- [x] T023 Execute `specs/032-response-cache-session-isolation/quickstart.md` against the already-running instance on `127.0.0.1:20128` (do not start a new port), including the `x-9router-cache-bypass: 1` probe *(verified 2026-12-30: bypass header `x-9router-cache: bypass`; scope switch `global` -> `per-identity` misses old entry, `sessA` hits `l1`, `sessB` misses; restored `global`; note: under `global` with `semanticEnabled: true`, `sessB` hit `semantic` layer)*.
 - [x] T024 [P] Update the response-cache section of `README.md` to document session isolation, scope versioning and the provenance headers.
 
 ---

@@ -23,8 +23,8 @@
 
 - [x] T012 `npx eslint` clean on both touched files.
 - [x] T013 `npx next build` succeeds.
-- [ ] T014 Manual check on the running dev/prod instance: button visible, spinner, result alert, no data loss.
-- [ ] T015 Manual check for an unsupported provider: error message names the reason, list unchanged.
+- [x] T014 Manual check on the running dev/prod instance: button visible, spinner, result alert, no data loss *(Playwright verified 2026-12-30 on `/dashboard/providers/chutes`: button visible, `POST /models` 200 added 42 models, alert `"Added 42 models"`)*.
+- [x] T015 Manual check for an unsupported provider: error message names the reason, list unchanged *(Playwright verified 2026-12-30 on `/dashboard/providers/tavily`: `POST /models` 400 `Provider tavily does not support models listing`, alert surfaced reason, list unchanged)*.
 
 ## Notes
 

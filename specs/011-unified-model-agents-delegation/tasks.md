@@ -77,4 +77,4 @@
 - [X] T019 Run targeted Vitest suites (`model-agent-delegation-link`, `delegation-detector`, `delegation-e2e-db`, `delegation-contract`, `delegation-risk`, `mcp-scope-policy`, `workspace-guard`)
 - [X] T020 Run ESLint on all modified files, verify zero `src/` imports in `open-sse/services/delegationDetector.js`, and run `node tests/__baseline__/verify-no-regression.mjs`
 - [X] T021 Run `npm run build` and verify standalone bundle retains `globalThis` singletons (`__9routerDelegationAlertSink`, `__9routerDelegationScanState`, `__modelAgentTraceAls`)
-- [ ] T022 Execute live validation scenarios from `quickstart.md` against `:20128`
+- [x] T022 Execute live validation scenarios from `quickstart.md` against `:20128` *(verified 2026-12-30: `/dashboard/delegation` -> `/dashboard/model-agents?tab=delegation` redirect + tab switch, `GET /api/model-agents/runs` & `GET /api/delegation/overview` `200`; destructive setting toggles skipped on live instance)*

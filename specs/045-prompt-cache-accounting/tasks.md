@@ -60,7 +60,7 @@
 ## Phase 7: Polish
 
 - [x] T015 Re-run all unit tests + `npm run lint`; record output in "Baseline notes".
-- [ ] T016 Walk through `specs/045-prompt-cache-accounting/quickstart.md` scenarios against the running dev server port (do not open a new port); note pass/fail.
+- [x] T016 Walk through `specs/045-prompt-cache-accounting/quickstart.md` scenarios against the running dev server port (do not open a new port); note pass/fail *(verified 2026-12-30 on `:20128`: `GET /api/usage/stats?period=24h` returns `savings` & `hitRate`, `GET /api/usage/request-logs` returns `200`, `/dashboard/usage` renders cache metrics with no `NaN`/errors; fault-injection cases covered by unit suites)*.
 
 ---
 

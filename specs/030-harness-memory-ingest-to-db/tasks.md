@@ -75,7 +75,7 @@
 - [x] T023 `npx eslint src/app/api/v1/memory/ingest src/lib/memory src/lib/db/migrations/015-agent-memory-entry-key.js extensions/pi`
 - [x] T024 `npx vitest run tests/unit/memory-ingest.test.js tests/unit/harness-entries.test.js`
 - [x] T025 `npx next build --webpack`
-- [ ] T026 Test thủ công trên instance đang chạy :20128 (không mở port mới): instance đang chạy bundle cũ nên trả `prompt, response or tools is required` cho payload chỉ có entries; cần restart process 81281 để nạp route mới rồi gửi entries, kiểm tra row qua `/api/memory`, kiểm tra dedupe bằng cách gửi lặp lại.
+- [x] T026 Test thủ công trên instance đang chạy :20128 (không mở port mới): *(verified 2026-12-30: `POST /api/v1/memory/ingest` với `entries` `scratchpad` tạo row `90d2846b-9826-4eae-945f-223056960bc8`, gửi lặp trả `accepted:0, skipped:1` dedupe, kiểm tra qua `GET /api/memory` và dọn sạch qua `DELETE /api/memory/[id]`)*.
 - [x] T027 Cập nhật `CHANGES.md` nếu repo yêu cầu mục changelog cho feature mới.
 
 ---

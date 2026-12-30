@@ -82,7 +82,7 @@
 
 - [x] T024 Run full targeted Vitest suite (`cd tests && npx vitest run unit/prompt-cache-stability.test.js unit/response-cache.test.js unit/chatcore-response-cache.test.js unit/cached-token-e2e.test.js`).
 - [x] T025 Run `npx eslint` on all modified/created files and `NEXT_DIST_DIR=.next-verify npx next build --webpack && rm -rf .next-verify`.
-- [ ] T026 Live-verify against `:20128` following `specs/005-cache-v2-upgrade/quickstart.md` (pending `npm run build` + restart of the pre-built `.next/standalone` process on `:20128`).
+- [x] T026 Live-verify against `:20128` following `specs/005-cache-v2-upgrade/quickstart.md` *(verified 2026-12-30 on `:20128`: `GET /api/response-cache` active v2 telemetry; streaming `miss` -> `hit` `l1` -> `Cache-Control: no-cache` `bypass`; `DELETE` & restart skipped to preserve live server cache)*.
 
 ## Dependencies & Execution Order
 

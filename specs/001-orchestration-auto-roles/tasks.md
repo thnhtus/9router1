@@ -121,7 +121,7 @@ planner shown even when none was chosen.
 - [x] T032 Run `cd tests && npx vitest run unit/llm-stats-auto-roles.test.js unit/combo-orchestrate.test.js` (27/27 passed) and `node tests/__baseline__/verify-no-regression.mjs` (`now fails=0, baseline known=30, all known`)
 - [x] T033 Run live check on `:20128` (`GET /api/llm-stats` -> `catalogSize=458, catalogFresh=true, matched=190, labelled=190`; `/api/combos`, `/api/combos/traces`, `/dashboard/model-stats`, `/dashboard/combos` -> 200)
 - [x] T034 [P] Update `.specify/memory/constitution.md` only if a principle actually changed (it should not); otherwise leave it at v1.0.0
-- [ ] T035 Report per-file changes with "Đã kiểm chứng" / "Chưa kiểm chứng" separation, then commit as `feat(llm-stats): auto-derive model roles from ranking and assign orchestrate subtasks by fit`
+- [x] T035 Report per-file changes with "Đã kiểm chứng" / "Chưa kiểm chứng" separation, then commit as `feat(llm-stats): auto-derive model roles from ranking and assign orchestrate subtasks by fit` *(already committed in `275e9dee` / `b9659919`; clean working tree for all 001 files verified 2026-12-30)*
 
 ---
 
