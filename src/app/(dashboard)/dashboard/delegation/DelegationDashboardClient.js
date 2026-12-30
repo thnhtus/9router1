@@ -198,7 +198,12 @@ export default function DelegationDashboardClient({ embedded = false, onInspectM
             </p>
           </div>
         ) : (
-          <div />
+          <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+              Auto-refresh (5s)
+            </span>
+          </div>
         )}
         <div className="flex flex-wrap items-center gap-1.5">
           {onOpenCliTab ? (

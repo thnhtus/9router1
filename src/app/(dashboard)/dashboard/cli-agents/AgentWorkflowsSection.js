@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { Card, Button, Input, Badge, Toggle, Modal } from "@/shared/components";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 
 const ACTIVE_WF = new Set(["queued", "running"]);
 
@@ -568,17 +569,21 @@ export default function AgentWorkflowsSection() {
             <Badge variant="default">{workflows.length}</Badge>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {WORKFLOW_TEMPLATES.map((tpl) => (
-              <Button
-                key={tpl.key}
-                size="sm"
-                variant="outline"
-                title={tpl.description}
-                onClick={() => openTemplateWorkflow(tpl)}
-              >
-                + {tpl.label}
-              </Button>
-            ))}
+            <div className="flex flex-wrap items-center gap-1">
+              {WORKFLOW_TEMPLATES.map((tpl) => (
+                <Button
+                  key={tpl.key}
+                  size="sm"
+                  variant="ghost"
+                  title={tpl.description}
+                  onClick={() => openTemplateWorkflow(tpl)}
+                  className="text-xs text-muted-foreground hover:text-foreground"
+                >
+                  + {tpl.label}
+                </Button>
+              ))}
+            </div>
+            <span className="hidden h-4 w-px bg-border/70 sm:inline-block" aria-hidden="true" />
             <Button size="sm" icon="add" onClick={openNewWorkflow}>New</Button>
           </div>
         </div>
@@ -701,20 +706,37 @@ export default function AgentWorkflowsSection() {
             <h2 className="text-sm font-semibold tracking-tight">Workflow Runs</h2>
             <Badge variant="default">{workflowRuns.length}</Badge>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <select className="h-8 rounded border bg-background px-2 text-xs" value={runFilter.workflowId} onChange={(e) => setRunFilter((p) => ({ ...p, workflowId: e.target.value }))}>
-              <option value="">All workflows</option>
-              {workflows.map((wf) => <option key={wf.id} value={wf.id}>{wf.name}</option>)}
-            </select>
-            <select className="h-8 rounded border bg-background px-2 text-xs" value={runFilter.status} onChange={(e) => setRunFilter((p) => ({ ...p, status: e.target.value }))}>
-              <option value="">All statuses</option>
-              {["queued","running","succeeded","failed","stopped","timed_out","interrupted","skipped"].map((s) => <option key={s} value={s}>{s}</option>)}
-            </select>
-            <select className="h-8 rounded border bg-background px-2 text-xs" value={runFilter.triggerType} onChange={(e) => setRunFilter((p) => ({ ...p, triggerType: e.target.value }))}>
-              <option value="">All triggers</option>
-              {triggers.map((t) => <option key={t} value={t}>{t}</option>)}
-            </select>
-            <Button size="sm" variant="ghost" onClick={() => setRunFilter({ workflowId: "", status: "", triggerType: "" })}>Clear</Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <NativeSelect
+              aria-label="Filter by workflow"
+              className="h-8 min-w-36 text-xs"
+              value={runFilter.workflowId}
+              onChange={(e) => setRunFilter((p) => ({ ...p, workflowId: e.target.value }))}
+            >
+              <NativeSelectOption value="">All workflows</NativeSelectOption>
+              {workflows.map((wf) => <NativeSelectOption key={wf.id} value={wf.id}>{wf.name}</NativeSelectOption>)}
+            </NativeSelect>
+            <NativeSelect
+              aria-label="Filter by status"
+              className="h-8 min-w-32 text-xs"
+              value={runFilter.status}
+              onChange={(e) => setRunFilter((p) => ({ ...p, status: e.target.value }))}
+            >
+              <NativeSelectOption value="">All statuses</NativeSelectOption>
+              {["queued","running","succeeded","failed","stopped","timed_out","interrupted","skipped"].map((s) => <NativeSelectOption key={s} value={s}>{s}</NativeSelectOption>)}
+            </NativeSelect>
+            <NativeSelect
+              aria-label="Filter by trigger"
+              className="h-8 min-w-32 text-xs"
+              value={runFilter.triggerType}
+              onChange={(e) => setRunFilter((p) => ({ ...p, triggerType: e.target.value }))}
+            >
+              <NativeSelectOption value="">All triggers</NativeSelectOption>
+              {triggers.map((t) => <NativeSelectOption key={t} value={t}>{t}</NativeSelectOption>)}
+            </NativeSelect>
+            {(runFilter.workflowId || runFilter.status || runFilter.triggerType) && (
+              <Button size="sm" variant="ghost" onClick={() => setRunFilter({ workflowId: "", status: "", triggerType: "" })}>Clear</Button>
+            )}
           </div>
         </div>
         <div className="max-h-[360px] overflow-auto">
@@ -778,6 +800,13 @@ export default function AgentWorkflowsSection() {
             </tbody>
           </table>
         </div>
+        <div className="flex items-center justify-between border-t border-border/70 px-4 py-2 text-xs text-muted-foreground tabular-nums">
+          <span>{workflowRuns.length} shown</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className={`size-1.5 rounded-full ${hasActiveRun ? "animate-pulse bg-blue-500" : "bg-muted-foreground/40"}`} aria-hidden="true" />
+            {hasActiveRun ? "Live polling (2s)" : "Polling (8s)"}
+          </span>
+        </div>
       </Card>
 
       <Card padding="none" className="overflow-hidden">
@@ -804,8 +833,8 @@ export default function AgentWorkflowsSection() {
                 <tr><td colSpan={5} className="px-4 py-6 text-center text-xs text-muted-foreground">No trigger events yet.</td></tr>
               )}
               {triggerEvents.map((ev) => (
-                <tr key={ev.id} className="border-b border-border/50 last:border-0">
-                  <td className="px-4 py-2 text-xs text-muted-foreground">{fmtTime(ev.createdAt)}</td>
+                <tr key={ev.id} className="border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30">
+                  <td className="px-4 py-2 text-xs tabular-nums text-muted-foreground">{fmtTime(ev.createdAt)}</td>
                   <td className="truncate px-4 py-2 font-mono text-xs">{ev.workflowName || "—"}</td>
                   <td className="px-4 py-2"><Badge variant="default">{ev.triggerType}</Badge></td>
                   <td className="px-4 py-2"><Badge variant={ev.outcome === "fired" ? "success" : ev.outcome?.startsWith?.("skipped") ? "warning" : ev.outcome === "failed" ? "error" : "default"}>{ev.outcome}</Badge></td>
@@ -841,13 +870,13 @@ export default function AgentWorkflowsSection() {
               </label>
               <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                 Trigger
-                <select
-                  className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                <NativeSelect
+                  className="w-full"
                   value={wfModal.triggerType}
                   onChange={(e) => setWfModal({ ...wfModal, triggerType: e.target.value })}
                 >
-                  {triggers.map((t) => <option key={t} value={t}>{t}</option>)}
-                </select>
+                  {triggers.map((t) => <NativeSelectOption key={t} value={t}>{t}</NativeSelectOption>)}
+                </NativeSelect>
               </label>
               <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                 Cooldown (seconds)
@@ -1285,7 +1314,7 @@ export default function AgentWorkflowsSection() {
             )}
 
             <div>
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              <h3 className="mb-2 text-xs font-semibold text-foreground">
                 Pipeline Steps ({(detailWorkflow.steps || []).length})
               </h3>
               <div className="flex flex-col gap-2">

@@ -201,7 +201,6 @@ export default function ModelAgentsClient({
       <header className="flex flex-wrap items-center justify-between gap-2">
         {!embedded ? (
           <div>
-            <p className="mb-1 text-xs font-medium uppercase tracking-[0.14em] text-muted-foreground">Workspace / orchestration</p>
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">Model agents</h1>
             <p className="mt-1 text-sm text-muted-foreground">Run independent tasks through the models already connected to 9router.</p>
           </div>
@@ -374,9 +373,9 @@ export default function ModelAgentsClient({
       <Modal isOpen={!!selected} onClose={closeRunModal} title="Agent run" size="full">
         {selected && <div className="flex max-h-[80vh] flex-col gap-4 overflow-hidden">
           <div className="grid gap-3 sm:grid-cols-3">
-            <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Status</p><div className="mt-1 flex flex-wrap items-center gap-1.5"><Badge variant={tone[selected.status] || "default"} dot>{selected.status}</Badge>{selected.source === "chat" && <Badge variant="default">chat</Badge>}</div></div>
-            <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Model</p><p className="mt-1 break-all font-mono text-xs">{selected.model}</p></div>
-            <div className="rounded-lg border p-3"><p className="text-[11px] uppercase tracking-wide text-muted-foreground">Tokens · elapsed</p><p className="mt-1 text-sm tabular-nums">{Number(selected.tokensTotal || 0).toLocaleString()} <span className="text-muted-foreground">· {elapsed(selected)}</span></p></div>
+            <div className="rounded-lg border border-border/70 p-3"><p className="text-xs text-muted-foreground">Status</p><div className="mt-1 flex flex-wrap items-center gap-1.5"><Badge variant={tone[selected.status] || "default"} dot>{selected.status}</Badge>{selected.source === "chat" && <Badge variant="default">chat</Badge>}</div></div>
+            <div className="rounded-lg border border-border/70 p-3"><p className="text-xs text-muted-foreground">Model</p><p className="mt-1 break-all font-mono text-xs">{selected.model}</p></div>
+            <div className="rounded-lg border border-border/70 p-3"><p className="text-xs text-muted-foreground">Tokens · elapsed</p><p className="mt-1 text-sm tabular-nums">{Number(selected.tokensTotal || 0).toLocaleString()} <span className="text-muted-foreground">· {elapsed(selected)}</span></p></div>
           </div>
           {selected.error && <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{selected.error}</div>}
           {(selected.delegationStatus || selected.delegationSummary || selected.riskMeta || selectedAlerts.length > 0) && (

@@ -110,7 +110,7 @@ export default function AgentsTab() {
               <button
                 type="button"
                 onClick={() => handleSubChange("delegation")}
-                className="inline-flex cursor-pointer items-center transition-opacity hover:opacity-85"
+                className="inline-flex cursor-pointer items-center rounded-md outline-none transition-opacity hover:opacity-85 focus-visible:ring-2 focus-visible:ring-ring/50"
                 title="View unacknowledged delegation alerts"
               >
                 <Badge variant="error" dot>{alertCount} unacked</Badge>
