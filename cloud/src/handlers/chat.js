@@ -7,7 +7,8 @@ import { HTTP_STATUS } from "open-sse/config/constants.js";
 import * as log from "../utils/logger.js";
 import { refreshTokenByProvider } from "../services/tokenRefresh.js";
 import { parseApiKey, extractBearerToken } from "../utils/apiKey.js";
-import { getMachineData, saveMachineData } from "../services/storage.js";
+import { getMachineData, updateMachineProvider } from "../services/storage.js";
+import { recordUsageHourly } from "../services/usage.js";
 
 const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 
@@ -77,19 +78,19 @@ export async function handleChat(request, env, ctx, machineIdOverride = null) {
     return handleComboChat({
       body,
       models: comboModels,
-      handleSingleModel: (reqBody, model) => handleSingleModelChat(reqBody, model, machineId, env),
+      handleSingleModel: (reqBody, model) => handleSingleModelChat(reqBody, model, machineId, env, ctx),
       log
     });
   }
 
   // Single model request
-  return handleSingleModelChat(body, modelStr, machineId, env);
+  return handleSingleModelChat(body, modelStr, machineId, env, ctx);
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, machineId, env) {
+async function handleSingleModelChat(body, modelStr, machineId, env, ctx) {
   const modelInfo = await getModelInfo(modelStr, machineId, env);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
@@ -143,11 +144,17 @@ async function handleSingleModelChat(body, modelStr, machineId, env) {
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      const usageTask = recordUsageHourly(env, { machineId, provider, model, isError: false });
+      if (ctx?.waitUntil) ctx.waitUntil(usageTask);
+      return result.response;
+    }
 
     const { shouldFallback } = checkFallbackError(result.status, result.error);
 
     if (shouldFallback) {
+      const errUsageTask = recordUsageHourly(env, { machineId, provider, model, isError: true });
+      if (ctx?.waitUntil) ctx.waitUntil(errUsageTask);
       log.warn("FALLBACK", `${provider.toUpperCase()} | ${credentials.id} | ${result.status}`);
       await markAccountUnavailable(machineId, credentials.id, result.status, result.error, env);
       excludeConnectionId = credentials.id;
@@ -156,6 +163,8 @@ async function handleSingleModelChat(body, modelStr, machineId, env) {
       continue;
     }
 
+    const errUsageTask = recordUsageHourly(env, { machineId, provider, model, isError: true });
+    if (ctx?.waitUntil) ctx.waitUntil(errUsageTask);
     return result.response;
   }
 }
@@ -245,25 +254,30 @@ async function getProviderCredentials(machineId, provider, env, excludeConnectio
 }
 
 async function markAccountUnavailable(machineId, connectionId, status, errorText, env) {
-  const data = await getMachineData(machineId, env);
-  if (!data?.providers?.[connectionId]) return;
-
-  const conn = data.providers[connectionId];
-  const backoffLevel = conn.backoffLevel || 0;
-  const { cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel);
-  const rateLimitedUntil = getUnavailableUntil(cooldownMs);
-  const reason = typeof errorText === "string" ? errorText.slice(0, 100) : "Provider error";
-
-  data.providers[connectionId].rateLimitedUntil = rateLimitedUntil;
-  data.providers[connectionId].status = "unavailable";
-  data.providers[connectionId].lastError = reason;
-  data.providers[connectionId].errorCode = status || null;
-  data.providers[connectionId].lastErrorAt = new Date().toISOString();
-  data.providers[connectionId].backoffLevel = newBackoffLevel ?? backoffLevel;
-  data.providers[connectionId].updatedAt = new Date().toISOString();
-
-  await saveMachineData(machineId, data, env);
-  log.warn("ACCOUNT", `${connectionId} | unavailable until ${rateLimitedUntil} (backoff=${newBackoffLevel ?? backoffLevel})`);
+  let savedMeta = null;
+  const updated = await updateMachineProvider(
+    machineId,
+    connectionId,
+    (conn) => {
+      const backoffLevel = conn.backoffLevel || 0;
+      const { cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel);
+      const rateLimitedUntil = getUnavailableUntil(cooldownMs);
+      const reason = typeof errorText === "string" ? errorText.slice(0, 100) : "Provider error";
+      savedMeta = { rateLimitedUntil, backoff: newBackoffLevel ?? backoffLevel };
+      return {
+        rateLimitedUntil,
+        status: "unavailable",
+        lastError: reason,
+        errorCode: status || null,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: newBackoffLevel ?? backoffLevel,
+      };
+    },
+    env
+  );
+  if (updated && savedMeta) {
+    log.warn("ACCOUNT", `${connectionId} | unavailable until ${savedMeta.rateLimitedUntil} (backoff=${savedMeta.backoff})`);
+  }
 }
 
 async function clearAccountError(machineId, connectionId, currentCredentials, env) {
@@ -271,35 +285,33 @@ async function clearAccountError(machineId, connectionId, currentCredentials, en
   const hasError = currentCredentials.status === "unavailable" ||
                    currentCredentials.lastError ||
                    currentCredentials.rateLimitedUntil;
-  
+
   if (!hasError) return; // Skip if already clean
 
-  const data = await getMachineData(machineId, env);
-  if (!data?.providers?.[connectionId]) return;
-
-  data.providers[connectionId].status = "active";
-  data.providers[connectionId].lastError = null;
-  data.providers[connectionId].lastErrorAt = null;
-  data.providers[connectionId].rateLimitedUntil = null;
-  data.providers[connectionId].backoffLevel = 0;
-  data.providers[connectionId].updatedAt = new Date().toISOString();
-
-  await saveMachineData(machineId, data, env);
-  log.info("ACCOUNT", `${connectionId} | error cleared`);
+  const updated = await updateMachineProvider(
+    machineId,
+    connectionId,
+    {
+      status: "active",
+      lastError: null,
+      lastErrorAt: null,
+      rateLimitedUntil: null,
+      backoffLevel: 0,
+    },
+    env
+  );
+  if (updated) log.info("ACCOUNT", `${connectionId} | error cleared`);
 }
 
 async function updateCredentials(machineId, connectionId, newCredentials, env) {
-  const data = await getMachineData(machineId, env);
-  if (!data?.providers?.[connectionId]) return;
-
-  data.providers[connectionId].accessToken = newCredentials.accessToken;
-  if (newCredentials.refreshToken) data.providers[connectionId].refreshToken = newCredentials.refreshToken;
+  const patch = {
+    accessToken: newCredentials.accessToken,
+  };
+  if (newCredentials.refreshToken) patch.refreshToken = newCredentials.refreshToken;
   if (newCredentials.expiresIn) {
-    data.providers[connectionId].expiresAt = new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString();
-    data.providers[connectionId].expiresIn = newCredentials.expiresIn;
+    patch.expiresAt = new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString();
+    patch.expiresIn = newCredentials.expiresIn;
   }
-  data.providers[connectionId].updatedAt = new Date().toISOString();
-
-  await saveMachineData(machineId, data, env);
-  log.debug("TOKEN", `credentials updated | ${connectionId}`);
+  const updated = await updateMachineProvider(machineId, connectionId, patch, env);
+  if (updated) log.debug("TOKEN", `credentials updated | ${connectionId}`);
 }

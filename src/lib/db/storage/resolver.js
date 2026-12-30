@@ -1,5 +1,6 @@
 import { isPostgresEnabled, getPostgresHealth } from "../postgres.js";
 import { supabaseEnabled } from "../supabaseRest.js";
+import { d1Enabled, getD1Health } from "../d1Rest.js";
 import { ENTITIES, TIER, entityConfig } from "./entities.js";
 
 const CONFIG_BACKOFF_MS = Number(process.env.STORAGE_CONFIG_BACKOFF_MS || 60_000);
@@ -40,7 +41,8 @@ function isConfigError(err) {
 function isConnectionError(err) {
   const msg = String(err?.message || err || "").toLowerCase();
   const code = String(err?.code || "").toLowerCase();
-  return /enotfound|econnrefused|etimedout|econnreset|ehostunreach|enetunreach|eai_again|timeout|write failed|connection terminated|socket hang up/.test(`${code} ${msg}`);
+  const status = Number(err?.status || 0);
+  return status === 429 || status >= 500 || /enotfound|econnrefused|etimedout|econnreset|ehostunreach|enetunreach|eai_again|timeout|write failed|connection terminated|socket hang up/.test(`${code} ${msg}`);
 }
 
 export function markBackendError(entity, backend, err) {
@@ -87,13 +89,16 @@ export function resolveBackend(entity) {
   if (cfg.tier === TIER.SQLITE_LOCAL && !isHeavyOffloadEnabled(entity)) return "sqlite";
   if (isPostgresEnabled() && !isBackendBackedOff(entity, "postgres")) return "postgres";
   if (supabaseEnabled() && !isBackendBackedOff(entity, "supabase")) return "supabase";
+  // Only route entities to "d1" when explicitly opted in (D1_OFFLOAD_ENABLED=true),
+  // preventing repos without d1Remote wiring from misrouting into Supabase branches.
+  if (process.env.D1_OFFLOAD_ENABLED === "true" && d1Enabled() && !isBackendBackedOff(entity, "d1")) return "d1";
   return "sqlite";
 }
 
 export function physicalTable(entity, backend) {
   const cfg = entityConfig(entity);
   if (!cfg) throw new Error(`Unknown storage entity: ${entity}`);
-  return backend === "supabase" ? cfg.supabase : cfg.legacy;
+  return backend === "supabase" || backend === "d1" ? cfg.supabase : cfg.legacy;
 }
 
 export function effectiveBackend(entity) {
@@ -107,7 +112,7 @@ export function effectiveBackend(entity) {
 
 export function entityTelemetry(entity) {
   const cfg = entityConfig(entity) || {};
-  const open = isBackendBackedOff(entity, "supabase") || isBackendBackedOff(entity, "postgres");
+  const open = isBackendBackedOff(entity, "supabase") || isBackendBackedOff(entity, "postgres") || isBackendBackedOff(entity, "d1");
   const rec = state.entities[entity];
   const backend = entityTelemetryBackend(entity);
   const isLocalTier = cfg.tier === TIER.SQLITE_LOCAL && !isHeavyOffloadEnabled(entity);
@@ -141,6 +146,7 @@ export function getResolverHealth() {
   return {
     postgres: { enabled: isPostgresEnabled(), healthy: pg.healthy, error: pg.error },
     supabase: { enabled: supabaseEnabled() },
+    d1: getD1Health(),
     sqlite: { enabled: true },
     offload: { enabled: isOffloadEnabled(), mode: "auto" },
   };

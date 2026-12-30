@@ -1,5 +1,6 @@
 import * as log from "../utils/logger.js";
 import { getMachineData, saveMachineData, deleteMachineData } from "../services/storage.js";
+import { getUsageHourly } from "../services/usage.js";
 
 const CORS_HEADERS = {
   "Content-Type": "application/json",
@@ -11,7 +12,9 @@ const CORS_HEADERS = {
 
 export async function handleSync(request, env, ctx) {
   const url = new URL(request.url);
-  const machineId = url.pathname.split("/")[2]; // /sync/:machineId
+  const parts = url.pathname.split("/");
+  const machineId = parts[2]; // /sync/:machineId
+  const subRoute = parts[3]; // optional /sync/:machineId/usage
 
   // Handle CORS preflight
   if (request.method === "OPTIONS") {
@@ -27,6 +30,13 @@ export async function handleSync(request, env, ctx) {
   if (!machineId) {
     log.warn("SYNC", "Missing machineId in path");
     return jsonResponse({ error: "Missing machineId" }, 400);
+  }
+
+  if (subRoute === "usage") {
+    if (request.method !== "GET") {
+      return jsonResponse({ error: "Method not allowed" }, 405);
+    }
+    return handleGetUsage(machineId, url, env);
   }
 
   // Route by method
@@ -113,8 +123,8 @@ async function handlePost(request, machineId, env) {
     updatedAt: new Date().toISOString()
   };
 
-  // Store in D1 + invalidate cache
-  await saveMachineData(machineId, finalData, env);
+  // Store metadata in machines and providers in machine_providers + update cache
+  await saveMachineData(machineId, finalData, env, { replaceProviders: true });
 
   log.info("SYNC", "Data synced successfully", {
     machineId,
@@ -127,6 +137,14 @@ async function handlePost(request, machineId, env) {
     data: finalData,
     changes
   });
+}
+
+async function handleGetUsage(machineId, url, env) {
+  const from = url.searchParams.get("from") || undefined;
+  const to = url.searchParams.get("to") || undefined;
+  const limit = url.searchParams.get("limit") || undefined;
+  const buckets = await getUsageHourly(env, machineId, { from, to, limit });
+  return jsonResponse({ success: true, machineId, buckets });
 }
 
 /**

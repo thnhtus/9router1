@@ -14,4 +14,4 @@ id = "YOUR_KV_NAMESPACE_ID"
 [[d1_databases]]
 binding = "DB"
 database_name = "proxy-db"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "a3761df7-3f65-4bf3-b7f1-d713c5e05c3b"

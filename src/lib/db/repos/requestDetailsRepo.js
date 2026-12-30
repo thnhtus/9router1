@@ -4,13 +4,23 @@ import { isPostgresEnabled, pgQuery } from "../postgres.js";
 import { supabaseEnabled } from "../supabaseRest.js";
 import { isHeavyOffloadEnabled, isOffloadEnabled, markBackendError, resolveBackend } from "../storage/resolver.js";
 import { enqueueObservability } from "../storage/observabilityQueue.js";
-import { supaDelete, supaGet, supaGetWithCount, supaUpsert } from "../storage/remote.js";
+import { supaDelete, supaGet, supaGetAll, supaGetWithCount, supaUpsert } from "../storage/remote.js";
 
 const DEFAULT_MAX_RECORDS = 200;
+const DEFAULT_HARNESS_MAX_RECORDS = 1000;
 const DEFAULT_BATCH_SIZE = 20;
 const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 const DEFAULT_MAX_JSON_SIZE = 4096 * 1024;
 const CONFIG_CACHE_TTL_MS = 5000;
+
+function parsePositiveInt(value, fallback) {
+  const n = parseInt(String(value ?? ""), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function isHarnessProvider(provider) {
+  return typeof provider === "string" && provider.startsWith("harness:");
+}
 
 let cachedConfig = null;
 let cachedConfigTs = 0;
@@ -32,15 +42,17 @@ async function getObservabilityConfig() {
 
     cachedConfig = {
       enabled,
-      maxRecords: settings.observabilityMaxRecords || parseInt(process.env.OBSERVABILITY_MAX_RECORDS || String(DEFAULT_MAX_RECORDS), 10),
-      batchSize: settings.observabilityBatchSize || parseInt(process.env.OBSERVABILITY_BATCH_SIZE || String(DEFAULT_BATCH_SIZE), 10),
-      flushIntervalMs: settings.observabilityFlushIntervalMs || parseInt(process.env.OBSERVABILITY_FLUSH_INTERVAL_MS || String(DEFAULT_FLUSH_INTERVAL_MS), 10),
-      maxJsonSize: (settings.observabilityMaxJsonSize || parseInt(process.env.OBSERVABILITY_MAX_JSON_SIZE || "4096", 10)) * 1024,
+      maxRecords: parsePositiveInt(settings.observabilityMaxRecords ?? process.env.OBSERVABILITY_MAX_RECORDS, DEFAULT_MAX_RECORDS),
+      harnessMaxRecords: parsePositiveInt(settings.observabilityHarnessMaxRecords ?? process.env.OBSERVABILITY_HARNESS_MAX_RECORDS, DEFAULT_HARNESS_MAX_RECORDS),
+      batchSize: parsePositiveInt(settings.observabilityBatchSize ?? process.env.OBSERVABILITY_BATCH_SIZE, DEFAULT_BATCH_SIZE),
+      flushIntervalMs: parsePositiveInt(settings.observabilityFlushIntervalMs ?? process.env.OBSERVABILITY_FLUSH_INTERVAL_MS, DEFAULT_FLUSH_INTERVAL_MS),
+      maxJsonSize: parsePositiveInt(settings.observabilityMaxJsonSize ?? process.env.OBSERVABILITY_MAX_JSON_SIZE, 4096) * 1024,
     };
   } catch {
     cachedConfig = {
       enabled: false,
       maxRecords: DEFAULT_MAX_RECORDS,
+      harnessMaxRecords: DEFAULT_HARNESS_MAX_RECORDS,
       batchSize: DEFAULT_BATCH_SIZE,
       flushIntervalMs: DEFAULT_FLUSH_INTERVAL_MS,
       maxJsonSize: DEFAULT_MAX_JSON_SIZE,
@@ -63,8 +75,6 @@ function sanitizeHeaders(headers) {
   }
   return sanitized;
 }
-
-export const __test__ = { sanitizeHeaders };
 
 function generateDetailId(model) {
   const timestamp = new Date().toISOString();
@@ -118,38 +128,82 @@ async function writeBatchPg(items, config) {
     );
     if (!res) throw new Error("postgres requestDetails insert failed");
   }
-  const cnt = await pgQuery(`SELECT COUNT(*)::int as c FROM "requestDetails"`);
-  const c = cnt?.rows?.[0]?.c || 0;
-  if (c > config.maxRecords) {
+  const regularLimit = parsePositiveInt(config?.maxRecords, DEFAULT_MAX_RECORDS);
+  const harnessLimit = parsePositiveInt(config?.harnessMaxRecords, DEFAULT_HARNESS_MAX_RECORDS);
+
+  const harnessCnt = await pgQuery(`SELECT COUNT(*)::int as c FROM "requestDetails" WHERE provider LIKE 'harness:%'`);
+  const hc = harnessCnt?.rows?.[0]?.c || 0;
+  if (hc > harnessLimit) {
     await pgQuery(
-      `DELETE FROM "requestDetails" WHERE id IN (SELECT id FROM "requestDetails" ORDER BY timestamp ASC LIMIT $1)`,
-      [c - config.maxRecords]
+      `DELETE FROM "requestDetails" WHERE id IN (SELECT id FROM "requestDetails" WHERE provider LIKE 'harness:%' ORDER BY timestamp ASC LIMIT $1)`,
+      [hc - harnessLimit]
+    );
+  }
+
+  const regularCnt = await pgQuery(`SELECT COUNT(*)::int as c FROM "requestDetails" WHERE provider IS NULL OR provider NOT LIKE 'harness:%'`);
+  const rc = regularCnt?.rows?.[0]?.c || 0;
+  if (rc > regularLimit) {
+    await pgQuery(
+      `DELETE FROM "requestDetails" WHERE id IN (SELECT id FROM "requestDetails" WHERE provider IS NULL OR provider NOT LIKE 'harness:%' ORDER BY timestamp ASC LIMIT $1)`,
+      [rc - regularLimit]
     );
   }
 }
 
 function writeBatch(db, items, config) {
+  const regularLimit = parsePositiveInt(config?.maxRecords, DEFAULT_MAX_RECORDS);
+  const harnessLimit = parsePositiveInt(config?.harnessMaxRecords, DEFAULT_HARNESS_MAX_RECORDS);
+
   db.transaction(() => {
     for (const item of items) {
       const record = buildRecord(item, config);
       db.run(INSERT_SQL, [record.id, record.timestamp, record.provider, record.model, record.connectionId, record.status, stringifyJson(record)]);
     }
-    const cnt = db.get(`SELECT COUNT(*) as c FROM requestDetails`);
-    if (cnt && cnt.c > config.maxRecords) {
+    const harnessCnt = db.get(`SELECT COUNT(*) as c FROM requestDetails WHERE provider LIKE 'harness:%'`);
+    if (harnessCnt && harnessCnt.c > harnessLimit) {
       db.run(
-        `DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails ORDER BY timestamp ASC LIMIT ?)`,
-        [cnt.c - config.maxRecords]
+        `DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails WHERE provider LIKE 'harness:%' ORDER BY timestamp ASC LIMIT ?)`,
+        [harnessCnt.c - harnessLimit]
+      );
+    }
+    const regularCnt = db.get(`SELECT COUNT(*) as c FROM requestDetails WHERE provider IS NULL OR provider NOT LIKE 'harness:%'`);
+    if (regularCnt && regularCnt.c > regularLimit) {
+      db.run(
+        `DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails WHERE provider IS NULL OR provider NOT LIKE 'harness:%' ORDER BY timestamp ASC LIMIT ?)`,
+        [regularCnt.c - regularLimit]
       );
     }
   });
 }
 
-async function pruneRequestDetailsSupa(maxRecords) {
-  const rows = await supaGet("requestDetails", `select=id&order=timestamp.asc&limit=5000`);
-  if (!Array.isArray(rows) || rows.length <= maxRecords) return;
-  const old = rows.slice(0, rows.length - maxRecords).map((r) => r.id).filter(Boolean);
-  for (let i = 0; i < old.length; i += 100) {
-    const batch = old.slice(i, i + 100).map((id) => encodeURIComponent(id)).join(",");
+async function pruneRequestDetailsSupa(maxRecords, harnessMaxRecords = DEFAULT_HARNESS_MAX_RECORDS) {
+  const regularLimit = parsePositiveInt(maxRecords, DEFAULT_MAX_RECORDS);
+  const harnessLimit = parsePositiveInt(harnessMaxRecords, DEFAULT_HARNESS_MAX_RECORDS);
+  const maxFetch = Math.max(5000, regularLimit + harnessLimit + 500);
+  const rows = await supaGetAll("requestDetails", "select=id,provider&order=timestamp.asc", {
+    pageSize: 1000,
+    maxRows: maxFetch,
+  });
+  if (!Array.isArray(rows) || rows.length === 0) return;
+
+  const harnessIds = [];
+  const regularIds = [];
+  for (const r of rows) {
+    if (!r?.id) continue;
+    if (isHarnessProvider(r.provider)) harnessIds.push(r.id);
+    else regularIds.push(r.id);
+  }
+
+  const toDelete = [];
+  if (harnessIds.length > harnessLimit) {
+    toDelete.push(...harnessIds.slice(0, harnessIds.length - harnessLimit));
+  }
+  if (regularIds.length > regularLimit) {
+    toDelete.push(...regularIds.slice(0, regularIds.length - regularLimit));
+  }
+
+  for (let i = 0; i < toDelete.length; i += 100) {
+    const batch = toDelete.slice(i, i + 100).map((id) => encodeURIComponent(id)).join(",");
     await supaDelete("requestDetails", `id=in.(${batch})`);
   }
 }
@@ -164,7 +218,7 @@ async function writeBatchSupa(items, config) {
       connectionId: r.connectionId, status: r.status, data: r,
     }], { onConflict: "id", resolution: "merge-duplicates" });
   }
-  await pruneRequestDetailsSupa(Number(config.maxRecords) || DEFAULT_MAX_RECORDS);
+  await pruneRequestDetailsSupa(config?.maxRecords, config?.harnessMaxRecords);
 }
 
 function remoteEnvConfigured() {
@@ -206,7 +260,14 @@ async function flushToDatabase() {
           await sendRemoteBatch(items, config);
         } catch (e) {
           console.error("[requestDetailsRepo] remote batch write failed, queued:", e?.message || e);
-          enqueueObservability("requestDetails", { items, config: { maxRecords: config.maxRecords, maxJsonSize: config.maxJsonSize } }, async (payload) => {
+          enqueueObservability("requestDetails", {
+            items,
+            config: {
+              maxRecords: config.maxRecords,
+              harnessMaxRecords: config.harnessMaxRecords,
+              maxJsonSize: config.maxJsonSize,
+            },
+          }, async (payload) => {
             await sendRemoteBatch(payload.items, payload.config);
           });
         }
@@ -439,3 +500,14 @@ function ensureShutdownHandler() {
 }
 
 ensureShutdownHandler();
+
+export const __test__ = {
+  sanitizeHeaders,
+  DEFAULT_MAX_RECORDS,
+  DEFAULT_HARNESS_MAX_RECORDS,
+  parsePositiveInt,
+  isHarnessProvider,
+  writeBatch,
+  writeBatchPg,
+  pruneRequestDetailsSupa,
+};

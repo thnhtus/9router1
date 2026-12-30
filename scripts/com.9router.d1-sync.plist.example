@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.9router.d1-sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+      <string>/bin/bash</string>
+      <string>/Users/thanhtu1/persona/9router1/scripts/run-d1-sync.sh</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PATH</key>
+      <string>/Users/thanhtu1/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+      <key>D1_SYNC_SINCE_HOURS</key>
+      <string>48</string>
+      <key>DATA_DIR</key>
+      <string>/Users/thanhtu1/.9router-dev</string>
+    </dict>
+
+    <!-- Run every hour (3600s); incremental 48h window keeps D1 free-tier writes minimal -->
+    <key>StartInterval</key>
+    <integer>3600</integer>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/9router-d1-sync.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/9router-d1-sync.log</string>
+  </dict>
+</plist>

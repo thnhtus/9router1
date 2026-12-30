@@ -1,5 +1,5 @@
 // Per-entity storage routing + honest health telemetry.
-// Priority: Postgres (DATABASE_URL) > Supabase REST (JEV_SUPABASE_URL) > SQLite.
+// Priority: Postgres (DATABASE_URL) > Supabase REST (JEV_SUPABASE_URL) > Cloudflare D1 > SQLite.
 // Fail-open: health checks never throw.
 
 import fs from "node:fs";
@@ -75,6 +75,7 @@ export async function health() {
   return {
     postgres: base.postgres,
     supabase: base.supabase,
+    d1: base.d1,
     sqlite: { ...base.sqlite, fileBytes },
     offload: base.offload,
     archive,
