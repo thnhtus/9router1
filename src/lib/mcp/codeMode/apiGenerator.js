@@ -147,13 +147,22 @@ function groupByServer(tools, routeMap) {
 }
 
 function uniqueIdents(items, pick, fallback) {
-  const seen = new Map();
+  const used = new Set();
   return items.map((item) => {
-    let base = toIdent(pick(item), fallback);
-    const count = (seen.get(base) || 0) + 1;
-    seen.set(base, count);
-    if (count > 1) base = toIdent(`${base}_${count}`, fallback);
-    return base;
+    const base = toIdent(pick(item), fallback);
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+    let n = 2;
+    let candidate = "";
+    do {
+      const suffix = `_${n}`;
+      candidate = `${base.slice(0, Math.max(1, 32 - suffix.length))}${suffix}`;
+      n += 1;
+    } while (used.has(candidate));
+    used.add(candidate);
+    return candidate;
   });
 }
 
@@ -181,7 +190,7 @@ function renderApi(groups, truncLevel) {
   });
 
   lines.push("  call(exposedName: string, args?: Record<string, unknown>): Promise<McpToolResult>;");
-  lines.push("  listTools(): Promise<Array<{ name: string; description?: string }>>;");
+  lines.push("  listTools(): Promise<string[]>;");
   lines.push("};");
   lines.push("");
   lines.push("declare function text(result: McpToolResult): string;");
@@ -202,7 +211,7 @@ function renderPaged(groups) {
     lines.push(`  ${ns}: Record<string, (input?: unknown) => Promise<McpToolResult>>;`);
   });
   lines.push("  call(exposedName: string, args?: Record<string, unknown>): Promise<McpToolResult>;");
-  lines.push("  listTools(): Promise<Array<{ name: string; description?: string }>>;");
+  lines.push("  listTools(): Promise<string[]>;");
   lines.push("};");
   lines.push("");
   lines.push("declare function text(result: McpToolResult): string;");

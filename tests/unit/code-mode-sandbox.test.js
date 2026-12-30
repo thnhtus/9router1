@@ -318,3 +318,45 @@ describe("code-mode sandbox (quickjs child process)", () => {
     expect(r.output).not.toContain("SECRET_ABC_123");
   });
 });
+
+describe("code-mode sandbox contracts & defaults", () => {
+  it("defaults allowVm to false (fail-closed) when omitted", async () => {
+    const r = await runInSandbox({
+      code: "return 1;",
+      nsSpec: nsSpec(), limits, callTool, backend: "vm",
+    });
+    expect(r.ok).toBe(false);
+    expect(r.error?.code).toBe("SANDBOX_INSECURE_FOR_REMOTE");
+  });
+
+  it("mcp.listTools() returns string[] across quickjs and vm backends", async () => {
+    const qjs = await runInSandbox({
+      code: "return await mcp.listTools();",
+      nsSpec: nsSpec(), limits: { ...limits, timeoutMs: 5000 }, callTool, backend: "quickjs",
+    });
+    expect(qjs.ok).toBe(true);
+    const qjsTools = JSON.parse(qjs.output);
+    expect(Array.isArray(qjsTools)).toBe(true);
+    expect(qjsTools.every((x) => typeof x === "string")).toBe(true);
+    expect(qjsTools).toContain("echo");
+
+    const vmRes = await runInSandbox({
+      code: "return await mcp.listTools();",
+      nsSpec: nsSpec(), limits, callTool, backend: "vm", allowVm: true,
+    });
+    expect(vmRes.ok).toBe(true);
+    const vmTools = JSON.parse(vmRes.output);
+    expect(vmTools).toEqual(qjsTools);
+  });
+
+  it("prepareCode returns TS_STRIP_UNAVAILABLE when no stripper is available", async () => {
+    const { prepareCode } = await import("@/lib/mcp/codeMode/tsStrip.js");
+    const r = await prepareCode("const x: number = 1; return x;", {
+      stripTs: true,
+      getTransform: async () => null,
+      getNodeStrip: async () => null,
+    });
+    expect(r.ok).toBe(false);
+    expect(r.error?.code).toBe("TS_STRIP_UNAVAILABLE");
+  });
+});

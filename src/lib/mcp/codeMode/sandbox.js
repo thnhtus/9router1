@@ -72,7 +72,7 @@ async function loadQuickjs() {
  * @param {boolean} [opts.allowVm]  explicit opt-in for the vm fallback
  * @param {(text:string)=>string} [opts.redact]
  */
-export async function runInSandbox({ code, nsSpec, limits, callTool, backend = "quickjs", allowVm = true, redact = null }) {
+export async function runInSandbox({ code, nsSpec, limits, callTool, backend = "quickjs", allowVm = false, redact = null }) {
   const redactFn = typeof redact === "function" ? redact : (s) => s;
 
   if (typeof code !== "string" || code.length === 0) {
@@ -127,7 +127,7 @@ export async function runInSandbox({ code, nsSpec, limits, callTool, backend = "
 
   const prepared = await prepareCode(code);
   if (!prepared.ok) {
-    return fail("SYNTAX_ERROR", redactFn(prepared.error.message));
+    return fail(prepared.error.code || "SYNTAX_ERROR", redactFn(prepared.error.message));
   }
 
   await acquire();

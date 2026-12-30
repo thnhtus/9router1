@@ -123,4 +123,37 @@ describe("code-mode apiGenerator", () => {
   it("sanitizeText caps length", () => {
     expect(sanitizeText("a".repeat(400)).length).toBe(300);
   });
+
+  it("declares mcp.listTools() as Promise<string[]> in both full and paged views", () => {
+    const { tools, routeMap } = fixture();
+    const full = buildApiSpec({ profile: { slug: "d" }, tools, routeMap, maxChars: 24000 });
+    expect(full.apiText).toContain("listTools(): Promise<string[]>;");
+    expect(full.apiText).not.toContain("listTools(): Promise<Array<");
+
+    const paged = buildApiSpec({ profile: { slug: "d" }, tools, routeMap, maxChars: 100 });
+    expect(paged.truncated).toBe("paged");
+    expect(paged.apiText).toContain("listTools(): Promise<string[]>;");
+    expect(paged.apiText).not.toContain("listTools(): Promise<Array<");
+  });
+
+  it("avoids 32-char prefix collisions in uniqueIdents so toolCount matches nsSpec", () => {
+    const server = { slug: "blender", name: "Blender" };
+    const prefix = "get_blendfile_summary_path_info_";
+    const names = [
+      `${prefix}a`,
+      `${prefix}b`,
+      `${prefix}c`,
+      `${prefix}d`,
+      `${prefix}e`,
+    ];
+    const tools = names.map((n) => ({ name: `blender__${n}`, inputSchema: { type: "object" } }));
+    const routeMap = new Map(names.map((n) => [`blender__${n}`, { server, originalName: n }]));
+    const spec = buildApiSpec({ profile: { slug: "d" }, tools, routeMap });
+    const fns = Object.keys(spec.nsSpec.blender);
+    expect(spec.toolCount).toBe(5);
+    expect(fns.length).toBe(5);
+    expect(new Set(fns).size).toBe(5);
+    for (const fn of fns) expect(fn.length).toBeLessThanOrEqual(32);
+    expect(new Set(Object.values(spec.nsSpec.blender))).toEqual(new Set(tools.map((t) => t.name)));
+  });
 });

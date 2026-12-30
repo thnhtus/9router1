@@ -1,12 +1,14 @@
 // Code Mode orchestrator: synthetic tools, API surface cache, run/rate accounting.
 // See docs/code-mode/ for the design.
 
+import crypto from "node:crypto";
 import { buildApiSpec } from "./apiGenerator.js";
 import {
   API_MAX_CHARS,
   MAX_CODE_CHARS,
   RUNS_PER_MINUTE,
   STORE_CODE,
+  TRUST_LOCAL,
   normalizeCodeModeConfig,
 } from "./limits.js";
 import { runInSandbox } from "./sandbox.js";
@@ -72,11 +74,27 @@ export function invalidateApiCache(profileSlug = null) {
   else apiCache.clear();
 }
 
+function profileApiCacheKey(list, routeMap, maxChars) {
+  const digest = crypto.createHash("sha256");
+  for (const t of list) {
+    const rt = routeMap?.get(t?.name);
+    digest.update(JSON.stringify([
+      t?.name ?? null,
+      rt?.server?.slug ?? null,
+      rt?.originalName ?? null,
+      t?.description ?? null,
+      t?.inputSchema ?? null,
+    ]));
+    digest.update("\n");
+  }
+  return `${list.length}:${maxChars}:${digest.digest("hex").slice(0, 16)}`;
+}
+
 export function buildProfileApi(profile, tools, routeMap, { maxChars = API_MAX_CHARS, server = null } = {}) {
   const list = server
     ? tools.filter((t) => routeMap.get(t?.name)?.server?.slug === server)
     : tools;
-  const key = `${list.length}:${maxChars}`;
+  const key = profileApiCacheKey(list, routeMap, maxChars);
   const cached = apiCache.get(profile.slug);
   if (cached && cached.key === key && !server) return cached.api;
 
@@ -156,7 +174,7 @@ function validateCode(code) {
 
 async function executeRun({ profile, cfg, code, getApi, callTool, clientName, redact }) {
   const api = getApi({});
-  const allowVm = process.env.MCP_CODE_MODE_TRUST_LOCAL !== "0";
+  const allowVm = TRUST_LOCAL;
   const startedAt = Date.now();
 
   const result = await runInSandbox({

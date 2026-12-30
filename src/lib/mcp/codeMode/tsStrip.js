@@ -25,11 +25,11 @@ async function getSucrase() {
  * @param {{ stripTs?: boolean }} [opts]
  * @returns {Promise<{ ok: true, code: string } | { ok: false, error: { code: string, message: string } }>}
  */
-export async function prepareCode(code, { stripTs = TS_STRIP } = {}) {
+export async function prepareCode(code, { stripTs = TS_STRIP, getTransform = getSucrase, getNodeStrip = async () => (await import("node:module")).stripTypeScriptTypes } = {}) {
   if (!stripTs) return { ok: true, code };
 
   const wrapped = `async function __cm_entry__() {\n${code}\n}\n`;
-  const transform = await getSucrase();
+  const transform = await getTransform();
 
   try {
     let out;
@@ -39,9 +39,15 @@ export async function prepareCode(code, { stripTs = TS_STRIP } = {}) {
         disableESTransforms: true,
       }).code;
     } else {
-      const { stripTypeScriptTypes } = await import("node:module");
+      const stripTypeScriptTypes = await getNodeStrip();
       if (typeof stripTypeScriptTypes !== "function") {
-        return { ok: true, code };
+        return {
+          ok: false,
+          error: {
+            code: "TS_STRIP_UNAVAILABLE",
+            message: "No TypeScript stripper available (install sucrase or use Node >= 22.6 with stripTypeScriptTypes).",
+          },
+        };
       }
       out = stripTypeScriptTypes(wrapped, { mode: "transform" });
     }

@@ -1,5 +1,10 @@
-import { describe, it, expect } from "vitest";
-import { normalizeCodeModeConfig, CODE_MODE_DEFAULTS, clampInt } from "@/lib/mcp/codeMode/limits.js";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { normalizeCodeModeConfig, CODE_MODE_DEFAULTS, CODE_MODE_BOUNDS, clampInt } from "@/lib/mcp/codeMode/limits.js";
+
+afterEach(() => {
+  vi.resetModules();
+  delete process.env.MCP_CODE_MODE_TRUST_LOCAL;
+});
 
 describe("code-mode limits", () => {
   it("defaults expose=both and sandbox=quickjs", () => {
@@ -45,5 +50,28 @@ describe("code-mode limits", () => {
     expect(clampInt("5", 1, 10, 3)).toBe(5);
     expect(clampInt("x", 1, 10, 3)).toBe(3);
     expect(clampInt(99, 1, 10, 3)).toBe(10);
+  });
+
+  it("CODE_MODE_BOUNDS values are unchanged (FR-007 regression)", () => {
+    expect(CODE_MODE_BOUNDS).toEqual({
+      timeoutMs: [1000, 300000],
+      maxOutputChars: [2000, 500000],
+      maxCallsPerRun: [1, 500],
+    });
+  });
+
+  it("TRUST_LOCAL is fail-closed and only true when env is exactly '1'", async () => {
+    for (const val of [undefined, "", "0", "true", "yes"]) {
+      vi.resetModules();
+      if (val === undefined) delete process.env.MCP_CODE_MODE_TRUST_LOCAL;
+      else process.env.MCP_CODE_MODE_TRUST_LOCAL = val;
+      const mod = await import("@/lib/mcp/codeMode/limits.js");
+      expect(mod.TRUST_LOCAL).toBe(false);
+    }
+
+    vi.resetModules();
+    process.env.MCP_CODE_MODE_TRUST_LOCAL = "1";
+    const enabled = await import("@/lib/mcp/codeMode/limits.js");
+    expect(enabled.TRUST_LOCAL).toBe(true);
   });
 });
