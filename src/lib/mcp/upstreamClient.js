@@ -274,7 +274,13 @@ export class UpstreamMcpClient {
       this.lastError = msg;
       await this.close({ preserveError: true }).catch(() => {});
       if (err?.code === "OAUTH_REAUTH_REQUIRED") throw err;
-      throw new Error(msg);
+      const wrapped = new Error(msg);
+      if (err?.code !== undefined) wrapped.code = err.code;
+      if (err?.status !== undefined) wrapped.status = err.status;
+      if (err?.statusCode !== undefined) wrapped.statusCode = err.statusCode;
+      if (err?.wwwAuthenticate !== undefined) wrapped.wwwAuthenticate = err.wwwAuthenticate;
+      if (err?.headers !== undefined) wrapped.headers = err.headers;
+      throw wrapped;
     }
   }
 
@@ -296,7 +302,11 @@ export class UpstreamMcpClient {
   async callTool(name, args = {}) {
     this.lastUsedAt = Date.now();
     if (this.builtin) {
-      return this.builtin.callTool(name, args);
+      return this.builtin.callTool(name, args, {
+        secrets: this.server.secrets,
+        config: this.server.config,
+        serverId: this.server.id,
+      });
     }
     if (!this.client || this.status !== "connected") {
       throw new Error(`Server "${this.server.slug}" is not connected`);

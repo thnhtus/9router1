@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import http from "node:http";
 import {
   encryptSecrets,
   decryptSecrets,
@@ -6,7 +7,8 @@ import {
   maskSecretsForClient,
   redactSecretsInText,
 } from "../../src/lib/mcp/secretStore.js";
-import { buildSanitizedChildEnv, validateUpstreamUrl } from "../../src/lib/mcp/upstreamClient.js";
+import { buildSanitizedChildEnv, UpstreamMcpClient, validateUpstreamUrl } from "../../src/lib/mcp/upstreamClient.js";
+import { isOAuthChallengeError } from "../../src/lib/mcp/oauthProvider.js";
 
 describe("MCP Hub secret store & child process security", () => {
   it("encrypts and decrypts env & headers with AES-256-GCM", () => {
@@ -78,5 +80,62 @@ describe("MCP Hub secret store & child process security", () => {
     await expect(validateUpstreamUrl("http://127.0.0.1:8080/mcp", { allowLocalNetwork: false })).rejects.toThrow(/Blocked URL/i);
     const localOk = await validateUpstreamUrl("http://127.0.0.1:8080/mcp", { allowLocalNetwork: true });
     expect(localOk.hostname).toBe("127.0.0.1");
+  });
+
+  it("decrypts legacy secrets encrypted under an earlier env/machine-id fallback tier", () => {
+    const origApiSecret = process.env.API_KEY_SECRET;
+    const origJwtSecret = process.env.JWT_SECRET;
+    const raw = { env: {}, headers: { Authorization: "Bearer ghp_legacy_token_123456" } };
+
+    try {
+      delete process.env.API_KEY_SECRET;
+      delete process.env.JWT_SECRET;
+      const legacyBlob = encryptSecrets(raw);
+
+      process.env.API_KEY_SECRET = "newly-added-api-key-secret";
+      process.env.JWT_SECRET = "newly-added-jwt-secret";
+      expect(decryptSecrets(legacyBlob)).toEqual(raw);
+
+      // Explicit overrideSecret remains strict
+      expect(decryptSecrets(legacyBlob, "wrong-explicit-secret")).toEqual({ env: {}, headers: {} });
+    } finally {
+      if (origApiSecret === undefined) delete process.env.API_KEY_SECRET; else process.env.API_KEY_SECRET = origApiSecret;
+      if (origJwtSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = origJwtSecret;
+    }
+  });
+
+  it("preserves HTTP 401 status code from Streamable HTTP errors for OAuth detection", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(401, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "WWW-Authenticate": 'Bearer error="invalid_request"',
+      });
+      res.end("bad request: missing required Authorization header");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    try {
+      const client = new UpstreamMcpClient({
+        id: "gh-test",
+        slug: "github",
+        name: "GitHub Copilot MCP",
+        transport: "http",
+        config: { url: `http://127.0.0.1:${port}/mcp`, allowLocalNetwork: true },
+        secrets: { env: {}, headers: {} },
+      });
+
+      let caught;
+      try {
+        await client.connect();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      expect(caught.code).toBe(401);
+      expect(isOAuthChallengeError(caught)).toBe(true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

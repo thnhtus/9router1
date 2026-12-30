@@ -10,8 +10,7 @@ const MIN_REDACT_LEN = 8;
 
 const require = createRequire(import.meta.url);
 
-let cachedKey = null;
-let cachedKeyMaterial = null;
+const keyCache = new Map();
 
 function getMachineIdSafe() {
   try {
@@ -22,19 +21,30 @@ function getMachineIdSafe() {
   }
 }
 
-function deriveKey(overrideSecret) {
-  const secretBase =
-    overrideSecret ??
-    (process.env.API_KEY_SECRET || process.env.JWT_SECRET || getMachineIdSafe() || "9router-local-fallback");
-
-  if (!overrideSecret && cachedKey && cachedKeyMaterial === secretBase) {
-    return cachedKey;
+function getSecretCandidates() {
+  const candidates = [
+    process.env.API_KEY_SECRET,
+    process.env.JWT_SECRET,
+    getMachineIdSafe(),
+    "9router-local-fallback",
+  ];
+  const unique = [];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.length > 0 && !unique.includes(c)) {
+      unique.push(c);
+    }
   }
+  return unique.length > 0 ? unique : ["9router-local-fallback"];
+}
 
-  const key = crypto.scryptSync(secretBase, SALT, 32);
-  if (!overrideSecret) {
-    cachedKey = key;
-    cachedKeyMaterial = secretBase;
+function deriveKey(overrideSecret) {
+  const secretBase = overrideSecret !== undefined ? String(overrideSecret) : getSecretCandidates()[0];
+  let key = keyCache.get(secretBase);
+  if (!key) {
+    key = crypto.scryptSync(secretBase, SALT, 32);
+    // Keep cache bounded in case callers pass varying overrideSecret values
+    if (keyCache.size >= 32) keyCache.clear();
+    keyCache.set(secretBase, key);
   }
   return key;
 }
@@ -70,24 +80,42 @@ export function encryptJsonBlob(obj, overrideSecret) {
   return `v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
+function decryptWithKey(ivHex, tagHex, dataHex, key) {
+  const decipher = crypto.createDecipheriv(ALGO, key, Buffer.from(ivHex, "hex"));
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(dataHex, "hex")),
+    decipher.final(),
+  ]).toString("utf8");
+  const parsed = JSON.parse(decrypted);
+  return parsed && typeof parsed === "object" ? parsed : null;
+}
+
 export function decryptJsonBlob(blob, overrideSecret) {
   if (!blob || typeof blob !== "string") return null;
-  try {
-    const parts = blob.split(":");
-    const [ivHex, tagHex, dataHex] = parts[0] === "v1" ? parts.slice(1) : parts;
-    if (!ivHex || !tagHex || !dataHex) return null;
-    const key = deriveKey(overrideSecret);
-    const decipher = crypto.createDecipheriv(ALGO, key, Buffer.from(ivHex, "hex"));
-    decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataHex, "hex")),
-      decipher.final(),
-    ]).toString("utf8");
-    const parsed = JSON.parse(decrypted);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
+  const parts = blob.split(":");
+  const [ivHex, tagHex, dataHex] = parts[0] === "v1" ? parts.slice(1) : parts;
+  if (!ivHex || !tagHex || !dataHex) return null;
+
+  if (overrideSecret !== undefined) {
+    try {
+      return decryptWithKey(ivHex, tagHex, dataHex, deriveKey(overrideSecret));
+    } catch {
+      return null;
+    }
   }
+
+  // Try all host/env fallback tiers so secrets saved before API_KEY_SECRET/JWT_SECRET
+  // were added to env remain readable without losing auth headers.
+  for (const candidate of getSecretCandidates()) {
+    try {
+      const parsed = decryptWithKey(ivHex, tagHex, dataHex, deriveKey(candidate));
+      if (parsed) return parsed;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
 }
 
 export function encryptSecrets(secrets, overrideSecret) {
