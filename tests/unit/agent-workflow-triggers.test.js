@@ -155,3 +155,140 @@ describe("runs/events API filters (contract)", () => {
     expect(eventsJson.events[0].outcome).toBe("skipped-disabled");
   });
 });
+
+describe("workflow reliability regressions (spec 055)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("selectorModel defaults to existing worker combo", async () => {
+    const { selectorModel } = await import("../../src/lib/agentRunner/workflowSelector.js");
+    const prev = process.env.CHAT_WORKFLOW_SELECTOR_MODEL;
+    delete process.env.CHAT_WORKFLOW_SELECTOR_MODEL;
+    try {
+      expect(selectorModel()).toBe("worker");
+    } finally {
+      if (prev !== undefined) process.env.CHAT_WORKFLOW_SELECTOR_MODEL = prev;
+    }
+  });
+
+  it("distinguishes selector HTTP 404, timeout, connection error, parse error, and index 0", async () => {
+    const { selectWorkflowForText, fireAutoSelectWorkflow } = await import("../../src/lib/agentRunner/workflowSelector.js");
+    const workflows = [
+      { id: "w1", name: "code-review", triggerType: "chat-message", enabled: true, autoSelect: true, cooldownSeconds: 60, steps: [] },
+      { id: "w2", name: "debug-error", triggerType: "chat-message", enabled: true, autoSelect: true, cooldownSeconds: 60, steps: [] },
+    ];
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Not Found", { status: 404 })));
+    const r404 = await selectWorkflowForText("review this", { workflows });
+    expect(r404).toEqual({ workflow: null, outcome: "failed", reason: "selector-http-404" });
+
+    const events = [];
+    const fireRes = await fireAutoSelectWorkflow(
+      { text: "review this" },
+      { listWorkflows: async () => workflows, recordEvent: async (e) => events.push(e) },
+    );
+    expect(fireRes.outcome).toBe("failed");
+    expect(events[0]?.outcome).toBe("failed");
+    expect(events[0]?.reason).toBe("selector-http-404");
+
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      const err = new Error("selector timeout");
+      err.name = "AbortError";
+      throw err;
+    }));
+    expect(await selectWorkflowForText("review this", { workflows })).toEqual({
+      workflow: null,
+      outcome: "failed",
+      reason: "selector-timeout",
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("fetch failed"); }));
+    expect(await selectWorkflowForText("review this", { workflows })).toEqual({
+      workflow: null,
+      outcome: "failed",
+      reason: "selector-error:fetch failed",
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: "not json" } }] }), { status: 200 })));
+    expect(await selectWorkflowForText("review this", { workflows })).toEqual({
+      workflow: null,
+      outcome: "failed",
+      reason: "selector-parse-error",
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"index":0}' } }] }), { status: 200 })));
+    expect(await selectWorkflowForText("hello", { workflows })).toEqual({
+      workflow: null,
+      outcome: "skipped-no-match",
+      reason: "Selector returned index 0",
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"index":2}' } }] }), { status: 200 })));
+    expect((await selectWorkflowForText("debug this error", { workflows })).workflow?.id).toBe("w2");
+  });
+
+  it("supports legacy pickWorkflowForText DI and single setWorkflowRunMeta call", async () => {
+    const { fireAutoSelectWorkflow } = await import("../../src/lib/agentRunner/workflowSelector.js");
+    const wf = { id: "w1", name: "code-review", triggerType: "chat-message", enabled: true, autoSelect: true, cooldownSeconds: 0, steps: [] };
+    const setWorkflowRunMeta = vi.fn(async () => {});
+    const res = await fireAutoSelectWorkflow(
+      { text: "review" },
+      {
+        listWorkflows: async () => [wf],
+        pickWorkflowForText: async () => wf,
+        startWorkflowRun: async () => ({ id: "r1", status: "queued" }),
+        setWorkflowRunMeta,
+        recordEvent: async () => {},
+      },
+    );
+    expect(res.fired).toBe(true);
+    expect(setWorkflowRunMeta).toHaveBeenCalledTimes(1);
+    expect(setWorkflowRunMeta).toHaveBeenCalledWith("w1", expect.objectContaining({ lastFiredAt: expect.any(String) }));
+    expect(setWorkflowRunMeta.mock.calls[0][1]).not.toHaveProperty("lastRunStatus");
+  });
+
+  it("does not update workflow metadata when startWorkflowRun throws and only writes once on success", async () => {
+    const wf = { id: "wf-meta", name: "combo-triage", triggerType: "combo-fail", enabled: true, cooldownSeconds: 0, steps: [] };
+    const setWorkflowRunMeta = vi.fn(async () => {});
+    const createTriggerEvent = vi.fn(async () => ({}));
+
+    const failRes = await fireAgentAutomation("combo-fail", { combo: "brain" }, {
+      listAutomations: async () => [],
+      listWorkflows: async () => [wf],
+      hasActiveWorkflowRun: async () => false,
+      countActiveWorkflowRuns: async () => 0,
+      startWorkflowRun: async () => { throw new Error("boom"); },
+      setWorkflowRunMeta,
+      createTriggerEvent,
+    });
+    expect(failRes[0]?.outcome).toBe("failed");
+    expect(setWorkflowRunMeta).not.toHaveBeenCalled();
+
+    const okRes = await fireAgentAutomation("combo-fail", { combo: "brain" }, {
+      listAutomations: async () => [],
+      listWorkflows: async () => [wf],
+      hasActiveWorkflowRun: async () => false,
+      countActiveWorkflowRuns: async () => 0,
+      startWorkflowRun: async () => ({ id: "run-ok", status: "queued" }),
+      setWorkflowRunMeta,
+      createTriggerEvent,
+    });
+    expect(okRes[0]?.fired).toBe(true);
+    expect(setWorkflowRunMeta).toHaveBeenCalledTimes(1);
+    expect(setWorkflowRunMeta).toHaveBeenCalledWith("wf-meta", expect.objectContaining({ lastFiredAt: expect.any(String) }));
+    expect(setWorkflowRunMeta.mock.calls[0][1]).not.toHaveProperty("lastRunStatus");
+  });
+
+  it("skips DB trigger event write for disabled chat-message workflows", async () => {
+    const wf = { id: "wf-dis", name: "auto-review", triggerType: "chat-message", enabled: false, cooldownSeconds: 0, steps: [] };
+    const createTriggerEvent = vi.fn(async () => ({}));
+    const res = await fireAgentAutomation("chat-message", { text: "hello" }, {
+      listAutomations: async () => [],
+      listWorkflows: async () => [wf],
+      createTriggerEvent,
+    });
+    expect(res[0]?.outcome).toBe("skipped-disabled");
+    expect(createTriggerEvent).not.toHaveBeenCalled();
+  });
+});

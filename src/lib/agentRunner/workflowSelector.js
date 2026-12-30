@@ -5,12 +5,12 @@
 // model call picks the single best-fitting workflow from that pool (or none), honouring
 // per-workflow cooldowns. Selection failures never break the chat request: they return null.
 
-import { listWorkflows, setWorkflowLastFiredAt, setWorkflowRunMeta } from "../db/repos/agentWorkflowsRepo.js";
+import { listWorkflows, setWorkflowRunMeta } from "../db/repos/agentWorkflowsRepo.js";
 import { startWorkflowRun } from "./workflowRunner.js";
 import { WORKFLOW_TRIGGER_OUTCOMES, summarizeTriggerInput } from "./workflowConfig.js";
 
-const SELECT_TIMEOUT_MS = 6000;
-const FALLBACK_MODEL = "free-tier-rouding";
+const SELECT_TIMEOUT_MS = 10000;
+const FALLBACK_MODEL = "worker";
 
 export function selectorModel() {
   const m = String(process.env.CHAT_WORKFLOW_SELECTOR_MODEL || "").trim();
@@ -92,31 +92,65 @@ async function askModel(text, candidates, model) {
         ],
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED, reason: `selector-http-${res.status}` };
+    }
     const json = await res.json().catch(() => null);
     const content = json?.choices?.[0]?.message?.content;
-    if (!content) return null;
+    if (!content) {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED, reason: "selector-empty-response" };
+    }
     const match = String(content).match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    const parsed = JSON.parse(match[0]);
+    if (!match) {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED, reason: "selector-parse-error" };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(match[0]);
+    } catch {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED, reason: "selector-parse-error" };
+    }
     const idx = Number(parsed?.index);
-    if (!Number.isInteger(idx) || idx < 1 || idx > candidates.length) return null;
-    return candidates[idx - 1];
-  } catch {
-    return null;
+    if (idx === 0) {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "Selector returned index 0" };
+    }
+    if (!Number.isInteger(idx) || idx < 1 || idx > candidates.length) {
+      return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED, reason: `selector-invalid-index-${String(parsed?.index)}` };
+    }
+    return { workflow: candidates[idx - 1], outcome: null, reason: null };
+  } catch (err) {
+    const msg = String(err?.message || err || "unknown");
+    const isTimeout = err?.name === "AbortError" || /timeout|abort/i.test(msg);
+    return {
+      workflow: null,
+      outcome: WORKFLOW_TRIGGER_OUTCOMES.FAILED,
+      reason: isTimeout ? "selector-timeout" : `selector-error:${msg}`,
+    };
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Pick the best auto-select workflow for this message, or null. */
-export async function pickWorkflowForText(text, { model = selectorModel(), workflows = null } = {}) {
+/** Select the best auto-select workflow with diagnostic outcome/reason metadata. */
+export async function selectWorkflowForText(text, { model = selectorModel(), workflows = null } = {}) {
   const trimmed = String(text || "").trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "Empty chat message" };
+  }
   const pool = autoSelectCandidates(workflows || (await listWorkflows()));
-  if (pool.length === 0) return null;
-  if (pool.length === 1) return pool[0];
+  if (pool.length === 0) {
+    return { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "No eligible auto-select workflows" };
+  }
+  if (pool.length === 1) {
+    return { workflow: pool[0], outcome: null, reason: null };
+  }
   return askModel(trimmed, pool, model);
+}
+
+/** Pick the best auto-select workflow for this message, or null. */
+export async function pickWorkflowForText(text, opts = {}) {
+  const result = await selectWorkflowForText(text, opts);
+  return result?.workflow || null;
 }
 
 /**
@@ -127,18 +161,36 @@ export async function fireAutoSelectWorkflow(payload = {}, deps = null) {
   const d = deps || {};
   const list = d.listWorkflows || listWorkflows;
   const start = d.startWorkflowRun || startWorkflowRun;
-  const stamp = d.setWorkflowLastFiredAt || setWorkflowLastFiredAt;
-  const pick = d.pickWorkflowForText || pickWorkflowForText;
+  const updateRunMeta = d.setWorkflowRunMeta || setWorkflowRunMeta;
+  const select = d.selectWorkflowForText
+    ? d.selectWorkflowForText
+    : d.pickWorkflowForText
+      ? async (text, opts) => {
+          const picked = await d.pickWorkflowForText(text, opts);
+          return picked
+            ? { workflow: picked, outcome: null, reason: null }
+            : { workflow: null, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "No auto-select workflow matched" };
+        }
+      : selectWorkflowForText;
   const canStartWorkflowRun = d.canStartWorkflowRun || (async () => ({ ok: true }));
   const recordEvent = d.recordEvent || (async () => null);
   const inputSummary = d.inputSummary || summarizeTriggerInput(payload);
 
   try {
     const workflows = await list();
-    const wf = await pick(payload.text ?? payload.input ?? "", { workflows });
+    const selection = await select(payload.text ?? payload.input ?? "", { workflows });
+    const wf = selection?.workflow || null;
     if (!wf) {
-      await recordEvent({ workflowId: null, workflowName: null, triggerType: "chat-message", outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH, reason: "No auto-select workflow matched", inputSummary });
-      return { kind: "workflow", fired: false, autoSelected: true, reason: "no-match", outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH };
+      const outcome = selection?.outcome || WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH;
+      const reason = selection?.reason || "No auto-select workflow matched";
+      await recordEvent({ workflowId: null, workflowName: null, triggerType: "chat-message", outcome, reason, inputSummary });
+      return {
+        kind: "workflow",
+        fired: false,
+        autoSelected: true,
+        reason: outcome === WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_NO_MATCH ? "no-match" : reason,
+        outcome,
+      };
     }
 
     const gate = await canStartWorkflowRun(wf);
@@ -151,8 +203,7 @@ export async function fireAutoSelectWorkflow(payload = {}, deps = null) {
       input: { text: payload.text ?? payload.input ?? "", model: payload.model || "", sessionId: payload.sessionId || "" },
       triggerType: "chat-message",
     });
-    await stamp(wf.id, new Date().toISOString());
-    await setWorkflowRunMeta(wf.id, { lastRunStatus: run?.status || "queued", lastFiredAt: new Date().toISOString() }).catch(() => {});
+    await updateRunMeta(wf.id, { lastFiredAt: new Date().toISOString() }).catch(() => {});
     await recordEvent({ workflowId: wf.id, workflowName: wf.name, triggerType: "chat-message", outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED, reason: "Auto-selected workflow fired", runId: run?.id || null, inputSummary });
     return { id: wf.id, name: wf.name, kind: "workflow", fired: true, autoSelected: true, workflowRunId: run.id, outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED };
   } catch (err) {

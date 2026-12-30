@@ -460,24 +460,44 @@ export async function deleteWorkflowRun(id) {
   db.run(`DELETE FROM ${RUNS_TABLE} WHERE id = ?`, [id]);
 }
 
+export async function reconcileStaleWorkflowRunMeta() {
+  try {
+    const db = await getAdapter();
+    const stale = db.all(
+      `SELECT id FROM ${WORKFLOWS_TABLE} WHERE lastRunStatus IN (${ACTIVE_RUN_STATUS_SQL})`,
+    ) || [];
+    for (const row of stale) {
+      if (await hasActiveWorkflowRun(row.id)) continue;
+      const latestRuns = await listWorkflowRuns(1, { workflowId: row.id });
+      const resolvedStatus = latestRuns?.[0]?.status || "interrupted";
+      await setWorkflowRunMeta(row.id, { lastRunStatus: resolvedStatus });
+    }
+  } catch {
+    // fail-open: never break boot recovery
+  }
+}
+
 export async function markInterruptedWorkflowRuns() {
   const t = now();
+  let remoteDone = false;
   if (runsRemoteEnv()) {
     try {
       if (!runsRemote()) throw new Error("backoff");
       if (isPostgresEnabled()) {
         const res = await pgQuery(`UPDATE "${RUNS_TABLE}" SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), "endedAt"=COALESCE("endedAt",$1) WHERE status IN ('queued','running')`, [t]);
         if (!res) throw new Error("postgres markInterrupted failed");
-        return;
-      }
-      if (supabaseEnabled()) {
+        remoteDone = true;
+      } else if (supabaseEnabled()) {
         await supaPatch(RUNS_ENTITY, "status=in.(queued,running)", { status: "interrupted", error: "Interrupted by server restart", endedAt: t });
-        return;
+        remoteDone = true;
       }
     } catch (e) { markBackendError(RUNS_ENTITY, isPostgresEnabled() ? "postgres" : "supabase", e); }
   }
-  const db = await getAdapter();
-  db.run(`UPDATE ${RUNS_TABLE} SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), endedAt=COALESCE(endedAt,?) WHERE status IN ('queued','running')`, [t]);
+  if (!remoteDone) {
+    const db = await getAdapter();
+    db.run(`UPDATE ${RUNS_TABLE} SET status='interrupted', error=COALESCE(error,'Interrupted by server restart'), endedAt=COALESCE(endedAt,?) WHERE status IN ('queued','running')`, [t]);
+  }
+  await reconcileStaleWorkflowRunMeta();
 }
 
 export async function pruneWorkflowRuns({ maxRuns = WORKFLOW_DEFAULTS.runRetentionMax, maxAgeDays = WORKFLOW_DEFAULTS.runRetentionDays } = {}) {

@@ -184,7 +184,10 @@ async function executeStepOnce(step, result, ctx, control, deps, stepDeadlineMs)
     result.childRunId = child.id;
     control.currentChild = { type: "model-agent", id: child.id };
     const finalChild = await waitForModelRun(child.id, control, deps, stepDeadlineMs);
-    if (finalChild?.__timeout) return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    if (finalChild?.__timeout) {
+      await deps.stopModelAgentRun?.(child.id).catch(() => {});
+      return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    }
     if (control.stopped) return { status: WORKFLOW_STEP_STATUSES.STOPPED, error: result.error || "Stopped" };
     return {
       status: finalChild?.status === "succeeded" ? WORKFLOW_STEP_STATUSES.SUCCEEDED : (finalChild?.status === "stopped" ? WORKFLOW_STEP_STATUSES.STOPPED : WORKFLOW_STEP_STATUSES.FAILED),
@@ -208,7 +211,7 @@ async function executeStepOnce(step, result, ctx, control, deps, stepDeadlineMs)
     if (hasContract) {
       payload.delegationLevel = step.delegationLevel || "partial";
       payload.delegationContract = {
-        goal: renderedPrompt,
+        goal: String(renderedPrompt || "").slice(0, 4000),
         inScope: Array.isArray(step.inScope) ? step.inScope : [],
         outOfScope: Array.isArray(step.outOfScope) ? step.outOfScope : [],
         constraints: Array.isArray(step.constraints) ? step.constraints : [],
@@ -221,7 +224,10 @@ async function executeStepOnce(step, result, ctx, control, deps, stepDeadlineMs)
     result.childRunId = childRun.id;
     control.currentChild = { type: "cli-agent", id: childRun.id };
     const finalChild = await waitForCliRun(childRun.id, control, deps, stepDeadlineMs);
-    if (finalChild?.__timeout) return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    if (finalChild?.__timeout) {
+      await deps.stopAgentRun?.(childRun.id).catch(() => {});
+      return { status: WORKFLOW_STEP_STATUSES.TIMED_OUT, error: "Step timed out" };
+    }
     if (control.stopped) return { status: WORKFLOW_STEP_STATUSES.STOPPED, error: result.error || "Stopped" };
 
     let diffSummary = "";

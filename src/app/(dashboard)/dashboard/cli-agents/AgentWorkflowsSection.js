@@ -66,6 +66,104 @@ function defaultStep(type, defaultModel, defaultAgent) {
   };
 }
 
+const WORKFLOW_TEMPLATES = [
+  {
+    key: "docs-writer",
+    label: "Docs Writer",
+    description: "Outline with brain, write docs with Pi, summarize with worker.",
+    build: (defaultCli) => ({
+      name: "docs-writer",
+      description: "Generate or update technical documentation from code or feature notes.",
+      triggerType: "manual",
+      chatFilter: "",
+      autoSelect: false,
+      scheduleCron: "",
+      cooldownSeconds: 60,
+      maxRetries: 0,
+      maxStepTimeoutMs: 120000,
+      maxRunTimeoutMs: 300000,
+      enabled: true,
+      steps: [
+        { id: "step-1", name: "Outline Docs", type: "model-agent", model: "brain", system: "You are a concise technical writer.", prompt: "Create a clear markdown outline for the requested docs:\n{input}", onFailure: "stop" },
+        { id: "step-2", name: "Write Docs", type: "cli-agent", agent: defaultCli, cwd: "", delegationLevel: "partial", inScope: ["docs/", "*.md"], outOfScope: [], prompt: "Write/update documentation based on this outline:\n{prevOutput}", autoInterruptOnViolation: false, onFailure: "stop" },
+        { id: "step-3", name: "Summarize Diff", type: "model-agent", model: "worker", system: "", prompt: "Summarize the documentation changes briefly:\n{prevDiff}\n{prevOutput}", onFailure: "continue" },
+      ],
+    }),
+  },
+  {
+    key: "test-generator",
+    label: "Test Generator",
+    description: "Inspect code and write focused unit tests with Pi.",
+    build: (defaultCli) => ({
+      name: "test-generator",
+      description: "Generate focused unit tests for a target module or diff.",
+      triggerType: "manual",
+      chatFilter: "",
+      autoSelect: false,
+      scheduleCron: "",
+      cooldownSeconds: 60,
+      maxRetries: 0,
+      maxStepTimeoutMs: 180000,
+      maxRunTimeoutMs: 300000,
+      enabled: true,
+      steps: [
+        { id: "step-1", name: "Identify Test Cases", type: "model-agent", model: "brain", system: "You are a QA engineer.", prompt: "List the highest-value unit test cases and edge cases for:\n{input}", onFailure: "stop" },
+        { id: "step-2", name: "Implement Tests", type: "cli-agent", agent: defaultCli, cwd: "", delegationLevel: "partial", inScope: ["tests/"], outOfScope: [], prompt: "Write unit tests covering these cases:\n{prevOutput}", autoInterruptOnViolation: false, onFailure: "stop" },
+      ],
+    }),
+  },
+  {
+    key: "daily-health-digest",
+    label: "Daily Health Digest",
+    description: "Scheduled 9am summary using worker model.",
+    build: () => ({
+      name: "daily-health-digest",
+      description: "Scheduled morning digest summarizing recent status and issues.",
+      triggerType: "schedule",
+      chatFilter: "",
+      autoSelect: false,
+      scheduleCron: "0 9 * * *",
+      cooldownSeconds: 300,
+      maxRetries: 0,
+      maxStepTimeoutMs: 120000,
+      maxRunTimeoutMs: 180000,
+      enabled: true,
+      steps: [
+        { id: "step-1", name: "Summarize Status", type: "model-agent", model: "worker", system: "Summarize concisely in bullet points.", prompt: "Produce a short daily health digest for the following context:\n{input}", onFailure: "stop" },
+      ],
+    }),
+  },
+  {
+    key: "delegation-alert-triage",
+    label: "Delegation Alert Triage",
+    description: "Auto-triage delegation alerts with worker model.",
+    build: () => ({
+      name: "delegation-alert-triage",
+      description: "Automatically analyze delegation alerts and suggest corrective actions.",
+      triggerType: "delegation-alert",
+      chatFilter: "",
+      autoSelect: false,
+      scheduleCron: "",
+      cooldownSeconds: 120,
+      maxRetries: 0,
+      maxStepTimeoutMs: 120000,
+      maxRunTimeoutMs: 180000,
+      enabled: true,
+      steps: [
+        { id: "step-1", name: "Triage Alert", type: "model-agent", model: "worker", system: "You triage agent delegation alerts.", prompt: "Analyze this delegation alert and recommend next steps:\n{input}", onFailure: "stop" },
+      ],
+    }),
+  },
+];
+
+function fmtDurationMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  const secs = Math.round(n / 1000);
+  if (secs < 60) return `${secs}s`;
+  return `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
 function normalizeStepsForForm(steps = []) {
   return steps.map((s, idx) => ({
     ...s,
@@ -113,6 +211,10 @@ export default function AgentWorkflowsSection() {
   const [models, setModels] = useState([]);
   const [wfModal, setWfModal] = useState(null);
   const [runModal, setRunModal] = useState(null); // { workflow, inputText }
+  const [detailWorkflow, setDetailWorkflow] = useState(null);
+  const [detailWorkflowRuns, setDetailWorkflowRuns] = useState([]);
+  const [detailWorkflowEvents, setDetailWorkflowEvents] = useState([]);
+  const [detailWorkflowLoading, setDetailWorkflowLoading] = useState(false);
   const [detailRunId, setDetailRunId] = useState(null);
   const [detailRun, setDetailRun] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -191,6 +293,50 @@ export default function AgentWorkflowsSection() {
       clearInterval(t);
     };
   }, [detailRunId]);
+
+  useEffect(() => {
+    if (!detailWorkflow?.id) return;
+    let cancelled = false;
+    const wfId = detailWorkflow.id;
+    Promise.all([
+      fetch(`/api/agent-workflows/runs?workflowId=${encodeURIComponent(wfId)}&limit=10`, { cache: "no-store" }),
+      fetch(`/api/agent-workflows/events?workflowId=${encodeURIComponent(wfId)}&limit=10`, { cache: "no-store" }),
+    ])
+      .then(async ([rRes, eRes]) => {
+        if (cancelled) return;
+        const rData = rRes.ok ? await rRes.json().catch(() => ({})) : {};
+        const eData = eRes.ok ? await eRes.json().catch(() => ({})) : {};
+        setDetailWorkflowRuns(Array.isArray(rData.runs) ? rData.runs : []);
+        setDetailWorkflowEvents(Array.isArray(eData.events) ? eData.events : []);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDetailWorkflowRuns([]);
+          setDetailWorkflowEvents([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDetailWorkflowLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [detailWorkflow?.id]);
+
+  const openWorkflowDetail = (wf) => {
+    setDetailWorkflowRuns([]);
+    setDetailWorkflowEvents([]);
+    setDetailWorkflowLoading(true);
+    setDetailWorkflow(wf);
+  };
+
+  const openTemplateWorkflow = (tpl) => {
+    const defaultCli = cliAgents.includes("pi") ? "pi" : (cliAgents[0] || "claude");
+    const built = tpl.build(defaultCli);
+    setError("");
+    setWfModal({
+      ...built,
+      steps: normalizeStepsForForm(built.steps),
+    });
+  };
 
   const openNewWorkflow = () => {
     const defaultModel = models[0] || "";
@@ -421,7 +567,20 @@ export default function AgentWorkflowsSection() {
             <h2 className="text-sm font-semibold tracking-tight">Workflows</h2>
             <Badge variant="default">{workflows.length}</Badge>
           </div>
-          <Button size="sm" icon="add" onClick={openNewWorkflow}>New</Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {WORKFLOW_TEMPLATES.map((tpl) => (
+              <Button
+                key={tpl.key}
+                size="sm"
+                variant="outline"
+                title={tpl.description}
+                onClick={() => openTemplateWorkflow(tpl)}
+              >
+                + {tpl.label}
+              </Button>
+            ))}
+            <Button size="sm" icon="add" onClick={openNewWorkflow}>New</Button>
+          </div>
         </div>
 
         {error && <p role="alert" className="mx-4 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
@@ -455,8 +614,21 @@ export default function AgentWorkflowsSection() {
                 </tr>
               )}
               {workflows.map((wf) => (
-                <tr key={wf.id} className="border-b border-border/50 transition-colors last:border-0 hover:bg-muted/30">
-                  <td className="px-4 py-2.5">
+                <tr
+                  key={wf.id}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`Open ${wf.name} workflow details`}
+                  className="cursor-pointer border-b border-border/50 outline-none transition-colors last:border-0 hover:bg-muted/40 focus-visible:bg-muted/50"
+                  onClick={() => openWorkflowDetail(wf)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      openWorkflowDetail(wf);
+                    }
+                  }}
+                >
+                  <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                     <Toggle
                       size="sm"
                       checked={!!wf.enabled}
@@ -497,7 +669,7 @@ export default function AgentWorkflowsSection() {
                     {wf.nextRunAt && <div className="text-[11px]">next: {fmtTime(wf.nextRunAt)}</div>}
                     {wf.lastRunStatus && <div className="text-[11px]">last: {wf.lastRunStatus}</div>}
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-1">
                       <Button size="sm" variant="outline" onClick={() => setRunModal({ workflow: wf, inputText: "" })}>Run</Button>
                       <Button size="sm" variant="ghost" loading={testingId === wf.id} onClick={() => triggerTest(wf)}>Test</Button>
@@ -981,6 +1153,243 @@ export default function AgentWorkflowsSection() {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+        )}
+      </Modal>
+      <Modal
+        isOpen={!!detailWorkflow}
+        onClose={() => setDetailWorkflow(null)}
+        title={detailWorkflow ? `Workflow: ${detailWorkflow.name}` : "Workflow details"}
+        size="full"
+        footer={
+          detailWorkflow && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const wf = detailWorkflow;
+                    setDetailWorkflow(null);
+                    setRunModal({ workflow: wf, inputText: "" });
+                  }}
+                >
+                  Run
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={testingId === detailWorkflow.id}
+                  onClick={() => triggerTest(detailWorkflow)}
+                >
+                  Test Trigger
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const wf = detailWorkflow;
+                    setDetailWorkflow(null);
+                    duplicateWorkflow(wf);
+                  }}
+                >
+                  Duplicate
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const wf = detailWorkflow;
+                    setDetailWorkflow(null);
+                    setError("");
+                    setWfModal({ ...wf, steps: normalizeStepsForForm(wf.steps) });
+                  }}
+                >
+                  Edit
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="hover:text-destructive"
+                  onClick={() => {
+                    const id = detailWorkflow.id;
+                    setDetailWorkflow(null);
+                    deleteWorkflow(id);
+                  }}
+                >
+                  Delete
+                </Button>
+              </div>
+              <Button variant="outline" onClick={() => setDetailWorkflow(null)}>Close</Button>
+            </div>
+          )
+        }
+      >
+        {detailWorkflow && (
+          <div className="flex flex-col gap-5">
+            <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-3">
+              <div>
+                <div className="text-muted-foreground">Virtual Model Alias</div>
+                <div className="mt-0.5 font-mono text-foreground">workflow/{detailWorkflow.name}</div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Status</div>
+                <div className="mt-0.5 flex items-center gap-1.5">
+                  <Badge variant={detailWorkflow.enabled ? "success" : "default"}>
+                    {detailWorkflow.enabled ? "enabled" : "disabled"}
+                  </Badge>
+                  {detailWorkflow.lastRunStatus && (
+                    <Badge variant={STATUS_TONE[detailWorkflow.lastRunStatus] || "default"} dot>
+                      last: {detailWorkflow.lastRunStatus}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Trigger</div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                  <Badge variant="default">{detailWorkflow.triggerType}</Badge>
+                  {detailWorkflow.autoSelect && <Badge variant="info">auto-select</Badge>}
+                </div>
+                {detailWorkflow.chatFilter && (
+                  <div className="mt-1 font-mono text-[11px] text-muted-foreground">filter: {detailWorkflow.chatFilter}</div>
+                )}
+                {detailWorkflow.scheduleCron && (
+                  <div className="mt-1 font-mono text-[11px] text-muted-foreground">cron: {detailWorkflow.scheduleCron}</div>
+                )}
+              </div>
+              <div>
+                <div className="text-muted-foreground">Cooldown / Retries</div>
+                <div className="mt-0.5 font-mono text-foreground">
+                  {detailWorkflow.cooldownSeconds ?? 0}s / {detailWorkflow.maxRetries ?? 0} retries
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Step / Run Timeout</div>
+                <div className="mt-0.5 font-mono text-foreground">
+                  {fmtDurationMs(detailWorkflow.maxStepTimeoutMs)} / {fmtDurationMs(detailWorkflow.maxRunTimeoutMs)}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Last Fired / Next Run</div>
+                <div className="mt-0.5 tabular-nums text-foreground">
+                  {fmtTime(detailWorkflow.lastFiredAt)}
+                  {detailWorkflow.nextRunAt ? ` · next ${fmtTime(detailWorkflow.nextRunAt)}` : ""}
+                </div>
+              </div>
+            </div>
+
+            {detailWorkflow.description && (
+              <div className="text-sm text-muted-foreground">{detailWorkflow.description}</div>
+            )}
+
+            <div>
+              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Pipeline Steps ({(detailWorkflow.steps || []).length})
+              </h3>
+              <div className="flex flex-col gap-2">
+                {(detailWorkflow.steps || []).map((s, idx) => (
+                  <div key={s.id || idx} className="rounded-md border p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium">Step {idx + 1}: {s.name || `Step ${idx + 1}`}</span>
+                        <Badge variant={s.type === "model-agent" ? "info" : "success"}>
+                          {s.type === "model-agent" ? `model:${s.model}` : `cli:${s.agent}`}
+                        </Badge>
+                        {s.onFailure && <Badge variant="default">onFailure: {s.onFailure}</Badge>}
+                        {s.delegationLevel && <Badge variant="default">{s.delegationLevel}</Badge>}
+                      </div>
+                      {s.cwd && <span className="font-mono text-[11px] text-muted-foreground">{s.cwd}</span>}
+                    </div>
+                    {s.system && (
+                      <div className="mt-2">
+                        <div className="text-[11px] font-medium text-muted-foreground">System</div>
+                        <pre className="mt-0.5 max-h-24 overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] whitespace-pre-wrap break-words">{s.system}</pre>
+                      </div>
+                    )}
+                    {s.prompt && (
+                      <div className="mt-2">
+                        <div className="text-[11px] font-medium text-muted-foreground">Prompt</div>
+                        <pre className="mt-0.5 max-h-36 overflow-auto rounded bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap break-words">{s.prompt}</pre>
+                      </div>
+                    )}
+                    {(Array.isArray(s.inScope) && s.inScope.length > 0) && (
+                      <div className="mt-2 text-[11px] text-muted-foreground">
+                        In scope: <span className="font-mono text-foreground">{s.inScope.join(", ")}</span>
+                      </div>
+                    )}
+                    {(Array.isArray(s.outOfScope) && s.outOfScope.length > 0) && (
+                      <div className="mt-1 text-[11px] text-muted-foreground">
+                        Out of scope: <span className="font-mono text-foreground">{s.outOfScope.join(", ")}</span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="rounded-md border">
+                <div className="flex items-center justify-between border-b px-3 py-2">
+                  <span className="text-xs font-semibold">Recent Runs</span>
+                  <Badge variant="default">{detailWorkflowRuns.length}</Badge>
+                </div>
+                {detailWorkflowLoading && <p className="px-3 py-4 text-xs text-muted-foreground">Loading…</p>}
+                {!detailWorkflowLoading && detailWorkflowRuns.length === 0 && (
+                  <p className="px-3 py-4 text-xs text-muted-foreground">No recent runs recorded.</p>
+                )}
+                {!detailWorkflowLoading && detailWorkflowRuns.length > 0 && (
+                  <div className="max-h-60 divide-y divide-border/50 overflow-auto">
+                    {detailWorkflowRuns.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/40"
+                        onClick={() => {
+                          setDetailRunId(r.id);
+                          setDetailRun(r);
+                        }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <Badge variant={STATUS_TONE[r.status] || "default"} dot>{r.status}</Badge>
+                          <span className="font-mono text-muted-foreground">{r.triggerType}</span>
+                        </div>
+                        <div className="flex items-center gap-2 tabular-nums text-muted-foreground">
+                          <span>{duration(r)}</span>
+                          <span>{fmtTime(r.createdAt)}</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-md border">
+                <div className="flex items-center justify-between border-b px-3 py-2">
+                  <span className="text-xs font-semibold">Recent Trigger Events</span>
+                  <Badge variant="default">{detailWorkflowEvents.length}</Badge>
+                </div>
+                {detailWorkflowLoading && <p className="px-3 py-4 text-xs text-muted-foreground">Loading…</p>}
+                {!detailWorkflowLoading && detailWorkflowEvents.length === 0 && (
+                  <p className="px-3 py-4 text-xs text-muted-foreground">No recent trigger events recorded.</p>
+                )}
+                {!detailWorkflowLoading && detailWorkflowEvents.length > 0 && (
+                  <div className="max-h-60 divide-y divide-border/50 overflow-auto">
+                    {detailWorkflowEvents.map((ev) => (
+                      <div key={ev.id} className="flex flex-col gap-0.5 px-3 py-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <Badge variant={ev.outcome === "fired" ? "success" : ev.outcome?.startsWith?.("skipped") ? "warning" : "error"}>
+                            {ev.outcome}
+                          </Badge>
+                          <span className="tabular-nums text-[11px] text-muted-foreground">{fmtTime(ev.createdAt)}</span>
+                        </div>
+                        {ev.reason && <div className="truncate text-[11px] text-muted-foreground" title={ev.reason}>{ev.reason}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

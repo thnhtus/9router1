@@ -118,6 +118,7 @@ export function isNonRetryableWorkflowError(errOrMessage) {
     "disabled",
     "not found",
     "unknown model",
+    "already has an active mutating run",
     "unsupported",
   ].some((p) => msg.includes(p));
 }

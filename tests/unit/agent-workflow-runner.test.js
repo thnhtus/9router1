@@ -206,3 +206,89 @@ describe("workflow repo filters/retention/duplicate", () => {
     expect(copy.steps?.length).toBe(1);
   });
 });
+
+describe("workflow runner reliability regressions (spec 055)", () => {
+  it("cancels orphaned model-agent child run when step times out and swallows stop errors", async () => {
+    const wf = await mkWorkflow({
+      name: `wf-model-stop-${Date.now()}`,
+      triggerType: "manual",
+      enabled: true,
+      maxStepTimeoutMs: 1000,
+      maxRunTimeoutMs: 2000,
+      maxRetries: 0,
+      steps: [{ id: "s1", name: "S1", type: "model-agent", model: "worker", prompt: "x", timeoutMs: 1000, retries: 0 }],
+    });
+    const stopModelAgentRun = vi.fn(async () => { throw new Error("already exited"); });
+    const run = await mkRun(wf.id, { input: {}, awaitCompletion: true }, {
+      startModelAgentRun: vi.fn(async () => ({ id: "m-timeout" })),
+      getModelAgentRunById: vi.fn(async () => ({ id: "m-timeout", status: "running" })),
+      stopModelAgentRun,
+      pollMs: 1,
+    });
+    expect(stopModelAgentRun).toHaveBeenCalledTimes(1);
+    expect(stopModelAgentRun).toHaveBeenCalledWith("m-timeout");
+    expect(run.status).toBe("timed_out");
+    expect(run.stepResults[0].status).toBe("timed_out");
+  });
+
+  it("cancels orphaned cli-agent child run on timeout and caps delegationContract.goal to 4000 chars", async () => {
+    const wf = await mkWorkflow({
+      name: `wf-cli-stop-${Date.now()}`,
+      triggerType: "manual",
+      enabled: true,
+      maxStepTimeoutMs: 1000,
+      maxRunTimeoutMs: 2000,
+      maxRetries: 0,
+      steps: [{ id: "s1", name: "S1", type: "cli-agent", agent: "pi", delegationLevel: "partial", prompt: "{input}", timeoutMs: 1000, retries: 0 }],
+    });
+    const startAgentRun = vi.fn(async () => ({ run: { id: "c-timeout" } }));
+    const stopAgentRun = vi.fn(async () => ({}));
+    const run = await mkRun(wf.id, { input: { text: "a".repeat(5500) }, awaitCompletion: true }, {
+      startAgentRun,
+      getAgentRun: vi.fn(async () => ({ id: "c-timeout", status: "running" })),
+      stopAgentRun,
+      resolveSafeCwd: () => null,
+      pollMs: 1,
+    });
+    expect(startAgentRun).toHaveBeenCalledTimes(1);
+    expect(startAgentRun.mock.calls[0][0].delegationContract.goal.length).toBe(4000);
+    expect(stopAgentRun).toHaveBeenCalledTimes(1);
+    expect(stopAgentRun).toHaveBeenCalledWith("c-timeout");
+    expect(run.status).toBe("timed_out");
+  });
+
+  it("does not retry workspace mutating-run lock errors", async () => {
+    const wf = await mkWorkflow({
+      name: `wf-lock-noretry-${Date.now()}`,
+      triggerType: "manual",
+      enabled: true,
+      maxRetries: 2,
+      steps: [{ id: "s1", name: "S1", type: "cli-agent", agent: "pi", prompt: "x" }],
+    });
+    let starts = 0;
+    const run = await mkRun(wf.id, { input: {}, awaitCompletion: true }, {
+      startAgentRun: vi.fn(async () => {
+        starts++;
+        throw new Error("Workspace already has an active mutating run (run-123)");
+      }),
+      pollMs: 1,
+    });
+    expect(starts).toBe(1);
+    expect(run.status).toBe("failed");
+    expect(run.stepResults[0].attempts).toBe(1);
+  });
+
+  it("reconciles stale lastRunStatus='running' workflow rows when no active run exists", async () => {
+    const { setWorkflowRunMeta, getWorkflow, reconcileStaleWorkflowRunMeta } = await import("../../src/lib/db/repos/agentWorkflowsRepo.js");
+    const wf = await mkWorkflow({
+      name: `wf-stale-meta-${Date.now()}`,
+      triggerType: "manual",
+      enabled: true,
+      steps: [{ id: "s1", name: "S1", type: "model-agent", model: "worker", prompt: "x" }],
+    });
+    await setWorkflowRunMeta(wf.id, { lastRunStatus: "running" });
+    await reconcileStaleWorkflowRunMeta();
+    const after = await getWorkflow(wf.id);
+    expect(after?.lastRunStatus).toBe("interrupted");
+  });
+});

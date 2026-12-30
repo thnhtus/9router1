@@ -1,5 +1,5 @@
 import { listAutomations, setLastFiredAt } from "../db/repos/agentAutomationsRepo.js";
-import { listWorkflows, setWorkflowLastFiredAt, setWorkflowRunMeta, hasActiveWorkflowRun, countActiveWorkflowRuns } from "../db/repos/agentWorkflowsRepo.js";
+import { listWorkflows, setWorkflowRunMeta, hasActiveWorkflowRun, countActiveWorkflowRuns } from "../db/repos/agentWorkflowsRepo.js";
 import { createTriggerEvent } from "../db/repos/agentWorkflowEventsRepo.js";
 import { startAgentRun } from "./runner.js";
 import { startWorkflowRun } from "./workflowRunner.js";
@@ -62,7 +62,6 @@ export async function fireAgentAutomation(triggerType, payload = {}, deps = null
   const _listAutomations = d.listAutomations || listAutomations;
   const _setLastFiredAt = d.setLastFiredAt || setLastFiredAt;
   const _listWorkflows = d.listWorkflows || listWorkflows;
-  const _setWorkflowLastFiredAt = d.setWorkflowLastFiredAt || setWorkflowLastFiredAt;
   const _setWorkflowRunMeta = d.setWorkflowRunMeta || setWorkflowRunMeta;
   const _hasActiveWorkflowRun = d.hasActiveWorkflowRun || hasActiveWorkflowRun;
   const _countActiveWorkflowRuns = d.countActiveWorkflowRuns || countActiveWorkflowRuns;
@@ -101,7 +100,9 @@ export async function fireAgentAutomation(triggerType, payload = {}, deps = null
   for (const wf of workflows) {
     if (wf.triggerType !== triggerType) continue;
     if (!wf.enabled) {
-      await (d.recordEventSafe || recordEventSafe)({ workflowId: wf.id, workflowName: wf.name, triggerType, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_DISABLED, reason: "Workflow disabled", inputSummary, _createTriggerEvent });
+      if (triggerType !== "chat-message") {
+        await (d.recordEventSafe || recordEventSafe)({ workflowId: wf.id, workflowName: wf.name, triggerType, outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_DISABLED, reason: "Workflow disabled", inputSummary, _createTriggerEvent });
+      }
       results.push(makeResult({ id: wf.id, name: wf.name, kind: "workflow", fired: false, reason: "disabled", outcome: WORKFLOW_TRIGGER_OUTCOMES.SKIPPED_DISABLED }));
       continue;
     }
@@ -126,9 +127,8 @@ export async function fireAgentAutomation(triggerType, payload = {}, deps = null
     }
 
     try {
-      await _setWorkflowLastFiredAt(wf.id, new Date().toISOString());
       const wfRun = await _startWorkflowRun(wf.id, { input: payload, triggerType });
-      await _setWorkflowRunMeta(wf.id, { lastRunStatus: wfRun?.status || "queued", lastFiredAt: new Date().toISOString() }).catch(() => {});
+      await _setWorkflowRunMeta(wf.id, { lastFiredAt: new Date().toISOString() }).catch(() => {});
       await (d.recordEventSafe || recordEventSafe)({ workflowId: wf.id, workflowName: wf.name, triggerType, outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED, reason: "Trigger fired", runId: wfRun?.id || null, inputSummary, _createTriggerEvent });
       results.push(makeResult({ id: wf.id, name: wf.name, kind: "workflow", fired: true, workflowRunId: wfRun.id, outcome: WORKFLOW_TRIGGER_OUTCOMES.FIRED }));
     } catch (err) {
