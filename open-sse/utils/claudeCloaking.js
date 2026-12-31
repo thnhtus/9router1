@@ -73,8 +73,9 @@ export function cloakClaudeTools(body) {
     clientDeclarations.push({ ...tool, name: suffixed });
   }
 
-  // Client tools first, then CC decoy tools (no overlap: client tools all have _cc suffix)
-  const allTools = [...clientDeclarations, ...CC_DECOY_TOOLS];
+  // Client tools first, then cloned CC decoy tools (never share module-level
+  // objects by reference — downstream cache_control anchoring mutates tools).
+  const allTools = [...clientDeclarations, ...CC_DECOY_TOOLS.map(t => ({ ...t }))];
 
   // Rename tool_use in message history (all client tools get suffix)
   const renamedMessages = body.messages?.map(msg => {

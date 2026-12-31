@@ -12,7 +12,7 @@
 //
 // Fail-open: any error returns the body unchanged.
 import { FORMATS } from "../formats.js";
-import { anchorClaudeCache } from "../formats/claude.js";
+import { anchorClaudeCache, capCacheControlBlocks } from "../formats/claude.js";
 import { anchorOpenRouterCache, countOpenAIMarkers } from "../formats/openai.js";
 
 function stripOpenAIMarkers(body) {
@@ -122,6 +122,11 @@ export function applyPromptCachePolicy(body, ctx = {}) {
           ts: Date.now(),
         });
       } catch {}
+      // Upstream Messages API hard-rejects >4 cache_control blocks with HTTP 400.
+      // Trim only when strictly over budget; at exact limit preserve client markers as-is.
+      if (clientMarkers > limit && marker === "anthropic-ephemeral" && format === FORMATS.CLAUDE) {
+        capCacheControlBlocks(body);
+      }
       return body;
     }
 

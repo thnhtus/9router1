@@ -88,7 +88,7 @@ function countCacheControlBlocks(body) {
 // of the other markers in document order. A plain "keep the last 4 in document
 // order" rule would drop the head anchors first — they lead document order, yet
 // they are exactly what re-anchoring exists to pin.
-function capCacheControlBlocks(body) {
+export function capCacheControlBlocks(body) {
   const isHead = (b) => {
     const sys = Array.isArray(body?.system) ? body.system : [];
     if (sys.length && sys[sys.length - 1] === b) return true;
@@ -432,9 +432,10 @@ export function anchorClaudeCache(body) {
 
   if (Array.isArray(body.tools)) {
     const last = lastCacheableToolIndex(body.tools);
-    body.tools.forEach((tool, i) => {
-      if (i === last) tool.cache_control = { ...CACHE_CONTROL_1H };
-      else delete tool.cache_control;
+    body.tools = body.tools.map((tool, i) => {
+      if (!tool || typeof tool !== "object") return tool;
+      const { cache_control, ...rest } = tool;
+      return i === last ? { ...rest, cache_control: { ...CACHE_CONTROL_1H } } : rest;
     });
   }
 
