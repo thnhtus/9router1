@@ -51,6 +51,13 @@ function startBackgroundTokenRefreshFromCustomServer() {
   // Prefer source path (repo / standalone that still has src). Fail-open if missing
   // — initializeApp also starts the same scheduler when the Next app boots.
   const modPath = path.join(__dirname, "src", "sse", "services", "backgroundTokenRefresh.js");
+  // Raw Node import() cannot resolve Next's bare `open-sse/*` alias unless
+  // open-sse is installed in node_modules — skipping avoids a guaranteed
+  // ERR_MODULE_NOT_FOUND + MODULE_TYPELESS_PACKAGE_JSON warning on startup.
+  // initializeApp.js always starts the same scheduler inside the Next runtime.
+  if (!fs.existsSync(modPath) || !fs.existsSync(path.join(__dirname, "node_modules", "open-sse"))) {
+    return;
+  }
   import(pathToFileURL(modPath).href)
     .then((m) => {
       try {
