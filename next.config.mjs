@@ -33,7 +33,15 @@ const nextConfig = {
   },
   outputFileTracingRoot: tracingRoot,
   outputFileTracingExcludes: {
-    "*": ["./gitbook/**/*"]
+    "*": [
+      "./gitbook/**/*",
+      "./tests/**/*",
+      "./docs/**/*",
+      "./cli/**/*",
+      "./scripts/**/*",
+      "./.pi/**/*",
+      "./.git/**/*",
+    ]
   },
   images: {
     unoptimized: true

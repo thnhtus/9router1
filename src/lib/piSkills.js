@@ -123,7 +123,7 @@ export async function getSkillCatalog({ profileSlug = "default" } = {}) {
       }
       for (const name of entries.sort()) {
         if (name.startsWith(".")) continue; // hidden/backup dirs (e.g. .bak-skills-hub) are not skills
-        const full = path.join(root, name);
+        const full = path.join(/* turbopackIgnore: true */ root, name);
         const st = await fs.stat(full).catch(() => null);
         if (!st?.isDirectory()) continue;
         let raw = "";

@@ -549,10 +549,10 @@ export async function installBuiltin9RouterSkills({
       }
 
       const localRepoDir = item.sourceDir
-        ? path.join(projectRoot, item.sourceDir)
-        : path.join(projectRoot, "skills", slug);
-      const localSkillMd = path.join(localRepoDir, "SKILL.md");
-      const destDir = path.join(resolvedStore, slug);
+        ? path.join(/* turbopackIgnore: true */ projectRoot, item.sourceDir)
+        : path.join(/* turbopackIgnore: true */ projectRoot, "skills", slug);
+      const localSkillMd = path.join(/* turbopackIgnore: true */ localRepoDir, "SKILL.md");
+      const destDir = path.join(/* turbopackIgnore: true */ resolvedStore, slug);
 
       if (fs.existsSync(localSkillMd)) {
         await copyDirDereferenced(localRepoDir, destDir);

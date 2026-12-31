@@ -92,7 +92,7 @@ const scanSkills = async () => {
       const entries = await fs.readdir(root);
       const dirs = [];
       for (const name of entries.sort()) {
-        const full = path.join(root, name);
+        const full = path.join(/* turbopackIgnore: true */ root, name);
         const st = await fs.stat(full).catch(() => null);
         if (!st?.isDirectory()) continue;
         const link = await fs.readlink(full).catch(() => null);
