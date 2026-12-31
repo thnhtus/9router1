@@ -47,7 +47,7 @@ export async function GET(request) {
   }
 
   try {
-    const content = await readFile(path.join(ROOT, file), "utf8");
+    const content = await readFile(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ ROOT, file), "utf8");
     return NextResponse.json({ file, content });
   } catch {
     return NextResponse.json({ error: `Not found: ${file}` }, { status: 404 });

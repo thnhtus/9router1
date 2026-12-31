@@ -81,7 +81,7 @@ async function collectHarnessEntries(def, resolvedStore) {
  * (avoids reading SKILL.md or running scoreSkill so /status stays fast).
  */
 export async function summarizeUnimportedLocalSkills({ homeDir, storeDir } = {}) {
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
   const defs = getSkillHarnessDefinitions(homeDir);
   const hubSkills = await listHubSkills();
   const hubSlugSet = new Set(hubSkills.map((s) => s.slug));
@@ -109,7 +109,7 @@ export async function summarizeUnimportedLocalSkills({ homeDir, storeDir } = {})
 }
 
 export async function scanLocalHarnessSkills({ homeDir, storeDir } = {}) {
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
   const defs = getSkillHarnessDefinitions(homeDir);
   const hubSkills = await listHubSkills();
   const hubBySlug = new Map(hubSkills.map((s) => [s.slug, s]));
@@ -173,7 +173,7 @@ export async function importLocalSkills({
   homeDir,
   storeDir,
 } = {}) {
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
   const scan = await scanLocalHarnessSkills({ homeDir, storeDir: resolvedStore });
 
   let selected = scan.items;
@@ -211,7 +211,7 @@ export async function importLocalSkills({
         continue;
       }
 
-      const destDir = path.join(resolvedStore, slug);
+      const destDir = path.join(/*turbopackIgnore: true*/ resolvedStore, slug);
       await copyDirDereferenced(winner.sourcePath, destDir);
       const inspected = await inspectSkillDir(destDir, slug);
       const saved = await upsertHubSkill({
@@ -382,7 +382,7 @@ async function fetchChecked(fetcher, url, init = {}) {
  */
 export async function fetchSkillSourceToStage({ url, storeDir, fetcher = fetchPublic } = {}) {
   const spec = parseSkillSourceUrl(url);
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
   const stageDir = path.join(resolvedStore, `.tmp-fetch-${crypto.randomUUID()}`);
 
   try {
@@ -472,7 +472,7 @@ export async function installSkillFromUrl({
   storeDir,
   fetcher = fetchPublic,
 } = {}) {
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
   const { stageDir, spec, rawMd } = await fetchSkillSourceToStage({ url, storeDir: resolvedStore, fetcher });
 
   try {
@@ -537,7 +537,7 @@ export async function installBuiltin9RouterSkills({
   const installed = [];
   const skipped = [];
   const errors = [];
-  const resolvedStore = path.resolve(storeDir || getSkillsStoreDir());
+  const resolvedStore = path.resolve(/*turbopackIgnore: true*/ storeDir || getSkillsStoreDir());
 
   for (const item of targetList) {
     const slug = item.id;

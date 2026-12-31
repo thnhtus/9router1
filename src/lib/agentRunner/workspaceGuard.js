@@ -123,7 +123,7 @@ export async function captureWorkspaceBaseline(runId, safeCwd, baselinesRoot = d
       if (stat.size <= DIRTY_SNAPSHOT_CAP) {
         seq += 1;
         snapshotFile = `${String(seq).padStart(4, "0")}.bin`;
-        const dest = path.join(baselineDir, snapshotFile);
+        const dest = path.join(/*turbopackIgnore: true*/ baselineDir, snapshotFile);
         fs.copyFileSync(resolved.abs, dest);
         try { fs.chmodSync(dest, 0o600); } catch {}
       }
@@ -316,7 +316,7 @@ export async function rollbackWorkspacePaths(safeCwd, baseline, diffSummary, pat
 export function cleanupWorkspaceBaseline(baseline, baselinesRoot = defaultBaselinesRoot()) {
   if (!baseline?.baselineDir) return;
   try {
-    const rootResolved = path.resolve(baselinesRoot);
+    const rootResolved = path.resolve(/*turbopackIgnore: true*/ baselinesRoot);
     const targetResolved = path.resolve(baseline.baselineDir);
     if (targetResolved.startsWith(rootResolved + path.sep) && fs.existsSync(targetResolved)) {
       fs.rmSync(targetResolved, { recursive: true, force: true });

@@ -42,7 +42,7 @@ export function getLegacySkillsStoreDir() {
 }
 
 export function getSkillsStoreDir() {
-  const dir = path.resolve(process.env.SKILLS_HUB_DIR || getSharedSkillsDir());
+  const dir = path.resolve(/*turbopackIgnore: true*/ process.env.SKILLS_HUB_DIR || getSharedSkillsDir());
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -202,7 +202,7 @@ export async function readSkillResourceFile(slug, relPath = "SKILL.md", { maxByt
   }
 
   const rootReal = await fsp.realpath(skillDir);
-  const targetReal = await fsp.realpath(target);
+  const targetReal = await fsp.realpath(/*turbopackIgnore: true*/ target);
   if (!isInsideRoot(rootReal, targetReal)) {
     throw new Error("Symlink escapes skill directory");
   }
@@ -412,7 +412,7 @@ export async function deleteSkillBackup(backupDir) {
 
 export async function reconcileStoreWithDb() {
   const storeDir = getSkillsStoreDir();
-  const entries = await fsp.readdir(storeDir).catch(() => []);
+  const entries = await fsp.readdir(/*turbopackIgnore: true*/ storeDir).catch(() => []);
   const diskSlugs = new Set();
   let changed = false;
 

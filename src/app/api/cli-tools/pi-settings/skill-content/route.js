@@ -17,7 +17,7 @@ const resolveSkillDir = (raw) => {
   const name = path.basename(abs);
   if (!NAME_RE.test(name) || name === "." || name === "..") return null;
   const parent = path.dirname(abs);
-  const root = SKILL_ROOTS.map((rel) => path.join(os.homedir(), rel)).find((r) => path.resolve(r) === parent);
+  const root = SKILL_ROOTS.map((rel) => path.join(/*turbopackIgnore: true*/ os.homedir(), rel)).find((r) => path.resolve(r) === parent);
   return root ? { dir: abs, name } : null;
 };
 

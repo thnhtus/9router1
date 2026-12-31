@@ -67,14 +67,14 @@ export async function installToRegistry(candidate) {
   if (!id) throw new Error("Invalid provider id");
   const { dir, index } = registryPaths();
   // Global CLI installs run from an arbitrary cwd with only a built bundle — no source to write into.
-  if (!fs.existsSync(index)) throw new Error(`Registry source not found at ${dir}; install only works when 9router runs from a repo checkout`);
+  if (!fs.existsSync(/*turbopackIgnore: true*/ index)) throw new Error(`Registry source not found at ${dir}; install only works when 9router runs from a repo checkout`);
   const file = path.join(dir, `${id}.js`);
   if (fs.existsSync(file)) throw new Error(`Provider ${id} already installed (${id}.js exists)`);
 
   const code = generateRegistryDraft({ ...candidate, id });
   fs.writeFileSync(file, code);
 
-  const idx = addToRegistryIndex(fs.readFileSync(index, "utf8"), id);
+  const idx = addToRegistryIndex(fs.readFileSync(/*turbopackIgnore: true*/ index, "utf8"), id);
   fs.writeFileSync(index, idx);
   await fetchProviderLogo({ ...candidate, id }).catch(() => {});
   return { id, filename: `${id}.js` };

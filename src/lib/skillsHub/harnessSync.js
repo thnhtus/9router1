@@ -290,7 +290,7 @@ export function syncSkillHarnesses({
   for (const s of skills || []) {
     const slug = String(s?.slug || "").trim().toLowerCase();
     if (!slug || desiredSlugSet.has(slug)) continue;
-    const targetPath = path.join(resolvedStore, slug);
+    const targetPath = path.join(/*turbopackIgnore: true*/ resolvedStore, slug);
     const st = safeLstat(targetPath);
     if (!st || !st.isDirectory()) continue;
     desiredSlugSet.add(slug);
@@ -372,7 +372,7 @@ export function syncSkillHarnesses({
         if (lst.isSymbolicLink()) {
           const curTarget = resolveLinkTarget(entryPath);
           const broken = !fs.existsSync(entryPath);
-          if (!broken && curTarget && path.resolve(curTarget) === path.resolve(targetPath)) {
+          if (!broken && curTarget && path.resolve(/*turbopackIgnore: true*/ curTarget) === path.resolve(targetPath)) {
             nextLinks[slug] = targetPath;
             unchanged++;
             continue;

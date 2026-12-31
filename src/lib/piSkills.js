@@ -114,10 +114,10 @@ export async function getSkillCatalog({ profileSlug = "default" } = {}) {
   if (!skills) {
     skills = [];
     for (const rel of SKILL_ROOTS) {
-      const root = path.join(os.homedir(), rel);
+      const root = path.join(/*turbopackIgnore: true*/ os.homedir(), rel);
       let entries = [];
       try {
-        entries = await fs.readdir(root);
+        entries = await fs.readdir(/*turbopackIgnore: true*/ root);
       } catch {
         continue;
       }

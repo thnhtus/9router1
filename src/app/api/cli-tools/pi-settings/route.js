@@ -86,10 +86,10 @@ const readSkillInfo = async (dir, name) => {
 const scanSkills = async () => {
   const out = [];
   for (const rel of SKILL_ROOTS) {
-    const root = path.join(os.homedir(), rel);
+    const root = path.join(/*turbopackIgnore: true*/ os.homedir(), rel);
     let skills = [];
     try {
-      const entries = await fs.readdir(root);
+      const entries = await fs.readdir(/*turbopackIgnore: true*/ root);
       const dirs = [];
       for (const name of entries.sort()) {
         const full = path.join(/* turbopackIgnore: true */ root, name);
